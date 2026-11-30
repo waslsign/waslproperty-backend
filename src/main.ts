@@ -7,6 +7,7 @@ import {
   getReminderDispatchScheduler,
   getReminderEligibilityScheduler,
 } from './modules/financials/reminder-scheduler.js';
+import { getOnboardingJobRunner } from './modules/onboarding/processing/onboarding-job-scheduler.js';
 
 const app = createApp();
 
@@ -27,6 +28,10 @@ getComplianceScheduler().start();
 // reminder-scheduler.ts's doc comment.
 getReminderEligibilityScheduler().start();
 getReminderDispatchScheduler().start();
+
+// Intelligent Scheme Onboarding — Phase 1 durable processing foundation.
+// See job-runner.ts's doc comment for the restart-recovery mechanism.
+getOnboardingJobRunner().start();
 
 app.listen(env.PORT, () => {
   logger.info(`waslproperty-backend listening on port ${env.PORT}`);

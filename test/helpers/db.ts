@@ -28,6 +28,9 @@ export async function resetDb() {
   await testPrisma.$transaction([
     testPrisma.documentAnalysis.deleteMany(),
     testPrisma.propertyDocument.deleteMany(),
+    testPrisma.processingJob.deleteMany(),
+    testPrisma.onboardingDocument.deleteMany(),
+    testPrisma.onboardingSession.deleteMany(),
     testPrisma.aiMessage.deleteMany(),
     testPrisma.aiAuditEvent.deleteMany(),
     testPrisma.aiConversation.deleteMany(),

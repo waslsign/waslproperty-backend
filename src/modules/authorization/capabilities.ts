@@ -101,6 +101,19 @@ export const CAPABILITIES = [
    * organisation's own aiEnabled toggle — see AiService.isAiAvailableForUser.
    */
   'ai.use',
+  /** Intelligent Scheme Onboarding — create/edit onboarding sessions and
+   * upload source documents (M15's property-documents router uses the
+   * same "property.manage AND strata.manage" shape for its own
+   * pre-property-exists flow, but onboarding sessions span strata AND
+   * financial data and will need a separate onboarding.approve for
+   * Phase 5's maker-checker, so this gets its own capability rather than
+   * overloading either existing one — same rationale as
+   * financials.manage/financials.approve's original split). Not granted
+   * to any PropertyRole by default (same convention as strata.manage/
+   * financials.manage) — only org OWNER/ADMIN hold it via
+   * AuthorizationService.can's blanket bypass until an organisation
+   * explicitly grants an override. */
+  'onboarding.manage',
 ] as const;
 
 export type Capability = (typeof CAPABILITIES)[number];
@@ -148,6 +161,7 @@ export const CAPABILITY_GROUPS: Array<{ label: string; capabilities: Capability[
     capabilities: ['financials.view', 'financials.manage', 'financials.approve'],
   },
   { label: 'Wasl AI', capabilities: ['ai.use'] },
+  { label: 'Scheme Onboarding', capabilities: ['onboarding.manage'] },
 ];
 
 /**

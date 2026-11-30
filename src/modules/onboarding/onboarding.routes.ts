@@ -1,0 +1,44 @@
+import { Router } from 'express';
+import { authenticate } from '../../middlewares/auth.middleware.js';
+import { requireCapability } from '../../middlewares/authorize.middleware.js';
+import { asyncHandler } from '../../middlewares/asyncHandler.js';
+import {
+  cancelOnboardingSession,
+  createOnboardingSession,
+  getOnboardingSession,
+  listOnboardingDocuments,
+  listOnboardingSessions,
+  presignOnboardingDocument,
+  reclassifyOnboardingDocument,
+  registerOnboardingDocument,
+  removeOnboardingDocument,
+  retryOnboardingDocument,
+  updateOnboardingGettingStarted,
+} from './onboarding.controller.js';
+
+export const onboardingRouter = Router();
+
+/** No resolvePropertyId — same shape as property-documents.routes.ts: a
+ * NEW_SCHEME session has no Property yet, and EXISTING_SCHEME_MIGRATION's
+ * ownership of the property it names is checked inside the service
+ * (OnboardingSessionService.create), not at the route layer. */
+onboardingRouter.use(authenticate, requireCapability('onboarding.manage'));
+
+onboardingRouter.post('/', asyncHandler(createOnboardingSession));
+onboardingRouter.get('/', asyncHandler(listOnboardingSessions));
+onboardingRouter.get('/:id', asyncHandler(getOnboardingSession));
+onboardingRouter.patch('/:id/getting-started', asyncHandler(updateOnboardingGettingStarted));
+onboardingRouter.post('/:id/cancel', asyncHandler(cancelOnboardingSession));
+
+onboardingRouter.post('/:id/documents/presign', asyncHandler(presignOnboardingDocument));
+onboardingRouter.post('/:id/documents', asyncHandler(registerOnboardingDocument));
+onboardingRouter.get('/:id/documents', asyncHandler(listOnboardingDocuments));
+onboardingRouter.post('/:id/documents/:documentId/retry', asyncHandler(retryOnboardingDocument));
+onboardingRouter.patch(
+  '/:id/documents/:documentId/reclassify',
+  asyncHandler(reclassifyOnboardingDocument),
+);
+onboardingRouter.delete(
+  '/:id/documents/:documentId',
+  asyncHandler(removeOnboardingDocument),
+);

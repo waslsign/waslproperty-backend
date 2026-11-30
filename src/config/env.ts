@@ -229,6 +229,17 @@ const envSchema = z.object({
   // rather than polling forever.
   DOCUMENT_ANALYSIS_STUCK_THRESHOLD_MS: z.coerce.number().default(300000),
 
+  // --- Intelligent Scheme Onboarding — Phase 1 foundation ---
+  ONBOARDING_DOCUMENT_MAX_FILE_SIZE_MB: z.coerce.number().default(25),
+  // Durable job runner (ProcessingJob) poll interval and per-claim lease —
+  // a CLAIMED/RUNNING job whose lease has expired is reclaimable by any
+  // worker on the next poll, which is the whole restart-recovery story
+  // (see docs/architecture/onboarding-implementation-backlog.md §1.3).
+  ONBOARDING_JOB_POLL_INTERVAL_MS: z.coerce.number().default(5000),
+  ONBOARDING_JOB_LEASE_MS: z.coerce.number().default(60000),
+  ONBOARDING_JOB_MAX_CONCURRENT: z.coerce.number().default(5),
+  ONBOARDING_JOB_TIMEOUT_MS: z.coerce.number().default(30000),
+
   // --- Vision fallback (M15.1) ---
   // A SEPARATE kill switch from AI_ENABLED — OCR+text-interpretation
   // stays the default path even when general AI is on; vision only runs

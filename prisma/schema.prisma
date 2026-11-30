@@ -115,6 +115,10 @@ model Organisation {
   aiAuditEvents                    AiAuditEvent[]
   propertyDocuments                PropertyDocument[]
   documentAnalyses                 DocumentAnalysis[]
+  /// Intelligent Scheme Onboarding — Phase 1 foundation.
+  onboardingSessions               OnboardingSession[]
+  onboardingDocuments              OnboardingDocument[]
+  processingJobs                   ProcessingJob[]
 
   @@map("organisations")
 }
@@ -201,6 +205,13 @@ model User {
   reopenedBankReconciliations           BankReconciliation[]              @relation("BankReconciliationReopenedBy")
   updatedReminderPolicies               ReminderPolicy[]                  @relation("ReminderPolicyUpdatedBy")
   approvedPaymentReminders              PaymentReminder[]                 @relation("PaymentReminderApprovedBy")
+  /// Intelligent Scheme Onboarding — Phase 1 foundation.
+  createdOnboardingSessions             OnboardingSession[]               @relation("OnboardingSessionCreatedBy")
+  strataManagerOnboardingSessions       OnboardingSession[]               @relation("OnboardingSessionStrataManager")
+  financialReviewerOnboardingSessions   OnboardingSession[]               @relation("OnboardingSessionFinancialReviewer")
+  submittedOnboardingApprovals          OnboardingSession[]               @relation("OnboardingSessionFinancialApprovalSubmittedBy")
+  approvedOnboardingApprovals           OnboardingSession[]               @relation("OnboardingSessionFinancialApprovalApprovedBy")
+  uploadedOnboardingDocuments           OnboardingDocument[]
 
   @@map("users")
 }
@@ -478,6 +489,10 @@ model Property {
   /// M16.8 — Arrears Reminder Delivery & Scheduling.
   reminderPolicy                  ReminderPolicy?
   paymentReminderDeliveryAttempts PaymentReminderDeliveryAttempt[]
+  /// Intelligent Scheme Onboarding — set when an EXISTING_SCHEME_MIGRATION
+  /// session links to this property, or once a NEW_SCHEME session's draft
+  /// is confirmed in a later phase.
+  onboardingSessions              OnboardingSession[]
 
   @@unique([organisationId, code])
   @@index([organisationId])
@@ -3197,6 +3212,15 @@ enum ActivityEventType {
   /// a manager's own draft or from the daily eligibility evaluator.
   REMINDER_SUBMITTED_FOR_REVIEW
   REMINDER_SUBMISSION_SUPPRESSED
+  /// Intelligent Scheme Onboarding — Phase 1. No propertyId on the first
+  /// three for a NEW_SCHEME session (no Property exists yet); set on all
+  /// of them for an EXISTING_SCHEME_MIGRATION session, which links to one
+  /// immediately.
+  ONBOARDING_SESSION_CREATED
+  ONBOARDING_SESSION_CANCELLED
+  ONBOARDING_DOCUMENT_UPLOADED
+  ONBOARDING_DOCUMENT_CLASSIFIED
+  ONBOARDING_DOCUMENT_CLASSIFICATION_FAILED
 }
 
 // --- Resident invitations (Slice 2 / M6.5) ---
@@ -4624,4 +4648,207 @@ model DocumentAnalysis {
   @@index([organisationId])
   @@index([propertyDocumentId, createdAt])
   @@map("document_analyses")
+}
+
+// =====================================================================
+// Intelligent Scheme Onboarding — Phase 1 foundation (persistent
+// onboarding sessions, draft lifecycle, secure multi-document upload,
+// durable database-backed processing). See
+// docs/architecture/onboarding-phase0-assessment.md and
+// docs/architecture/onboarding-implementation-backlog.md. Phases 2-7
+// build on this without needing to revisit it — see the backlog's
+// "Forward-compatibility checks".
+// =====================================================================
+
+enum OnboardingType {
+  NEW_SCHEME
+  EXISTING_SCHEME_MIGRATION
+}
+
+/// Mirrors the brief's own lifecycle (§11) exactly. Phases 2-6 are the
+/// only code that ever moves a session past READY_FOR_REVIEW — Phase 1
+/// only ever produces DRAFT / PROCESSING_DOCUMENTS / CANCELLED.
+enum OnboardingStatus {
+  DRAFT
+  PROCESSING_DOCUMENTS
+  READY_FOR_REVIEW
+  REQUIRES_ATTENTION
+  AWAITING_FINANCIAL_APPROVAL
+  READY_TO_ACTIVATE
+  ACTIVATING
+  ACTIVE
+  ACTIVATION_FAILED
+  CANCELLED
+}
+
+/// One onboarding attempt — the durable draft everything else hangs off,
+/// isolated from operational tables until a later phase explicitly
+/// promotes confirmed data across (same isolation discipline as
+/// PropertyDocument.draft before PropertyDocument.confirm()). Never joined
+/// into any financial/operational query.
+model OnboardingSession {
+  id              String @id @default(cuid())
+  organisationId  String
+  createdByUserId String
+
+  type   OnboardingType
+  status OnboardingStatus @default(DRAFT)
+
+  // Step 1 "Getting started" — all optional until that step is saved.
+  stateJurisdiction               String?
+  schemeType                      PropertyType?
+  previousManagementProvider      String?
+  managementCommencementDate      DateTime?
+  financialMigrationCutoverDate   DateTime?
+  assignedStrataManagerUserId     String?
+  assignedFinancialReviewerUserId String?
+
+  /// EXISTING_SCHEME_MIGRATION: set immediately, to an existing Property
+  /// the caller's organisation owns (link, never duplicate data entry).
+  /// NEW_SCHEME: null until a later phase confirms the draft into a real
+  /// Property.
+  propertyId String?
+
+  /// Maker-checker fields (decision #4) — present now so Phase 5 never
+  /// needs a breaking schema change. Unused by Phase 1's own logic.
+  financialApprovalSubmittedByUserId String?
+  financialApprovalSubmittedAt       DateTime?
+  financialApprovalApprovedByUserId  String?
+  financialApprovalApprovedAt        DateTime?
+  financialApprovalInvalidatedAt     DateTime?
+
+  cancelledAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  organisation                 Organisation         @relation(fields: [organisationId], references: [id])
+  createdBy                    User                 @relation("OnboardingSessionCreatedBy", fields: [createdByUserId], references: [id])
+  assignedStrataManager        User?                @relation("OnboardingSessionStrataManager", fields: [assignedStrataManagerUserId], references: [id])
+  assignedFinancialReviewer    User?                @relation("OnboardingSessionFinancialReviewer", fields: [assignedFinancialReviewerUserId], references: [id])
+  financialApprovalSubmittedBy User?                @relation("OnboardingSessionFinancialApprovalSubmittedBy", fields: [financialApprovalSubmittedByUserId], references: [id])
+  financialApprovalApprovedBy  User?                @relation("OnboardingSessionFinancialApprovalApprovedBy", fields: [financialApprovalApprovedByUserId], references: [id])
+  property                     Property?            @relation(fields: [propertyId], references: [id])
+  documents                    OnboardingDocument[]
+
+  @@index([organisationId, status])
+  @@map("onboarding_sessions")
+}
+
+/// Target categories for the 14 document types prioritised for the
+/// SP98390 acceptance scenario (decision #6). Phase 1 classifies into
+/// these deterministically; Phase 2 adds real structured extraction per
+/// type. UNCLASSIFIED is a legitimate, visible outcome, never hidden.
+enum OnboardingDocumentCategory {
+  REGISTERED_STRATA_PLAN
+  LOT_ENTITLEMENT_SCHEDULE
+  STRATA_ROLL_OR_LOT_ROLL
+  NON_FINANCIAL_INTAKE_FORM
+  FINANCIAL_INTAKE_FORM
+  BALANCE_SHEET
+  INCOME_AND_EXPENDITURE_STATEMENT
+  FUND_BALANCE_STATEMENT
+  CASH_MANAGEMENT_REPORT
+  APPROVED_BUDGET_OR_LEVY_SCHEDULE
+  LEVY_AND_ARREARS_REPORT
+  CREDITORS_AND_AGED_PAYABLES
+  BANK_STATEMENT_OR_RECONCILIATION
+  TRIAL_BALANCE_OR_GENERAL_LEDGER
+  UNCLASSIFIED
+}
+
+enum OnboardingDocumentStatus {
+  UPLOADED
+  SCANNING
+  QUEUED_FOR_CLASSIFICATION
+  CLASSIFYING
+  CLASSIFIED
+  NEEDS_REVIEW
+  FAILED
+}
+
+/// One uploaded source document within an onboarding session. Storage
+/// bytes live in S3 (lib/s3.ts), mirroring PropertyDocument exactly — this
+/// row is metadata + a storage key only.
+model OnboardingDocument {
+  id                  String @id @default(cuid())
+  onboardingSessionId String
+  organisationId      String
+  uploadedByUserId    String
+
+  storageKey  String
+  fileName    String
+  contentType String
+  fileSize    Int
+  /// SHA-256 of the raw bytes — same duplicate-detection convention as
+  /// BankStatementImport.fileHash, scoped per session so the same source
+  /// document can legitimately be reused across two different onboarding
+  /// attempts without tripping a false duplicate.
+  fileHash    String
+
+  category           OnboardingDocumentCategory @default(UNCLASSIFIED)
+  categoryConfidence Decimal?                   @db.Decimal(3, 2)
+  status             OnboardingDocumentStatus   @default(UPLOADED)
+  lastError          String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  session      OnboardingSession @relation(fields: [onboardingSessionId], references: [id])
+  organisation Organisation      @relation(fields: [organisationId], references: [id])
+  uploadedBy   User              @relation(fields: [uploadedByUserId], references: [id])
+
+  @@unique([onboardingSessionId, fileHash])
+  @@index([onboardingSessionId])
+  @@map("onboarding_documents")
+}
+
+enum ProcessingJobType {
+  ONBOARDING_DOCUMENT_CLASSIFICATION
+}
+
+enum ProcessingJobStatus {
+  PENDING
+  CLAIMED
+  RUNNING
+  SUCCEEDED
+  FAILED
+  DEAD_LETTER
+}
+
+/// Durable, database-backed processing foundation — no Redis/SQS (decision
+/// #7). A CLAIMED/RUNNING job whose leaseExpiresAt has passed is
+/// reclaimable by any worker on its next poll: this IS the restart-recovery
+/// mechanism, not a separate code path. idempotencyKey is what makes
+/// duplicate-extraction prevention mechanical rather than conventional.
+model ProcessingJob {
+  id             String              @id @default(cuid())
+  organisationId String
+  jobType        ProcessingJobType
+  status         ProcessingJobStatus @default(PENDING)
+
+  idempotencyKey String @unique
+
+  payload    Json
+  resultJson Json?
+  lastError  String?
+
+  attempts    Int @default(0)
+  maxAttempts Int @default(3)
+
+  claimedByWorkerId String?
+  claimedAt         DateTime?
+  leaseExpiresAt    DateTime?
+
+  startedAt   DateTime?
+  completedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  organisation Organisation @relation(fields: [organisationId], references: [id])
+
+  @@index([status, leaseExpiresAt])
+  @@index([organisationId])
+  @@map("processing_jobs")
 }
