@@ -57,6 +57,7 @@
     "pino-http": "^10.3.0",
     "swagger-ui-express": "^5.0.1",
     "tesseract.js": "^7.0.0",
+    "xlsx": "file:vendor/xlsx-0.20.3.tgz",
     "zod": "^3.24.1"
   },
   "devDependencies": {

@@ -119,6 +119,11 @@ model Organisation {
   onboardingSessions               OnboardingSession[]
   onboardingDocuments              OnboardingDocument[]
   processingJobs                   ProcessingJob[]
+  /// Intelligent Scheme Onboarding — Phase 2 document intelligence.
+  onboardingExtractedFields        OnboardingExtractedField[]
+  onboardingValidationIssues       OnboardingValidationIssue[]
+  onboardingDocumentSimilarities   OnboardingDocumentSimilarity[]
+  onboardingFieldCorrections       OnboardingFieldCorrection[]
 
   @@map("organisations")
 }
@@ -212,6 +217,9 @@ model User {
   submittedOnboardingApprovals          OnboardingSession[]               @relation("OnboardingSessionFinancialApprovalSubmittedBy")
   approvedOnboardingApprovals           OnboardingSession[]               @relation("OnboardingSessionFinancialApprovalApprovedBy")
   uploadedOnboardingDocuments           OnboardingDocument[]
+  /// Intelligent Scheme Onboarding — Phase 2 document intelligence.
+  correctedOnboardingFields             OnboardingFieldCorrection[]       @relation("OnboardingFieldCorrectionCorrectedBy")
+  resolvedOnboardingValidationIssues    OnboardingValidationIssue[]       @relation("OnboardingValidationIssueResolvedBy")
 
   @@map("users")
 }
@@ -3221,6 +3229,9 @@ enum ActivityEventType {
   ONBOARDING_DOCUMENT_UPLOADED
   ONBOARDING_DOCUMENT_CLASSIFIED
   ONBOARDING_DOCUMENT_CLASSIFICATION_FAILED
+  ONBOARDING_DOCUMENT_EXTRACTED
+  ONBOARDING_DOCUMENT_EXTRACTION_FAILED
+  ONBOARDING_FIELD_CORRECTED
 }
 
 // --- Resident invitations (Slice 2 / M6.5) ---
@@ -4391,6 +4402,10 @@ enum AiChannel {
   WHATSAPP
   MOBILE
   API
+  /// A background ProcessingJob, not a live user request — document
+  /// interpretation/vision-fallback calls (Phase 2) have no conversation
+  /// and no request-time user to attribute to a WEB/MOBILE/API turn.
+  BACKGROUND_JOB
 }
 
 enum AiMessageRole {
@@ -4791,12 +4806,25 @@ model OnboardingDocument {
   status             OnboardingDocumentStatus   @default(UPLOADED)
   lastError          String?
 
+  /// Separate from `status` (which is purely about classification) —
+  /// tracks the Phase 2 extraction stage's own progress, so the frontend
+  /// can show "extracting..." for a document that is already CLASSIFIED.
+  /// NOT_APPLICABLE for UNCLASSIFIED (no contract exists to extract with)
+  /// — a real, visible outcome, never silently treated as "done".
+  extractionStatus OnboardingDocumentExtractionStatus @default(NOT_APPLICABLE)
+  extractionError  String?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   session      OnboardingSession @relation(fields: [onboardingSessionId], references: [id])
   organisation Organisation      @relation(fields: [organisationId], references: [id])
   uploadedBy   User              @relation(fields: [uploadedByUserId], references: [id])
+
+  extractedFields  OnboardingExtractedField[]
+  validationIssues OnboardingValidationIssue[]
+  similarTo        OnboardingDocumentSimilarity[] @relation("SimilarityFrom")
+  similarFrom      OnboardingDocumentSimilarity[] @relation("SimilarityTo")
 
   @@unique([onboardingSessionId, fileHash])
   @@index([onboardingSessionId])
@@ -4805,6 +4833,12 @@ model OnboardingDocument {
 
 enum ProcessingJobType {
   ONBOARDING_DOCUMENT_CLASSIFICATION
+  /// Phase 2 — runs interpret → vision-fallback → validate → assemble for
+  /// one document, once classification has produced a confident-enough
+  /// category. Enqueued by the classification handler's own success path,
+  /// never run inline inside it (keeps each job's lease/retry/timeout
+  /// accounting scoped to one real unit of work).
+  ONBOARDING_DOCUMENT_EXTRACTION
 }
 
 enum ProcessingJobStatus {
@@ -4851,4 +4885,167 @@ model ProcessingJob {
   @@index([status, leaseExpiresAt])
   @@index([organisationId])
   @@map("processing_jobs")
+}
+
+// --- Intelligent Scheme Onboarding — Phase 2 document intelligence ---
+//
+// Generalizes property-documents/nsw-strata-plan's own provenance/
+// validation shapes (ExtractedField<T>, validateLotsAndEntitlements's
+// issues[]) across all 14 onboarding document categories, instead of a
+// lot/UOE-specific implementation. Deliberately per-DOCUMENT, never
+// per-session: when two documents disagree on the same logical field,
+// both rows exist side by side — "conflicting source values preserved,
+// never silently overwritten" is a read-time reconciliation view over
+// this table, not something enforced at write time.
+
+enum OnboardingDocumentExtractionStatus {
+  NOT_APPLICABLE
+  PENDING
+  EXTRACTING
+  EXTRACTED
+  NEEDS_REVIEW
+  FAILED
+}
+
+enum ExtractionSourceType {
+  PDF_TEXT
+  OCR
+  VISION
+  AI_INTERPRETATION
+  CSV_PARSE
+  XLSX_PARSE
+  DERIVED
+}
+
+enum ExtractionConfidenceLevel {
+  HIGH
+  REVIEW
+  LOW
+}
+
+enum ValidationIssueSeverity {
+  INFO
+  REVIEW
+  BLOCKING
+}
+
+/// One extracted field value from one document, with full provenance.
+/// fieldPath is a dot/bracket path into that category's extraction
+/// contract (e.g. "balanceSheet.cashAtBank", "lots[2].unitEntitlement") —
+/// never one column per field, so a contract gaining a field needs no
+/// migration. `value` holds the CURRENT value (original or latest
+/// correction); see OnboardingFieldCorrection for the full history.
+model OnboardingExtractedField {
+  id                   String @id @default(cuid())
+  onboardingDocumentId String
+  organisationId       String
+
+  fieldPath String
+  value     Json
+
+  confidenceScore Decimal                   @db.Decimal(3, 2)
+  confidence      ExtractionConfidenceLevel
+
+  sourceType  ExtractionSourceType
+  sourcePage  Int?
+  sourceSheet String?
+  sourceRow   Int?
+  evidence    String?
+
+  /// Free-text identifier of the specific parser/interpreter call that
+  /// produced this value (e.g. "csv-parser:v1", "ai-interpreter:deepseek").
+  /// Never parsed/switched on — diagnostic only.
+  extractionMethod String
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  document     OnboardingDocument          @relation(fields: [onboardingDocumentId], references: [id])
+  organisation Organisation                @relation(fields: [organisationId], references: [id])
+  corrections  OnboardingFieldCorrection[]
+
+  @@unique([onboardingDocumentId, fieldPath])
+  @@index([onboardingDocumentId])
+  @@map("onboarding_extracted_fields")
+}
+
+/// Append-only — a human edit to OnboardingExtractedField.value never
+/// overwrites history in place; it adds a row here, then updates the
+/// field's current value. Satisfies the Phase 2 brief's explicit
+/// correction-history requirement, which the nsw-strata-plan manual-edit
+/// flow this generalizes never tracked.
+model OnboardingFieldCorrection {
+  id             String @id @default(cuid())
+  fieldId        String
+  organisationId String
+
+  previousValue Json
+  newValue      Json
+
+  correctedByUserId String
+  correctedAt       DateTime @default(now())
+  reason            String?
+
+  field        OnboardingExtractedField @relation(fields: [fieldId], references: [id])
+  organisation Organisation             @relation(fields: [organisationId], references: [id])
+  correctedBy  User                     @relation("OnboardingFieldCorrectionCorrectedBy", fields: [correctedByUserId], references: [id])
+
+  @@index([fieldId])
+  @@map("onboarding_field_corrections")
+}
+
+/// One deterministic validation finding for a document's extracted data —
+/// the generalized, severity-tagged issues[] pattern from
+/// nsw-strata-plan/validation.ts, applied per category instead of being
+/// lot/UOE-specific. Never auto-resolved: resolving a non-blocking issue
+/// is a human judgement call a validation re-run can't make for them.
+model OnboardingValidationIssue {
+  id                   String @id @default(cuid())
+  onboardingDocumentId String
+  organisationId       String
+
+  code      String
+  severity  ValidationIssueSeverity
+  message   String
+  fieldPath String?
+
+  resolvedByUserId String?
+  resolvedAt       DateTime?
+
+  createdAt DateTime @default(now())
+
+  document     OnboardingDocument @relation(fields: [onboardingDocumentId], references: [id])
+  organisation Organisation       @relation(fields: [organisationId], references: [id])
+  resolvedBy   User?              @relation("OnboardingValidationIssueResolvedBy", fields: [resolvedByUserId], references: [id])
+
+  @@index([onboardingDocumentId])
+  @@map("onboarding_validation_issues")
+}
+
+/// Exact-duplicate detection already exists via OnboardingDocument's own
+/// @@unique([onboardingSessionId, fileHash]). This covers what that
+/// constraint structurally cannot: a re-saved/re-exported copy of the
+/// same report (NEAR_DUPLICATE), or a newer edition of it
+/// (POSSIBLE_NEWER_VERSION, inferred only from a later extracted as-of/
+/// period date alongside high content overlap). Always a labelled hint
+/// for a human reviewer — never acted on automatically.
+model OnboardingDocumentSimilarity {
+  id             String @id @default(cuid())
+  organisationId String
+
+  documentId          String
+  similarToDocumentId String
+
+  similarityScore Decimal @db.Decimal(3, 2)
+  relationship    String
+
+  createdAt DateTime @default(now())
+
+  document          OnboardingDocument @relation("SimilarityFrom", fields: [documentId], references: [id])
+  similarToDocument OnboardingDocument @relation("SimilarityTo", fields: [similarToDocumentId], references: [id])
+  organisation      Organisation       @relation(fields: [organisationId], references: [id])
+
+  @@unique([documentId, similarToDocumentId])
+  @@index([organisationId])
+  @@map("onboarding_document_similarities")
 }

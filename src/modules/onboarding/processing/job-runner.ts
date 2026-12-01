@@ -28,6 +28,15 @@ export interface JobHandlerEntry {
    * caller-visible side effect (e.g. marking a document FAILED) based on
    * failure, so that side effect never races against an in-flight retry. */
   onFinalFailure?: (payload: Prisma.JsonValue, lastError: string) => Promise<void>;
+  /** Per-job-type overrides of the runner-wide timeout/lease (options.
+   * timeoutMs/leaseMs below) — classification finishes in well under a
+   * second, but an extraction job running OCR + an AI interpretation call
+   * (and possibly a vision fallback) genuinely needs minutes, not the
+   * runner-wide default. Falls back to the runner's own option, then the
+   * env default, when unset — existing single-timeout job types need no
+   * change. */
+  timeoutMs?: number;
+  leaseMs?: number;
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -123,12 +132,13 @@ export class ProcessingJobRunner {
         },
         orderBy: { createdAt: 'asc' },
         take: maxConcurrent,
-        select: { id: true },
+        select: { id: true, jobType: true },
       });
       if (candidates.length === 0) return;
 
-      const leaseExpiresAt = new Date(now.getTime() + leaseMs);
-      for (const { id } of candidates) {
+      for (const { id, jobType } of candidates) {
+        const jobLeaseMs = this.handlers[jobType]?.leaseMs ?? leaseMs;
+        const leaseExpiresAt = new Date(now.getTime() + jobLeaseMs);
         // Re-checks eligibility in the WHERE itself, so a job another
         // worker claimed between the findMany above and this update
         // simply doesn't match and is skipped — no lost-update risk.
@@ -167,7 +177,7 @@ export class ProcessingJobRunner {
       data: { status: 'RUNNING', startedAt: new Date() },
     });
 
-    const timeoutMs = this.options.timeoutMs ?? env.ONBOARDING_JOB_TIMEOUT_MS;
+    const timeoutMs = handler.timeoutMs ?? this.options.timeoutMs ?? env.ONBOARDING_JOB_TIMEOUT_MS;
     try {
       const result = await withTimeout(handler.run(job.payload), timeoutMs, `${job.jobType} job`);
       await this.prisma.processingJob.update({

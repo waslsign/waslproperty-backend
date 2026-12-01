@@ -1,5 +1,4 @@
 import type { AiChannel, PrismaClient } from '@prisma/client';
-import type { AiResourceContext } from '../ai.types.js';
 
 export interface RecordAiAuditEventInput {
   organisationId: string;
@@ -9,7 +8,13 @@ export interface RecordAiAuditEventInput {
   provider: string;
   model: string;
   toolNames: string[];
-  targetResource?: AiResourceContext;
+  /** Deliberately a plain string pair, not the M14 conversational
+   * AiResourceType union — this audit row's targetResourceType/Id columns
+   * are free-text metadata (see this service's own doc comment), used by
+   * any AI call site including background document-processing jobs
+   * (Phase 2) that have no reason to also be a valid frontend
+   * resource-link type. */
+  targetResource?: { resourceType: string; resourceId: string };
   success: boolean;
   latencyMs: number;
   inputTokens?: number;

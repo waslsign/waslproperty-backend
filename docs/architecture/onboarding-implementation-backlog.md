@@ -31,7 +31,7 @@ the end of each Phase 1 item below.
 
 ---
 
-## Phase 1 — Foundation (in progress this round)
+## Phase 1 — Foundation (complete)
 
 ### 1.1 `OnboardingSession` — persistent draft lifecycle
 
@@ -360,15 +360,83 @@ Phase 1 only needs `onboarding.manage` to gate session/document CRUD.
 
 ---
 
-## Phase 2 — Document intelligence (not started)
+## Phase 2 — Document intelligence (complete, at the Phase 2 completion gate)
 
-Extend the M15 pipeline (classifier → interpreter → vision-fallback → validation → draft) to the remaining 12
-document categories. Each category needs its own marker set (classification) and, where the document is
-structured enough, a deterministic parser (CSV/XLSX-shaped documents: lot entitlement schedule, trial
-balance/GL exports) or an AI interpreter schema (free-text/scanned documents: balance sheet, creditors report,
-cash management report). Add XLSX parsing (new dependency — evaluate `exceljs` vs `xlsx`, prefer whichever has
-the narrower security surface, given the brief's explicit concern about spreadsheet-content attacks). Extend
-`AiAuditEvent` coverage and wire the existing unused `ExecutionBudget` class into every AI call this phase adds.
+Full deliverable report: `docs/architecture/onboarding-phase2-completion-report.md` (extraction coverage matrix,
+real SP98390 results/accuracy, security review, known limitations, Phase 3 readiness). Summary:
+
+- Extended the M15 pipeline (classify → interpret → vision-fallback → validate) to all 14 document categories —
+  reused, never duplicated: `REGISTERED_STRATA_PLAN` calls directly into the existing
+  `property-documents/nsw-strata-plan` pipeline; the other 13 use a new generic, reusable
+  `CategoryExtractionContract` abstraction (`src/modules/onboarding/processing/extraction/`) — one contract per
+  category, never a hardcoded SP98390 value or layout. `LOT_ENTITLEMENT_SCHEDULE` and
+  `TRIAL_BALANCE_OR_GENERAL_LEDGER` get a deterministic CSV/XLSX parser path; everything else uses the generic AI
+  interpreter, with a shared prompt-injection defence (document text is always treated as data, never
+  instructions — see `ai-interpreter.ts`).
+- XLSX parsing: neither `exceljs` nor npm's `xlsx` package had a clean untrusted-input security record at
+  evaluation time (`exceljs` 4.4.0 had ~13 open unpatched advisories; npm's `xlsx` is unmaintained, fixed builds
+  exist only on SheetJS's own CDN) — the user's explicit decision was the vendored official SheetJS CDN build
+  (`vendor/xlsx-0.20.3.tgz`, patches the two known CVEs), with its own size/row-count/timeout caps layered on top
+  (`xlsx-reader.ts`, `env.ONBOARDING_XLSX_*`).
+- `AiAuditEvent` coverage: every interpretation call is now audited (previously zero coverage for document
+  extraction) — added a `BACKGROUND_JOB` `AiChannel` value and widened `AiAuditService`'s `targetResource` to a
+  plain string pair rather than reusing the M14 conversational `AiResourceType` union.
+- `ExecutionBudget` was evaluated and NOT reused as-is — its turn/tool-call accounting is shaped for a multi-turn
+  conversation, not a one-shot call from inside a durable background job that can retry across restarts. Built a
+  smaller, fail-closed `assertWithinExtractionBudget` instead (`budget.ts`), counting real persisted
+  `AiAuditEvent` rows so the budget holds across retries, reusing `AiBudgetExceededError`.
+- PII protection (new, user-raised finding): a dedicated `pii-redaction.ts` strips AU TFN/ABN/BSB/bank-account-
+  number patterns out of document text BEFORE it is ever sent to the AI provider — not redacted after the fact.
+  TFN/ABN use the real ATO/ABR checksum algorithms (not just digit-count) to keep false positives low; BSB/
+  account numbers (no public checksum) are caught via a label-line sweep, found necessary after a real SP98390
+  form's two-column "label row, then a value row below it" layout (both the BSB and account-number labels on
+  one line, both values on the next) broke a simpler same-line-proximity regex — rewritten to redact every digit
+  run on a labelled line and the line after it, erring toward over-redaction rather than risk a missed number.
+  Applied again as defense-in-depth on persisted field values. (No real identifier from that document is
+  reproduced anywhere in this repo or its docs — only the layout pattern that broke the first regex.)
+- Root-caused (not just documented) why a scanned strata plan's entitlement schedule extracted incomplete
+  (3 of 8 lots): `nsw-strata-plan/vision-fallback.ts`'s page-selection picked whichever weak-field page sorted
+  lowest numerically, so a scalar field's page (e.g. the address) could starve the entitlement schedule's own
+  page out of the single-page vision budget. Fixed by prioritising the schedule's own page(s) first — confirmed
+  against the real document: reconciliation went from MISMATCH (381 vs 1000) to RECONCILED (1000 vs 1000, all 8
+  lots recovered via vision).
+- Classification: added the OCR fallback Phase 1 explicitly deferred (scanned PDFs with no native text layer
+  are now OCR'd before falling back to filename-only) and real XLSX content classification — both confirmed
+  necessary, not speculative, against the real SP98390 sample set (every PDF that fell back to filename-only
+  under Phase 1 turned out to be genuinely scanned). Fixed a marker-weighting bug that misclassified a real
+  intake form (two independent content signals had been bundled into one OR-pattern instead of scored
+  separately) — fixed generically (score every independent signal on its own), not by hardcoding this
+  customer's document.
+- New provenance/review data model: `OnboardingExtractedField` (generalises nsw-strata-plan's own
+  `ExtractedField<T>` shape across all 14 categories), `OnboardingFieldCorrection` (append-only correction
+  history), `OnboardingValidationIssue` (generalises the existing severity-tagged `issues[]` pattern),
+  `OnboardingDocumentSimilarity` (exact dedup already existed via `fileHash`; this adds near-duplicate/possible-
+  newer-version detection via an order-insensitive Jaccard signature over extracted field values — confirmed
+  against the real two "Fund Balances" PDFs, correctly flagged despite differing date-string formatting).
+- New API surface: `GET .../documents/:id/extraction`, `GET .../documents/:id/source-url`,
+  `PATCH .../documents/:id/fields/:fieldId` (correction), `POST .../documents/:id/extraction/retry`,
+  `GET .../reconciliation` (session-wide cross-document conflict view, grouped by category+fieldPath — flags
+  disagreement, never merges it).
+- Frontend: a new Step 3 "Extraction Review" in `SchemeOnboardingWizardPage.tsx` — exception-driven (a
+  collapsed-by-default "everything else looks good" section, "needs your review" cards showing source evidence
+  inline with an immediate inline-correction control, a blocking-issue banner, a session-level cross-document
+  banner), document preview via the new source-url endpoint, per-document extraction retry. Stitch design: "Wasl
+  Property — Scheme Onboarding (Step 3: Extraction Review)", project `17365736688974073408`.
+- **Consolidation** (added to this phase's scope by explicit instruction): `CreatePropertyPage` now shows only
+  two entry points (Intelligent Onboarding, Manual) — the separate "Have a Strata Plan?" card is gone, but its
+  route (`/properties/new/strata-plan`) and `StrataPlanOnboardingPage` are untouched for backward compatibility
+  with any in-progress session using it. `StepIndicator` was redesigned compact/single-line (only the current
+  step's label renders in full; others are bare circles with a hover title) so the now-9-step wizard never wraps
+  — shared by this wizard, `StrataSetupWizardPage`, and `StrataPlanOnboardingPage`, all three get the fix.
+  Enabled the "Migrate an existing scheme" pathway, confirmed by research to be completely unreachable before
+  this phase (its button was `disabled={!routePropertyId}` with no property-picker UI anywhere and no route that
+  ever supplied one) — added an in-wizard property picker reusing the existing `GET /properties?search=`
+  endpoint (zero new backend work). A session's document/category requirements are now pathway-aware guidance
+  text only, never a hard gate (confirmed: the backend enforces no minimum document count or category mix, and
+  the Upload Documents step's own "Continue" was never gated on a count either) — a scheme with only a strata
+  plan can reach Step 3 exactly like one with a full financial handover set. Phase 3+'s actual financial
+  migration/activation logic was deliberately NOT front-loaded here — the migration pathway's later steps
+  (scheme-lots onward) remain the same "not built yet" placeholder as the new-scheme pathway.
 
 ## Phase 3 — Scheme, lots, people (not started)
 

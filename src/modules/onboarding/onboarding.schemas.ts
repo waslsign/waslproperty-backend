@@ -83,3 +83,13 @@ export const reclassifyOnboardingDocumentSchema = z.object({
 export type ReclassifyOnboardingDocumentInput = z.infer<
   typeof reclassifyOnboardingDocumentSchema
 >;
+
+/** `value` is deliberately unvalidated beyond basic JSON-ability — a
+ * corrected value's shape depends on which category/fieldPath it
+ * belongs to (a string, a number, a whole row), the same way the
+ * extraction pipeline itself produces untyped JSON per field. */
+export const correctExtractedFieldSchema = z.object({
+  value: z.union([z.string(), z.number(), z.boolean(), z.null()]),
+  reason: z.string().trim().max(500).optional(),
+});
+export type CorrectExtractedFieldInput = z.infer<typeof correctExtractedFieldSchema>;

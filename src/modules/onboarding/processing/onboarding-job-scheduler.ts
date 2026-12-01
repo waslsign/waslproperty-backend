@@ -1,6 +1,8 @@
 import { getPrismaClient } from '../../../lib/prisma.js';
+import { env } from '../../../config/env.js';
 import { ProcessingJobRunner } from './job-runner.js';
 import { createClassificationJobHandler } from '../onboarding-document.service.js';
+import { createExtractionJobHandler } from '../onboarding-extraction.service.js';
 
 let instance: ProcessingJobRunner | undefined;
 
@@ -13,7 +15,22 @@ export function getOnboardingJobRunner(): ProcessingJobRunner {
   if (!instance) {
     const prisma = getPrismaClient();
     instance = new ProcessingJobRunner(prisma, {
-      ONBOARDING_DOCUMENT_CLASSIFICATION: createClassificationJobHandler(prisma),
+      // Per-type timeout/lease override (job-runner.ts) — classification
+      // now OCRs a scanned PDF with no native text layer (Phase 2) before
+      // falling back to filename-only, so it's no longer the sub-second
+      // operation the runner-wide default was sized for.
+      ONBOARDING_DOCUMENT_CLASSIFICATION: {
+        ...createClassificationJobHandler(prisma),
+        timeoutMs: env.ONBOARDING_EXTRACTION_JOB_TIMEOUT_MS,
+        leaseMs: env.ONBOARDING_EXTRACTION_JOB_LEASE_MS,
+      },
+      // Extraction runs OCR + an AI call (and possibly a vision fallback),
+      // genuinely minutes — same reasoning, same budget.
+      ONBOARDING_DOCUMENT_EXTRACTION: {
+        ...createExtractionJobHandler(prisma),
+        timeoutMs: env.ONBOARDING_EXTRACTION_JOB_TIMEOUT_MS,
+        leaseMs: env.ONBOARDING_EXTRACTION_JOB_LEASE_MS,
+      },
     });
   }
   return instance;

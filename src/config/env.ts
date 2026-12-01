@@ -240,6 +240,32 @@ const envSchema = z.object({
   ONBOARDING_JOB_MAX_CONCURRENT: z.coerce.number().default(5),
   ONBOARDING_JOB_TIMEOUT_MS: z.coerce.number().default(30000),
 
+  // --- Intelligent Scheme Onboarding — Phase 2 document intelligence ---
+  // The extraction job (OCR + AI interpretation + a possible vision
+  // fallback) genuinely needs minutes, not classification's sub-second
+  // default — see job-runner.ts's per-job-type timeout/lease override.
+  // Reuses DOCUMENT_ANALYSIS_TOTAL_TIMEOUT_MS's own budget (the M15
+  // pipeline this extends already proved that bound is enough for a full
+  // render->OCR->AI->validate run).
+  ONBOARDING_EXTRACTION_JOB_TIMEOUT_MS: z.coerce.number().default(240000),
+  ONBOARDING_EXTRACTION_JOB_LEASE_MS: z.coerce.number().default(300000),
+  // Fail-closed AI execution budget for document extraction — bounds a
+  // stuck retry/vision loop on one document, and total AI spend across one
+  // onboarding session, independently of the M14 conversational
+  // ExecutionBudget (whose turn/tool-call accounting doesn't fit a
+  // one-shot-per-document call shape — see onboarding-implementation-
+  // backlog.md's Phase 2 section for why this isn't a literal reuse).
+  ONBOARDING_EXTRACTION_MAX_AI_CALLS_PER_DOCUMENT: z.coerce.number().default(6),
+  ONBOARDING_EXTRACTION_MAX_AI_CALLS_PER_SESSION: z.coerce.number().default(150),
+  // Zip-bomb/decompression-bomb and resource-exhaustion guards for XLSX
+  // parsing (SheetJS, vendored from the official CDN build — see
+  // vendor/xlsx-0.20.3.tgz — rather than the stale/unmaintained npm
+  // package; neither this nor exceljs has a clean untrusted-input security
+  // record, so these caps are a deliberate second layer, not a formality).
+  ONBOARDING_XLSX_MAX_UNCOMPRESSED_BYTES: z.coerce.number().default(50 * 1024 * 1024),
+  ONBOARDING_XLSX_MAX_ROWS_PER_SHEET: z.coerce.number().default(20000),
+  ONBOARDING_XLSX_PARSE_TIMEOUT_MS: z.coerce.number().default(20000),
+
   // --- Vision fallback (M15.1) ---
   // A SEPARATE kill switch from AI_ENABLED — OCR+text-interpretation
   // stays the default path even when general AI is on; vision only runs

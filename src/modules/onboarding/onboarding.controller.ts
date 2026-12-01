@@ -1,9 +1,13 @@
 import type { Request, Response } from 'express';
-import { UnauthorizedError } from '../../errors/AppError.js';
+import { NotFoundError, UnauthorizedError } from '../../errors/AppError.js';
 import { getPrismaClient } from '../../lib/prisma.js';
+import { presignGet } from '../../lib/s3.js';
 import { OnboardingSessionService } from './onboarding-session.service.js';
 import { OnboardingDocumentService } from './onboarding-document.service.js';
+import { OnboardingExtractionReviewService } from './onboarding-extraction-review.service.js';
+import { retryExtraction } from './onboarding-extraction.service.js';
 import {
+  correctExtractedFieldSchema,
   createOnboardingSessionSchema,
   presignOnboardingDocumentSchema,
   reclassifyOnboardingDocumentSchema,
@@ -13,6 +17,7 @@ import {
 
 const sessionService = new OnboardingSessionService(getPrismaClient());
 const documentService = new OnboardingDocumentService(getPrismaClient());
+const extractionReviewService = new OnboardingExtractionReviewService(getPrismaClient());
 
 function requireAuth(req: Request) {
   if (!req.auth) throw new UnauthorizedError();
@@ -109,6 +114,58 @@ export async function removeOnboardingDocument(req: Request, res: Response) {
   const result = await documentService.remove(
     auth.organisationId,
     req.params.documentId as string,
+  );
+  res.json(result);
+}
+
+export async function getOnboardingDocumentSourceUrl(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const prisma = getPrismaClient();
+  const document = await prisma.onboardingDocument.findFirst({
+    where: { id: req.params.documentId as string, organisationId: auth.organisationId },
+  });
+  if (!document) throw new NotFoundError('Onboarding document not found');
+  const url = await presignGet(document.storageKey);
+  res.json({ url });
+}
+
+export async function getOnboardingDocumentExtraction(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const result = await extractionReviewService.getExtraction(
+    auth.organisationId,
+    req.params.documentId as string,
+  );
+  res.json(result);
+}
+
+export async function retryOnboardingDocumentExtraction(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const document = await retryExtraction(
+    getPrismaClient(),
+    auth.organisationId,
+    req.params.documentId as string,
+  );
+  res.json(document);
+}
+
+export async function correctOnboardingExtractedField(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const input = correctExtractedFieldSchema.parse(req.body);
+  const field = await extractionReviewService.correctField(
+    auth.organisationId,
+    req.params.documentId as string,
+    req.params.fieldId as string,
+    auth.userId,
+    input,
+  );
+  res.json(field);
+}
+
+export async function getOnboardingReconciliation(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const result = await extractionReviewService.getReconciliation(
+    auth.organisationId,
+    req.params.id as string,
   );
   res.json(result);
 }

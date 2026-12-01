@@ -1,26 +1,30 @@
 import * as mupdf from 'mupdf';
 import type { OnboardingDocumentCategory } from '@prisma/client';
+import { PdfOcrExtractionProvider } from '../../property-documents/providers/pdf-ocr-extraction.provider.js';
+import { readXlsxAsRecords } from './extraction/xlsx-reader.js';
 
 /**
- * Phase 1 scope: DETERMINISTIC classification only — filename keywords,
+ * Phase 1 built DETERMINISTIC classification only — filename keywords,
  * file extension, and (for PDFs with a usable native text layer) the same
  * evidence-based weighted-marker scoring pattern as
- * property-documents/nsw-strata-plan/classifier.ts, extended with a
- * marker set per onboarding document category instead of just one.
- *
- * Deliberately NO OCR and NO AI call here — a scanned PDF with no usable
- * native text layer is classified UNCLASSIFIED with a clear reason,
- * for a human to resolve manually, rather than guessed at. Real
- * OCR/AI-assisted classification for scanned documents is Phase 2's job
- * (decision #6: "prefer deterministic extraction for structured
- * documents; use AI where ... necessary" — Phase 1 is building the
- * durable processing foundation, not front-loading Phase 2's per-type
- * extraction work).
+ * property-documents/nsw-strata-plan/classifier.ts. Phase 2 adds the OCR
+ * fallback Phase 1 explicitly deferred: a scanned PDF with no native text
+ * layer is now OCR'd (reusing the same PdfOcrExtractionProvider the
+ * extraction stage and nsw-strata-plan both already use) before falling
+ * back to filename-only — confirmed necessary in practice, not
+ * speculative: every real SP98390 PDF that fell back to filename-only
+ * confidence under Phase 1 turned out to be a genuinely scanned PDF with
+ * zero native text (REGISTERED_STRATA_PLAN and both Stratafy intake
+ * forms), not a marker-matching gap. Still deliberately NO AI call here —
+ * OCR text goes through the exact same deterministic marker scoring as
+ * native text, never a model guess at the category.
  */
 
 const NATIVE_TEXT_MIN_CHARS = 200;
 const MAX_PAGES_TO_SCAN = 4;
 const CONFIDENT_THRESHOLD = 0.5;
+
+const ocrProvider = new PdfOcrExtractionProvider();
 
 export interface ClassificationResult {
   category: OnboardingDocumentCategory;
@@ -53,7 +57,24 @@ const MARKER_SETS: MarkerSet[] = [
   {
     category: 'NON_FINANCIAL_INTAKE_FORM',
     filenameKeywords: /non[\s_-]*financial/i,
-    textMarkers: [{ pattern: /NEW\s+BUILDING\s+SETUP|MANAGING\s+COMPANY\s+DETAILS/i, weight: 0.4 }],
+    // Two INDEPENDENT markers, not one OR-bundled pattern — unlike the
+    // OR patterns elsewhere in this file (genuine synonyms for the same
+    // single fact, e.g. "BANK STATEMENT"/"BANK RECONCILIATION"), these
+    // are two different sections of the same form, and a real instance
+    // of this form has BOTH. Bundling them into one 0.4-weight marker
+    // meant a real intake form scored the same 0.4 whether it had one
+    // phrase or both — confirmed to misclassify against a real SP98390
+    // intake form that also happened to mention "strata roll" (as an
+    // attached file's label, not as an actual roll) and so scored higher
+    // on STRATA_ROLL_OR_LOT_ROLL's single 0.5-weight marker instead.
+    // Scoring both signals independently, the way every other
+    // multi-marker category here already does, is the generic fix — it
+    // rewards genuinely having both sections, it doesn't hardcode
+    // anything about this one customer's document.
+    textMarkers: [
+      { pattern: /NEW\s+BUILDING\s+SETUP/i, weight: 0.4 },
+      { pattern: /MANAGING\s+COMPANY\s+DETAILS/i, weight: 0.35 },
+    ],
   },
   {
     category: 'FINANCIAL_INTAKE_FORM',
@@ -153,6 +174,42 @@ function classifyCsv(fileName: string, csvText: string): ClassificationResult {
   return classifyByFilenameOnly(fileName, 'No recognised lot/entitlement CSV header found.');
 }
 
+/** Shared by both the native-text and OCR'd-text PDF paths — scores every
+ * marker set against whatever text was obtained, so OCR text is held to
+ * exactly the same deterministic bar as native text, never a looser one. */
+function scoreMarkers(
+  text: string,
+): { category: OnboardingDocumentCategory; score: number; matched: string[] } | null {
+  let best: { category: OnboardingDocumentCategory; score: number; matched: string[] } | null = null;
+  for (const set of MARKER_SETS) {
+    const matched = set.textMarkers.filter((m) => m.pattern.test(text));
+    const score = Math.min(1, matched.reduce((sum, m) => sum + m.weight, 0));
+    if (score > 0 && (!best || score > best.score)) {
+      best = { category: set.category, score, matched: matched.map((m) => m.pattern.source) };
+    }
+  }
+  return best;
+}
+
+/** Same structural check as classifyCsv, over an XLSX export's first
+ * sheet — Phase 1 had no XLSX parser at all; Phase 2 adds one (the
+ * vendored SheetJS CDN build — see xlsx-reader.ts's own doc comment on
+ * why), so this is no longer filename-only either. */
+async function classifyXlsx(fileName: string, fileBytes: Buffer): Promise<ClassificationResult> {
+  const sheets = await readXlsxAsRecords(fileBytes);
+  const headers = Object.keys(sheets[0]?.rows[0] ?? {});
+  const hasLotOrUnit = headers.some((h) => /\b(lot|unit)\b/.test(h));
+  const hasEntitlement = headers.some((h) => /entitlement/.test(h));
+  if (hasLotOrUnit && hasEntitlement) {
+    return {
+      category: 'LOT_ENTITLEMENT_SCHEDULE',
+      confidence: 0.9,
+      evidence: `XLSX header matches lot/unit + entitlement columns: "${headers.join(', ')}"`,
+    };
+  }
+  return classifyByFilenameOnly(fileName, 'No recognised lot/entitlement XLSX header found.');
+}
+
 function classifyByFilenameOnly(fileName: string, extraNote: string): ClassificationResult {
   for (const set of MARKER_SETS) {
     if (set.filenameKeywords.test(fileName)) {
@@ -170,63 +227,73 @@ function classifyByFilenameOnly(fileName: string, extraNote: string): Classifica
   };
 }
 
-/**
- * `fileBytes` is omitted for CSV/XLSX today's Phase 1 handles purely by
- * filename + (for CSV) a cheap text read — no XLSX parser dependency
- * exists yet (Phase 2 adds one, per decision #6).
- */
-export function classifyDocument(input: {
+/** Image files have no analogous "native text" step — OCR is the only
+ * way to read them at all, so this always runs it (bounded to
+ * MAX_PAGES_TO_SCAN — a single-page image is pageCount 1 regardless). */
+async function classifyImage(fileName: string, fileBytes: Buffer): Promise<ClassificationResult> {
+  const ocr = await ocrProvider.extract(fileBytes, MAX_PAGES_TO_SCAN);
+  const text = ocr.pages.map((p) => p.text).join('\n');
+  const best = scoreMarkers(text);
+  if (best && best.score >= CONFIDENT_THRESHOLD) {
+    return {
+      category: best.category,
+      confidence: best.score,
+      evidence: `Matched OCR'd content markers: ${best.matched.join(', ')}`,
+    };
+  }
+  return classifyByFilenameOnly(
+    fileName,
+    best ? `Best OCR content match (${best.category}) scored below the confidence threshold.` : 'No recognised markers found in the OCR text.',
+  );
+}
+
+export async function classifyDocument(input: {
   fileName: string;
   contentType: string;
   fileBytes: Buffer;
-}): ClassificationResult {
+}): Promise<ClassificationResult> {
   const { fileName, contentType, fileBytes } = input;
 
   if (contentType === 'text/csv') {
     return classifyCsv(fileName, fileBytes.toString('utf-8'));
   }
 
-  if (
-    contentType === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
-    contentType.startsWith('image/')
-  ) {
-    return classifyByFilenameOnly(
-      fileName,
-      contentType.startsWith('image/')
-        ? 'Image files are classified by filename only in Phase 1.'
-        : 'XLSX content parsing is not yet implemented (Phase 2) — classified by filename only.',
-    );
+  if (contentType.startsWith('image/')) {
+    return classifyImage(fileName, fileBytes);
+  }
+
+  if (contentType === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') {
+    return classifyXlsx(fileName, fileBytes);
   }
 
   if (contentType === 'application/pdf') {
-    const { text, usable } = nativePdfText(fileBytes);
+    const { text: nativeText, usable } = nativePdfText(fileBytes);
+    let text = nativeText;
+    let sourceNote = 'native PDF text';
     if (!usable) {
-      return classifyByFilenameOnly(
-        fileName,
-        'This looks like a scanned PDF with no usable text layer — OCR-based classification is Phase 2.',
-      );
+      // Phase 1 stopped here (filename-only). Phase 2 OCRs it instead —
+      // reusing the exact same provider the extraction stage and
+      // nsw-strata-plan both already use — before giving up to
+      // filename-only, confirmed necessary against the real SP98390
+      // sample set (see this file's own top-of-file doc comment).
+      const ocr = await ocrProvider.extract(fileBytes, MAX_PAGES_TO_SCAN);
+      text = ocr.pages.map((p) => p.text).join('\n');
+      sourceNote = `OCR (${ocr.engine})`;
     }
-    let best: { category: OnboardingDocumentCategory; score: number; matched: string[] } | null =
-      null;
-    for (const set of MARKER_SETS) {
-      const matched = set.textMarkers.filter((m) => m.pattern.test(text));
-      const score = Math.min(1, matched.reduce((sum, m) => sum + m.weight, 0));
-      if (score > 0 && (!best || score > best.score)) {
-        best = { category: set.category, score, matched: matched.map((m) => m.pattern.source) };
-      }
-    }
+
+    const best = scoreMarkers(text);
     if (best && best.score >= CONFIDENT_THRESHOLD) {
       return {
         category: best.category,
         confidence: best.score,
-        evidence: `Matched content markers: ${best.matched.join(', ')}`,
+        evidence: `Matched ${sourceNote} content markers: ${best.matched.join(', ')}`,
       };
     }
     return classifyByFilenameOnly(
       fileName,
       best
-        ? `Best content match (${best.category}) scored below the confidence threshold.`
-        : 'No recognised content markers found in the extracted text.',
+        ? `Best ${sourceNote} content match (${best.category}) scored below the confidence threshold.`
+        : `No recognised content markers found in the ${sourceNote}.`,
     );
   }
 

@@ -4,7 +4,11 @@ import { requireCapability } from '../../middlewares/authorize.middleware.js';
 import { asyncHandler } from '../../middlewares/asyncHandler.js';
 import {
   cancelOnboardingSession,
+  correctOnboardingExtractedField,
   createOnboardingSession,
+  getOnboardingDocumentExtraction,
+  getOnboardingDocumentSourceUrl,
+  getOnboardingReconciliation,
   getOnboardingSession,
   listOnboardingDocuments,
   listOnboardingSessions,
@@ -13,6 +17,7 @@ import {
   registerOnboardingDocument,
   removeOnboardingDocument,
   retryOnboardingDocument,
+  retryOnboardingDocumentExtraction,
   updateOnboardingGettingStarted,
 } from './onboarding.controller.js';
 
@@ -42,3 +47,20 @@ onboardingRouter.delete(
   '/:id/documents/:documentId',
   asyncHandler(removeOnboardingDocument),
 );
+onboardingRouter.get(
+  '/:id/documents/:documentId/source-url',
+  asyncHandler(getOnboardingDocumentSourceUrl),
+);
+onboardingRouter.get(
+  '/:id/documents/:documentId/extraction',
+  asyncHandler(getOnboardingDocumentExtraction),
+);
+onboardingRouter.post(
+  '/:id/documents/:documentId/extraction/retry',
+  asyncHandler(retryOnboardingDocumentExtraction),
+);
+onboardingRouter.patch(
+  '/:id/documents/:documentId/fields/:fieldId',
+  asyncHandler(correctOnboardingExtractedField),
+);
+onboardingRouter.get('/:id/reconciliation', asyncHandler(getOnboardingReconciliation));

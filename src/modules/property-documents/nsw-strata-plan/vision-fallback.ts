@@ -71,23 +71,41 @@ function detectCriticalGaps(extraction: StrataPlanExtraction): string[] {
  * (even a low-confidence OCR reading usually still names the right
  * page); falls back to page 1 only when nothing points anywhere, since
  * the Schedule of Unit Entitlement and the plan's identifying details
- * are domain-known to always live on the Form 1 administration sheet. */
+ * are domain-known to always live on the Form 1 administration sheet.
+ *
+ * The entitlement schedule's own page(s) are tried FIRST, ahead of a
+ * scalar field's page (plan number/address) — found and fixed against a
+ * real scanned plan where the schedule page and the address page
+ * differed and DOCUMENT_ANALYSIS_VISION_MAX_PAGES's default of 1 meant
+ * only one of them could be checked: sorting purely by page number let
+ * page 1 (address) win the single slot while the schedule — the far
+ * more consequential field, since a wrong lot/UOE schedule misallocates
+ * levies across every owner — never got a second look at all. Confirmed
+ * via a real SP98390 run: without this ordering, vision "succeeded" (it
+ * upgraded the address) while the schedule stayed at its flawed 3-of-8-
+ * lots OCR reading, a dangerous "looks done" false confidence. */
 function selectCandidatePages(extraction: StrataPlanExtraction, maxPages: number): number[] {
-  const candidates = new Set<number>();
-  const addIfPresent = (pageNumber: number | null) => {
-    if (pageNumber !== null) candidates.add(pageNumber);
+  const schedulePages = new Set<number>();
+  const otherPages = new Set<number>();
+  const addIfPresent = (set: Set<number>, pageNumber: number | null) => {
+    if (pageNumber !== null) set.add(pageNumber);
   };
-  addIfPresent(extraction.entitlementSchedule.declaredTotal.source.pageNumber);
+  addIfPresent(schedulePages, extraction.entitlementSchedule.declaredTotal.source.pageNumber);
   for (const lot of extraction.entitlementSchedule.lots) {
-    addIfPresent(lot.lotNumber.source.pageNumber);
-    addIfPresent(lot.unitsOfEntitlement.source.pageNumber);
+    addIfPresent(schedulePages, lot.lotNumber.source.pageNumber);
+    addIfPresent(schedulePages, lot.unitsOfEntitlement.source.pageNumber);
   }
-  addIfPresent(extraction.plan.planNumber.source.pageNumber);
-  addIfPresent(extraction.plan.address.source.pageNumber);
-  if (candidates.size === 0) candidates.add(1);
-  return Array.from(candidates)
-    .sort((a, b) => a - b)
-    .slice(0, maxPages);
+  addIfPresent(otherPages, extraction.plan.planNumber.source.pageNumber);
+  addIfPresent(otherPages, extraction.plan.address.source.pageNumber);
+
+  const ordered = [
+    ...Array.from(schedulePages).sort((a, b) => a - b),
+    ...Array.from(otherPages)
+      .sort((a, b) => a - b)
+      .filter((p) => !schedulePages.has(p)),
+  ];
+  if (ordered.length === 0) ordered.push(1);
+  return ordered.slice(0, maxPages);
 }
 
 function renderCandidatePages(

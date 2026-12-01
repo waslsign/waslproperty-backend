@@ -4,11 +4,13 @@ import type {
   StrataPlanExtraction,
 } from '../../src/modules/property-documents/nsw-strata-plan/extraction.types.js';
 
-const { chatMock, getVisionProviderMock, isVisionPlatformAvailableMock } = vi.hoisted(() => ({
-  chatMock: vi.fn(),
-  getVisionProviderMock: vi.fn(),
-  isVisionPlatformAvailableMock: vi.fn(),
-}));
+const { chatMock, getVisionProviderMock, isVisionPlatformAvailableMock, renderPageToPngMock } =
+  vi.hoisted(() => ({
+    chatMock: vi.fn(),
+    getVisionProviderMock: vi.fn(),
+    isVisionPlatformAvailableMock: vi.fn(),
+    renderPageToPngMock: vi.fn(() => Buffer.from('fake-png-bytes')),
+  }));
 
 vi.mock('../../src/modules/ai/providers/vision-provider-factory.js', () => ({
   getVisionProvider: getVisionProviderMock,
@@ -16,7 +18,7 @@ vi.mock('../../src/modules/ai/providers/vision-provider-factory.js', () => ({
 }));
 
 vi.mock('../../src/modules/property-documents/providers/pdf-page-renderer.js', () => ({
-  renderPageToPng: vi.fn(() => Buffer.from('fake-png-bytes')),
+  renderPageToPng: renderPageToPngMock,
 }));
 
 vi.mock('mupdf', () => ({
@@ -97,6 +99,7 @@ describe('runVisionFallbackIfNeeded', () => {
     chatMock.mockReset();
     getVisionProviderMock.mockReset();
     isVisionPlatformAvailableMock.mockReset();
+    renderPageToPngMock.mockClear();
     getVisionProviderMock.mockReturnValue({
       name: 'deepseek',
       model: 'deepseek-flash',
@@ -385,6 +388,57 @@ describe('runVisionFallbackIfNeeded', () => {
     expect(result.visionAssist.error).toContain('timeout');
     expect(result.extraction).toBe(original); // unchanged, not a crash
   });
+
+  it(
+    "prioritises the entitlement schedule's own page over a scalar field's page when the vision " +
+      'page budget can only fit one — regression for a real bug: a scanned plan with a low-' +
+      "confidence address on page 1 and an incomplete schedule on page 3 had vision \"succeed\" " +
+      'by re-reading the address while the schedule (the far more consequential field) never got ' +
+      'a second look at all, silently keeping its flawed partial OCR reading',
+    async () => {
+      isVisionPlatformAvailableMock.mockReturnValue(true);
+      const lotOnPage3 = lot('1', 144, 'REVIEW');
+      lotOnPage3.lotNumber.source.pageNumber = 3;
+      lotOnPage3.unitsOfEntitlement.source.pageNumber = 3;
+      const partialScheduleOnLaterPage = baseExtraction({
+        plan: {
+          ...baseExtraction().plan,
+          address: field('87 Frederick Street', 'LOW', 1), // weak field on page 1
+        },
+        entitlementSchedule: {
+          lots: [lotOnPage3], // only 1 of several real lots, pointing at page 3
+          declaredTotal: field(1000, 'REVIEW', 3),
+          calculatedTotal: 144,
+          reconciliationStatus: 'MISMATCH', // triggers vision, same as NO_LOTS_EXTRACTED would
+        },
+      });
+
+      chatMock.mockResolvedValueOnce(
+        visionContent({
+          lots: [
+            { lotNumber: '1', entitlementValue: 144 },
+            { lotNumber: '2', entitlementValue: 500 },
+            { lotNumber: '3', entitlementValue: 356 },
+          ],
+          declaredTotalUoe: 1000,
+          planNumber: null,
+          address: null,
+        }),
+      );
+
+      await runVisionFallbackIfNeeded({
+        pdfBytes: Buffer.from('%PDF'),
+        extraction: partialScheduleOnLaterPage,
+        ocrRotationDeg: 0,
+      });
+
+      // DOCUMENT_ANALYSIS_VISION_MAX_PAGES defaults to 1 — only one page could be rendered.
+      // Before the fix, page 1 (the address) would win by sorting lowest; the fix means page 3
+      // (the schedule) wins instead.
+      expect(renderPageToPngMock).toHaveBeenCalledTimes(1);
+      expect(renderPageToPngMock.mock.calls[0]![0]).toMatchObject({ index: 2 }); // page 3 = 0-based index 2
+    },
+  );
 
   it('is bounded: at most DOCUMENT_ANALYSIS_VISION_MAX_RETRIES+1 provider calls on repeatedly invalid output', async () => {
     isVisionPlatformAvailableMock.mockReturnValue(true);

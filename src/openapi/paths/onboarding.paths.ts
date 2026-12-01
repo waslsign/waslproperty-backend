@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  correctExtractedFieldSchema,
   createOnboardingSessionSchema,
   presignOnboardingDocumentSchema,
   reclassifyOnboardingDocumentSchema,
@@ -10,12 +11,16 @@ import { commonErrors, jsonContent } from '../components/common.schemas.js';
 import { registry, SECURITY_CUSTOMER } from '../registry.js';
 
 /**
- * Intelligent Scheme Onboarding — Phase 1 foundation. See
- * docs/architecture/onboarding-phase0-assessment.md and
- * docs/architecture/onboarding-implementation-backlog.md §1.
+ * Intelligent Scheme Onboarding — Phase 1 foundation (session/document
+ * lifecycle, classification) and Phase 2 (document intelligence:
+ * extraction, provenance, correction, cross-document reconciliation). See
+ * docs/architecture/onboarding-phase0-assessment.md,
+ * docs/architecture/onboarding-implementation-backlog.md §1-2, and
+ * docs/architecture/onboarding-phase2-completion-report.md.
  */
 
 const TAG = 'Scheme Onboarding (Phase 1)';
+const TAG_PHASE2 = 'Scheme Onboarding (Phase 2 — Document Intelligence)';
 
 const sessionIdPathParam = registry.register(
   'OnboardingSessionIdPathParam',
@@ -24,6 +29,10 @@ const sessionIdPathParam = registry.register(
 const sessionDocumentIdPathParam = registry.register(
   'OnboardingSessionDocumentIdPathParam',
   z.object({ id: z.string(), documentId: z.string() }),
+);
+const sessionDocumentFieldIdPathParam = registry.register(
+  'OnboardingSessionDocumentFieldIdPathParam',
+  z.object({ id: z.string(), documentId: z.string(), fieldId: z.string() }),
 );
 
 const onboardingSessionSchema = z.object({
@@ -73,8 +82,74 @@ const onboardingDocumentSchema = z.object({
     'FAILED',
   ]),
   lastError: z.string().nullable(),
+  extractionStatus: z.enum([
+    'NOT_APPLICABLE',
+    'PENDING',
+    'EXTRACTING',
+    'EXTRACTED',
+    'NEEDS_REVIEW',
+    'FAILED',
+  ]),
+  extractionError: z.string().nullable(),
   createdAt: z.string(),
   updatedAt: z.string(),
+});
+
+const extractedFieldCorrectionSchema = z.object({
+  id: z.string(),
+  fieldId: z.string(),
+  previousValue: z.unknown(),
+  newValue: z.unknown(),
+  correctedByUserId: z.string(),
+  correctedAt: z.string(),
+  reason: z.string().nullable(),
+});
+
+const extractedFieldSchema = z.object({
+  id: z.string(),
+  onboardingDocumentId: z.string(),
+  fieldPath: z.string(),
+  value: z.unknown(),
+  confidenceScore: z.string(),
+  confidence: z.enum(['HIGH', 'REVIEW', 'LOW']),
+  sourceType: z.enum([
+    'PDF_TEXT',
+    'OCR',
+    'VISION',
+    'AI_INTERPRETATION',
+    'DERIVED',
+    'CSV_PARSE',
+    'XLSX_PARSE',
+  ]),
+  sourcePage: z.number().nullable(),
+  sourceSheet: z.string().nullable(),
+  sourceRow: z.number().nullable(),
+  evidence: z.string().nullable(),
+  extractionMethod: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  corrections: z.array(extractedFieldCorrectionSchema),
+});
+
+const validationIssueSchema = z.object({
+  id: z.string(),
+  onboardingDocumentId: z.string(),
+  code: z.string(),
+  severity: z.enum(['INFO', 'REVIEW', 'BLOCKING']),
+  message: z.string(),
+  fieldPath: z.string().nullable(),
+  resolvedByUserId: z.string().nullable(),
+  resolvedAt: z.string().nullable(),
+  createdAt: z.string(),
+});
+
+const documentSimilaritySchema = z.object({
+  id: z.string(),
+  documentId: z.string(),
+  similarToDocumentId: z.string(),
+  similarityScore: z.string(),
+  relationship: z.enum(['NEAR_DUPLICATE', 'POSSIBLE_NEWER_VERSION']),
+  createdAt: z.string(),
 });
 
 registry.registerPath({
@@ -274,6 +349,117 @@ registry.registerPath({
   request: { params: sessionDocumentIdPathParam },
   responses: {
     200: jsonContent(z.object({ id: z.string() }), 'Removed document id.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/onboarding-sessions/{id}/documents/{documentId}/source-url',
+  operationId: 'getOnboardingDocumentSourceUrl',
+  tags: [TAG_PHASE2],
+  summary: 'Get a short-lived S3 GET URL to preview/download the original document.',
+  security: SECURITY_CUSTOMER,
+  request: { params: sessionDocumentIdPathParam },
+  responses: {
+    200: jsonContent(z.object({ url: z.string() }), 'Presigned download URL.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/onboarding-sessions/{id}/documents/{documentId}/extraction',
+  operationId: 'getOnboardingDocumentExtraction',
+  tags: [TAG_PHASE2],
+  summary: 'Get one document\'s extracted fields, validation issues, and near-duplicate flags.',
+  security: SECURITY_CUSTOMER,
+  request: { params: sessionDocumentIdPathParam },
+  responses: {
+    200: jsonContent(
+      z.object({
+        document: onboardingDocumentSchema,
+        fields: z.array(extractedFieldSchema),
+        issues: z.array(validationIssueSchema),
+        similarities: z.array(documentSimilaritySchema),
+      }),
+      'Document extraction detail.',
+    ),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/onboarding-sessions/{id}/documents/{documentId}/extraction/retry',
+  operationId: 'retryOnboardingDocumentExtraction',
+  tags: [TAG_PHASE2],
+  summary: 'Re-enqueue extraction for a FAILED or NEEDS_REVIEW document — separate from /retry, which retries classification.',
+  security: SECURITY_CUSTOMER,
+  request: { params: sessionDocumentIdPathParam },
+  responses: {
+    200: jsonContent(onboardingDocumentSchema, 'Document re-queued for extraction.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+  },
+});
+
+registry.registerPath({
+  method: 'patch',
+  path: '/onboarding-sessions/{id}/documents/{documentId}/fields/{fieldId}',
+  operationId: 'correctOnboardingExtractedField',
+  tags: [TAG_PHASE2],
+  summary:
+    "A human's correction to one extracted field — appends to its correction history and " +
+    'becomes the current value, always at HIGH confidence.',
+  security: SECURITY_CUSTOMER,
+  request: {
+    params: sessionDocumentFieldIdPathParam,
+    body: { content: { 'application/json': { schema: correctExtractedFieldSchema } } },
+  },
+  responses: {
+    200: jsonContent(extractedFieldSchema, 'Corrected field.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    422: commonErrors[422],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/onboarding-sessions/{id}/reconciliation',
+  operationId: 'getOnboardingReconciliation',
+  tags: [TAG_PHASE2],
+  summary:
+    'Cross-document conflict view for a session — groups extracted fields by category + field ' +
+    'path and flags any group with more than one distinct value. Never merges a conflict, only reports it.',
+  security: SECURITY_CUSTOMER,
+  request: { params: sessionIdPathParam },
+  responses: {
+    200: jsonContent(
+      z.object({
+        conflicts: z.array(
+          z.object({
+            category: z.string(),
+            fieldPath: z.string(),
+            entries: z.array(
+              z.object({ documentId: z.string(), fileName: z.string(), value: z.unknown() }),
+            ),
+          }),
+        ),
+        totalFieldsCompared: z.number(),
+      }),
+      'Reconciliation conflicts.',
+    ),
     401: commonErrors[401],
     403: commonErrors[403],
     404: commonErrors[404],

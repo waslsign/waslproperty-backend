@@ -1,5 +1,5 @@
 import { config } from 'dotenv';
-import { vi } from 'vitest';
+import { afterAll, vi } from 'vitest';
 
 process.env.NODE_ENV = 'test';
 config({ path: '.env.test' });
@@ -20,3 +20,32 @@ vi.mock('../src/lib/email.js', () => ({
     send: vi.fn().mockResolvedValue({ providerMessageId: 'test-mock-email' }),
   },
 }));
+
+// Vitest's default per-file module isolation means `src/lib/prisma.ts`'s
+// module-level singleton is re-created fresh for every test file, so each
+// file opens its own PrismaClient with its own connection pool (default
+// physicalCpus*2+1 — 21 on a 10-core machine) and nothing ever disconnects
+// it. With `fileParallelism: false` running ~69 files sequentially in one
+// process, those never-torn-down pools accumulate connections across the
+// whole run until Postgres's max_connections is exhausted, which surfaces
+// as different, unrelated tests failing unpredictably near the end of a
+// full-suite run (while every one of them passes cleanly in isolation).
+// Disconnecting this file's own client once its tests finish keeps each
+// file's connections bounded to its own lifetime.
+//
+// `getPrismaClient` is imported dynamically, INSIDE the hook, never as a
+// static top-level import of this file. A static `import ... from
+// '../src/lib/prisma.js'` is hoisted and evaluated before the `config()`
+// call above, no matter where it's textually written — and importing
+// `@prisma/client` has the side effect of auto-loading `.env` (the real
+// dev database's credentials) if DATABASE_URL isn't already set. That
+// auto-load would win the race against this file's own `.env.test` load,
+// permanently pinning DATABASE_URL to the dev database for the rest of
+// the run (dotenv never overrides an already-set variable) — this is
+// exactly what wiped wasl_property_dev once already. Deferring the
+// import until inside afterAll, long after config() has already run,
+// closes that race.
+afterAll(async () => {
+  const { getPrismaClient } = await import('../src/lib/prisma.js');
+  await getPrismaClient().$disconnect();
+});

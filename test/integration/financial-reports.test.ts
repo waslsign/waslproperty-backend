@@ -577,16 +577,28 @@ describe('FIN-021 Financial Statements & Reporting (limited scope)', () => {
     });
 
     it('an expense posted after the as-of date is excluded, keeping the sheet balanced', async () => {
+      // The levy's income journal is always dated at issuance time — the
+      // real "now" (levies.service.ts's `issue()` uses
+      // `formatDateOnly(new Date())`), never the installment's due date.
+      // "before"/"after" must therefore straddle real "now", not a frozen
+      // calendar literal — a fixed 2026 date here previously broke the
+      // instant the real clock caught up to it.
+      const offsetDate = (days: number) => {
+        const d = new Date();
+        d.setUTCDate(d.getUTCDate() + days);
+        return d.toISOString().slice(0, 10);
+      };
+
       const { accessToken } = await registerAuOrg();
       const scheme = await createSchemeReadyForLevies(accessToken);
-      await issueRegularLevy(accessToken, scheme.property.id, scheme.administrationFundId, scheme.income.id, 1000, '2026-08-01');
-      await postExpense(accessToken, scheme.property.id, scheme.administrationFundId, 300, '2026-12-01');
+      await issueRegularLevy(accessToken, scheme.property.id, scheme.administrationFundId, scheme.income.id, 1000, offsetDate(-30));
+      await postExpense(accessToken, scheme.property.id, scheme.administrationFundId, 300, offsetDate(30));
 
-      const before = await getBalanceSheet(accessToken, scheme.property.id, '2026-11-30');
+      const before = await getBalanceSheet(accessToken, scheme.property.id, offsetDate(0));
       expect(before.body.currentEarningsUnclosed).toBe('1000.00');
       expect(before.body.totalAssets).toBe(before.body.totalLiabilitiesAndEquity);
 
-      const after = await getBalanceSheet(accessToken, scheme.property.id, '2026-12-31');
+      const after = await getBalanceSheet(accessToken, scheme.property.id, offsetDate(60));
       expect(after.body.currentEarningsUnclosed).toBe('700.00');
       expect(after.body.totalAssets).toBe(after.body.totalLiabilitiesAndEquity);
     });

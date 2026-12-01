@@ -7,6 +7,7 @@ import { env } from '../../config/env.js';
 import type { AuthContext } from '../../middlewares/auth.middleware.js';
 import { enqueueJob } from './processing/job-runner.js';
 import { classifyDocument } from './processing/classify-document.js';
+import { enqueueExtraction } from './onboarding-extraction.service.js';
 import type {
   PresignOnboardingDocumentInput,
   ReclassifyOnboardingDocumentInput,
@@ -182,7 +183,7 @@ export class OnboardingDocumentService {
     input: ReclassifyOnboardingDocumentInput,
   ) {
     const document = await this.getOwned(organisationId, documentId);
-    return this.prisma.onboardingDocument.update({
+    await this.prisma.onboardingDocument.update({
       where: { id: document.id },
       data: {
         category: input.category,
@@ -191,6 +192,11 @@ export class OnboardingDocumentService {
         lastError: null,
       },
     });
+    if (input.category === 'UNCLASSIFIED') {
+      return this.getOwned(organisationId, documentId);
+    }
+    await enqueueExtraction(this.prisma, documentId);
+    return this.getOwned(organisationId, documentId);
   }
 
   async remove(organisationId: string, documentId: string) {
@@ -240,7 +246,7 @@ export function createClassificationJobHandler(prisma: PrismaClient) {
     });
 
     const fileBytes = await getObjectBytes(document.storageKey);
-    const result = classifyDocument({
+    const result = await classifyDocument({
       fileName: document.fileName,
       contentType: document.contentType,
       fileBytes,
@@ -263,6 +269,13 @@ export function createClassificationJobHandler(prisma: PrismaClient) {
       entityId: document.id,
       title: `${document.fileName} classified as ${result.category} (${Math.round(result.confidence * 100)}% confidence)`,
     });
+    // Phase 2 — a confidently classified document immediately moves on to
+    // extraction; one still NEEDS_REVIEW waits for a human's own
+    // reclassify() (see that method's own call to enqueueExtraction)
+    // rather than extracting against a category that might be wrong.
+    if (confident) {
+      await enqueueExtraction(prisma, document.id);
+    }
     return { category: result.category, confidence: result.confidence, evidence: result.evidence };
   }
 

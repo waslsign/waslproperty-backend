@@ -80,10 +80,15 @@ export class OnboardingSessionService {
   }
 
   async list(organisationId: string) {
-    return this.prisma.onboardingSession.findMany({
+    const sessions = await this.prisma.onboardingSession.findMany({
       where: { organisationId },
       orderBy: { createdAt: 'desc' },
+      include: { _count: { select: { documents: true } } },
     });
+    return sessions.map(({ _count, ...session }) => ({
+      ...session,
+      documentCount: _count.documents,
+    }));
   }
 
   private assertEditable(session: { status: string }) {

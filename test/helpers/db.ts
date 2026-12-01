@@ -2,7 +2,30 @@ import { getPrismaClient } from '../../src/lib/prisma.js';
 
 export const testPrisma = getPrismaClient();
 
+/** resetDb() previously wiped wasl_property_dev's data (all rows, schema
+ * untouched) because something invoked it outside the vitest harness —
+ * vitest's setupFiles load `.env.test` before any app code runs, but a
+ * one-off script run directly with node/tsx instead falls through to
+ * `src/config/env.ts`'s `import 'dotenv/config'`, which backfills
+ * DATABASE_URL from the real `.env` (the dev database) whenever it isn't
+ * already set. This checks the ACTUAL resolved connection string at call
+ * time, so it blocks the bulk delete regardless of how resetDb() was
+ * invoked or which env file loaded — the previous incident could not have
+ * happened with this in place. */
+function assertTestDatabase() {
+  const url = process.env.DATABASE_URL ?? '';
+  const dbName = url.match(/\/([^/?]+)(\?|$)/)?.[1];
+  if (!dbName || !dbName.endsWith('_test')) {
+    throw new Error(
+      `Refusing to run resetDb(): DATABASE_URL resolves to database "${dbName ?? '(unparseable)'}", ` +
+        `not one ending in "_test". resetDb() deletes every row in this database and must never run ` +
+        `against anything but the dedicated test database. Resolved DATABASE_URL: ${url || '(unset)'}`,
+    );
+  }
+}
+
 export async function resetDb() {
+  assertTestDatabase();
   // WorkOrder.selectedQuoteId <-> ContractorQuote.workOrderId and
   // QuoteRound.awardedQuoteId <-> ContractorQuote.quoteRoundId are each a
   // circular FK pair — neither table in either pair can be fully deleted
@@ -29,6 +52,13 @@ export async function resetDb() {
     testPrisma.documentAnalysis.deleteMany(),
     testPrisma.propertyDocument.deleteMany(),
     testPrisma.processingJob.deleteMany(),
+    // Phase 2 document intelligence — all reference onboarding_documents,
+    // so must go before it; onboarding_field_corrections references
+    // onboarding_extracted_fields, so must go before that.
+    testPrisma.onboardingFieldCorrection.deleteMany(),
+    testPrisma.onboardingExtractedField.deleteMany(),
+    testPrisma.onboardingValidationIssue.deleteMany(),
+    testPrisma.onboardingDocumentSimilarity.deleteMany(),
     testPrisma.onboardingDocument.deleteMany(),
     testPrisma.onboardingSession.deleteMany(),
     testPrisma.aiMessage.deleteMany(),
