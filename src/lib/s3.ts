@@ -6,7 +6,13 @@ let client: S3Client | undefined;
 
 function getClient(): S3Client {
   if (!client) {
-    client = new S3Client({ region: env.AWS_REGION });
+    // Without this, the SDK defaults to signing presigned PutObject URLs
+    // with a required flexible checksum (x-amz-checksum-crc32 etc.) that
+    // the frontend's plain `fetch(uploadUrl, { method: 'PUT', body: file })`
+    // never computes or sends — every direct-to-S3 upload gets rejected
+    // with 403 Forbidden. 'WHEN_REQUIRED' matches pre-flexible-checksum
+    // behavior: only add a checksum when the API call actually requires one.
+    client = new S3Client({ region: env.AWS_REGION, requestChecksumCalculation: 'WHEN_REQUIRED' });
   }
   return client;
 }
