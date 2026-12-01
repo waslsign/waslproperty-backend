@@ -95,6 +95,9 @@ export class InvitesService {
     if (contact.userId) {
       throw new ConflictError('This person already has an active account');
     }
+    if (!contact.email) {
+      throw new ConflictError('This person has no email on file — add one before inviting them');
+    }
 
     const existingPending = await this.prisma.contactInvite.findFirst({
       where: { propertyContactId: contactId, status: 'PENDING' },
@@ -133,7 +136,13 @@ export class InvitesService {
     });
 
     logger.info({ inviteId: invite.id, contactId }, 'Contact invite created');
-    await this.sendInviteEmail(organisation.name, contact, propertyName, rawToken, expiresAt);
+    await this.sendInviteEmail(
+      organisation.name,
+      { email: contact.email, firstName: contact.firstName },
+      propertyName,
+      rawToken,
+      expiresAt,
+    );
     return this.toPublicInvite(invite);
   }
 
@@ -145,6 +154,9 @@ export class InvitesService {
     const contact = await this.assertContactInOrg(organisationId, contactId);
     if (contact.userId) {
       throw new ConflictError('This person already has an active account');
+    }
+    if (!contact.email) {
+      throw new ConflictError('This person has no email on file — add one before inviting them');
     }
 
     const latest = await this.prisma.contactInvite.findFirst({
@@ -179,7 +191,13 @@ export class InvitesService {
     });
 
     logger.info({ inviteId: invite.id, contactId }, 'Contact invite resent');
-    await this.sendInviteEmail(organisation.name, contact, propertyName, rawToken, expiresAt);
+    await this.sendInviteEmail(
+      organisation.name,
+      { email: contact.email, firstName: contact.firstName },
+      propertyName,
+      rawToken,
+      expiresAt,
+    );
     return this.toPublicInvite(invite);
   }
 
@@ -238,6 +256,11 @@ export class InvitesService {
       include: { organisation: { select: { name: true } } },
     });
     const propertyName = await this.contextForContact(contact.id);
+    if (!contact.email) {
+      throw new ConflictError(
+        'This invitation is no longer valid — no email is on file for this person',
+      );
+    }
     const existingUser = await this.prisma.user.findUnique({ where: { email: contact.email } });
 
     return {
@@ -268,6 +291,11 @@ export class InvitesService {
 
       if (contact.userId) {
         throw new ConflictError('This invitation has already been used');
+      }
+      if (!contact.email) {
+        throw new ConflictError(
+          'This invitation is no longer valid — no email is on file for this person',
+        );
       }
 
       const existingUser = await tx.user.findUnique({ where: { email: contact.email } });

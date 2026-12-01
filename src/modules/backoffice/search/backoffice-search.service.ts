@@ -128,7 +128,7 @@ export class BackofficeSearchService {
         id: contact.id,
         label: `${contact.firstName} ${contact.lastName}`,
         organisation: contact.organisation,
-        context: masked.email,
+        context: masked.email ?? 'No email on file',
       });
     }
 

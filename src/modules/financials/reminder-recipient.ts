@@ -71,22 +71,33 @@ export async function resolveRecipient(
       startDate: { lt: endOfAsOfDay },
       OR: [{ endDate: null }, { endDate: { gte: asOf } }],
     },
-    include: { contact: { select: { id: true, firstName: true, lastName: true, email: true, status: true } } },
+    include: {
+      contact: { select: { id: true, firstName: true, lastName: true, email: true, status: true } },
+    },
   });
 
   if (memberships.length === 0) {
-    return { status: 'NO_OWNER', primary: null, all: [], note: 'No active owner membership found for this lot as of the requested date.' };
+    return {
+      status: 'NO_OWNER',
+      primary: null,
+      all: [],
+      note: 'No active owner membership found for this lot as of the requested date.',
+    };
   }
 
   const resolved: ResolvedRecipient[] = [];
   const problems: string[] = [];
   for (const m of memberships) {
     if (m.contact.status !== 'ACTIVE') {
-      problems.push(`Owner contact ${m.contact.firstName} ${m.contact.lastName} is ${m.contact.status}, not ACTIVE.`);
+      problems.push(
+        `Owner contact ${m.contact.firstName} ${m.contact.lastName} is ${m.contact.status}, not ACTIVE.`,
+      );
       continue;
     }
-    if (!EMAIL_PATTERN.test(m.contact.email)) {
-      problems.push(`Owner contact ${m.contact.firstName} ${m.contact.lastName} has no valid email on file.`);
+    if (!m.contact.email || !EMAIL_PATTERN.test(m.contact.email)) {
+      problems.push(
+        `Owner contact ${m.contact.firstName} ${m.contact.lastName} has no valid email on file.`,
+      );
       continue;
     }
     resolved.push({
@@ -102,7 +113,9 @@ export async function resolveRecipient(
       status: 'INVALID_CONTACT',
       primary: null,
       all: [],
-      note: problems.join(' ') || 'No active owner contact with a valid email address could be resolved.',
+      note:
+        problems.join(' ') ||
+        'No active owner contact with a valid email address could be resolved.',
     };
   }
 
@@ -110,6 +123,9 @@ export async function resolveRecipient(
     status: 'RESOLVED',
     primary: resolved[0]!,
     all: resolved,
-    note: problems.length > 0 ? `${problems.join(' ')} (sending to the remaining valid owner(s) only.)` : null,
+    note:
+      problems.length > 0
+        ? `${problems.join(' ')} (sending to the remaining valid owner(s) only.)`
+        : null,
   };
 }

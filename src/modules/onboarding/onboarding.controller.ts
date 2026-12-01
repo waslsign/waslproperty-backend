@@ -5,8 +5,11 @@ import { presignGet } from '../../lib/s3.js';
 import { OnboardingSessionService } from './onboarding-session.service.js';
 import { OnboardingDocumentService } from './onboarding-document.service.js';
 import { OnboardingExtractionReviewService } from './onboarding-extraction-review.service.js';
+import { OnboardingPromotionService } from './onboarding-promotion.service.js';
 import { retryExtraction } from './onboarding-extraction.service.js';
 import {
+  confirmOnboardingPeopleSchema,
+  confirmOnboardingSchemeSchema,
   correctExtractedFieldSchema,
   createOnboardingSessionSchema,
   presignOnboardingDocumentSchema,
@@ -18,6 +21,7 @@ import {
 const sessionService = new OnboardingSessionService(getPrismaClient());
 const documentService = new OnboardingDocumentService(getPrismaClient());
 const extractionReviewService = new OnboardingExtractionReviewService(getPrismaClient());
+const promotionService = new OnboardingPromotionService(getPrismaClient());
 
 function requireAuth(req: Request) {
   if (!req.auth) throw new UnauthorizedError();
@@ -166,6 +170,42 @@ export async function getOnboardingReconciliation(req: Request, res: Response) {
   const result = await extractionReviewService.getReconciliation(
     auth.organisationId,
     req.params.id as string,
+  );
+  res.json(result);
+}
+
+export async function getOnboardingSchemeDraft(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const draft = await promotionService.getSchemeDraft(auth.organisationId, req.params.id as string);
+  res.json(draft);
+}
+
+export async function confirmOnboardingScheme(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const input = confirmOnboardingSchemeSchema.parse(req.body);
+  const result = await promotionService.confirmScheme(
+    auth.organisationId,
+    auth.userId,
+    req.params.id as string,
+    input,
+  );
+  res.json(result);
+}
+
+export async function getOnboardingPeopleDraft(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const draft = await promotionService.getPeopleDraft(auth.organisationId, req.params.id as string);
+  res.json(draft);
+}
+
+export async function confirmOnboardingPeople(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const input = confirmOnboardingPeopleSchema.parse(req.body);
+  const result = await promotionService.confirmPeople(
+    auth.organisationId,
+    auth.userId,
+    req.params.id as string,
+    input,
   );
   res.json(result);
 }

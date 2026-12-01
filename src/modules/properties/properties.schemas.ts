@@ -17,6 +17,15 @@ export const createPropertySchema = z.object({
   isStrataManaged: z.boolean().optional(),
   strataPlanNumber: z.string().trim().max(60).optional(),
   strataSchemeName: z.string().trim().max(160).optional(),
+  /** Defaults to ACTIVE (the Prisma schema default) when omitted — a
+   * property created mid-onboarding (see OnboardingPromotionService) is
+   * the one caller that explicitly passes INACTIVE here, so it stays
+   * excluded from every ordinary listing/dashboard/maintenance/
+   * notification path until Phase 6 activation. Already settable on
+   * update (updatePropertySchema below); allowing it on create too isn't
+   * a new capability — the same caller could already PATCH it
+   * immediately after creating. */
+  status: z.nativeEnum(PropertyStatus).optional(),
 });
 export type CreatePropertyInput = z.infer<typeof createPropertySchema>;
 

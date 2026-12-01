@@ -55,6 +55,11 @@ export class PropertiesService {
 
     const where: Prisma.PropertyWhereInput = {
       organisationId,
+      // A property created mid-onboarding (never yet approved/activated —
+      // see OnboardingPromotionService) stays INACTIVE and is excluded from
+      // every ordinary listing; the Onboarding Drafts list is the only
+      // place it's visible until Phase 6 activation flips it ACTIVE.
+      status: 'ACTIVE',
       ...(accessible !== 'ALL' ? { id: { in: accessible } } : {}),
       ...(query.search
         ? {
@@ -138,8 +143,11 @@ export class PropertiesService {
    * Neither grants access to another property, staff or resident alike.
    */
   async getById(organisationId: string, auth: AuthContext, propertyId: string) {
+    // Same operational-isolation rule as list() — a draft onboarding
+    // property stays invisible here too, for staff and residents alike,
+    // until Phase 6 activation.
     const property = await this.prisma.property.findFirst({
-      where: { id: propertyId, organisationId },
+      where: { id: propertyId, organisationId, status: 'ACTIVE' },
       include: { _count: { select: { spaces: true } } },
     });
     if (!property) {

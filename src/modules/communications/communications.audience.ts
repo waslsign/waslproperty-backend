@@ -26,7 +26,10 @@ export interface ResolvedRecipient {
   spaceId: string | null;
   firstName: string;
   lastName: string;
-  email: string;
+  /// Null for a contact with no email on file — never eligible for the
+  /// EMAIL channel (see communications.delivery.ts), but still eligible
+  /// for IN_APP if they have portal access.
+  email: string | null;
 }
 
 export interface AudiencePreview {
@@ -76,6 +79,10 @@ export class AudienceResolver {
       organisationId,
       status: 'ACTIVE',
       contact: { status: 'ACTIVE' },
+      // Excludes a property still mid-onboarding (status: INACTIVE until
+      // Phase 6 activation) — its owners/tenants never receive anything,
+      // automated or manually composed, before the scheme is actually live.
+      property: { status: 'ACTIVE' },
       ...(criteria.roles?.length ? { role: { in: criteria.roles } } : {}),
       ...(criteria.scope === 'PROPERTY' && criteria.propertyIds?.length
         ? { propertyId: { in: criteria.propertyIds } }

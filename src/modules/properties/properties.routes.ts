@@ -160,6 +160,7 @@ import {
   completeStrataSetup,
   enableStrata,
   getStrataSummary,
+  removeStrataLot,
   updateStrataPlan,
 } from '../strata/strata.controller.js';
 import {
@@ -285,6 +286,12 @@ propertiesRouter.post(
   resolvePropertyReference('propertyId'),
   requireCapability('strata.manage', fromParam('propertyId')),
   asyncHandler(completeStrataSetup),
+);
+propertiesRouter.delete(
+  '/:propertyId/strata/lots/:spaceId',
+  resolvePropertyReference('propertyId'),
+  requireCapability('strata.manage', fromParam('propertyId')),
+  asyncHandler(removeStrataLot),
 );
 
 // Financial Management (M16.1) — financial onboarding and the opening

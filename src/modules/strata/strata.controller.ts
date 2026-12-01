@@ -82,3 +82,14 @@ export async function completeStrataSetup(req: Request, res: Response) {
   );
   res.json(property);
 }
+
+export async function removeStrataLot(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  await strataService.removeLot(
+    auth.organisationId,
+    auth.userId,
+    req.params.propertyId as string,
+    req.params.spaceId as string,
+  );
+  res.status(204).send();
+}

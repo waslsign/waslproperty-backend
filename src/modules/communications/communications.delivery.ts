@@ -181,6 +181,10 @@ export class CommunicationDeliveryService {
             // inbox to deliver to, so no placeholder row is created for
             // that channel rather than leaving a permanently-PENDING one.
             if (channel === 'IN_APP' && !row.userId) continue;
+            // Same reasoning for EMAIL: a contact with no email on file
+            // (e.g. an onboarding-sourced owner whose email was never
+            // captured) has no address to deliver to.
+            if (channel === 'EMAIL' && !recipient.email) continue;
             deliveryRows.push({ communicationRecipientId: row.id, channel, status: 'PENDING' });
           }
         }
@@ -281,6 +285,10 @@ export class CommunicationDeliveryService {
       // already went out (status SENT or DELIVERED), never send it again.
       // A PENDING or FAILED row is retried, matching existing behaviour.
       if (deliveryRow.status === 'SENT' || deliveryRow.status === 'DELIVERED') return;
+      // An EMAIL delivery row is never created for an email-less recipient
+      // (see the createMany loop above) — this should be unreachable, but
+      // never send to a missing address if it somehow is.
+      if (!recipient.email) return;
 
       try {
         const rendered = renderAnnouncementEmail({

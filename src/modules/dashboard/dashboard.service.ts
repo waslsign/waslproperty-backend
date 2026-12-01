@@ -129,12 +129,18 @@ function dayKey(date: Date): string {
   return date.toISOString().slice(0, 10);
 }
 
-/** `undefined` when unrestricted (org staff), an `{in: [...]}` filter
- * fragment otherwise — spread into any `where` clause below. */
+/** `{property: {status: 'ACTIVE'}}` always — a property still mid-onboarding
+ * (see OnboardingPromotionService) never contributes to any dashboard
+ * figure — plus an `{in: [...]}` filter fragment when access is restricted.
+ * Spread into any `where` clause below on a model with a `property`
+ * relation (Request, WorkOrder — never Property itself, which uses its own
+ * `id`-keyed filter in getPortfolio). */
 function propertyScope(
   propertyIds: AccessibleProperties,
-): { propertyId: { in: string[] } } | object {
-  return propertyIds === 'ALL' ? {} : { propertyId: { in: propertyIds } };
+): { propertyId: { in: string[] }; property: { status: 'ACTIVE' } } | { property: { status: 'ACTIVE' } } {
+  return propertyIds === 'ALL'
+    ? { property: { status: 'ACTIVE' } }
+    : { propertyId: { in: propertyIds }, property: { status: 'ACTIVE' } };
 }
 
 export class DashboardService {
@@ -318,7 +324,11 @@ export class DashboardService {
     const scope = propertyScope(propertyIds);
     const [totalProperties, spaceRows] = await Promise.all([
       this.prisma.property.count({
-        where: { organisationId, ...(propertyIds === 'ALL' ? {} : { id: { in: propertyIds } }) },
+        where: {
+          organisationId,
+          status: 'ACTIVE',
+          ...(propertyIds === 'ALL' ? {} : { id: { in: propertyIds } }),
+        },
       }),
       this.prisma.space.findMany({ where: { organisationId, ...scope }, select: { id: true } }),
     ]);

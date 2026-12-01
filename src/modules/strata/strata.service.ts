@@ -34,6 +34,22 @@ function isLotNumberConflict(err: unknown): boolean {
   );
 }
 
+/** The `code` pre-check above is good-UX for the common sequential case,
+ * but two genuinely concurrent requests creating the same new lot (e.g. a
+ * double-submitted confirmScheme during Phase 3 onboarding) can both pass
+ * it before either commits — the DB-level @@unique([propertyId, code])
+ * constraint is what's authoritative for that race, caught here the same
+ * way isLotNumberConflict already is. */
+function isSpaceCodeConflict(err: unknown): boolean {
+  return (
+    !!err &&
+    typeof err === 'object' &&
+    'code' in err &&
+    (err as { code: unknown }).code === 'P2002' &&
+    String((err as { meta?: { target?: unknown } }).meta?.target ?? '').includes('code')
+  );
+}
+
 export interface StrataLotSummary {
   spaceId: string;
   name: string;
@@ -551,6 +567,9 @@ export class StrataService {
           `Lot number "${entry.lotNumber}" is already used by another space on this property`,
         );
       }
+      if (isSpaceCodeConflict(err)) {
+        throw new ConflictError(`A space with code "${entry.code}" already exists on this property`);
+      }
       throw err;
     }
 
@@ -563,6 +582,70 @@ export class StrataService {
       entityType: 'Space',
       entityId: space.id,
       title: `${space.name} created`,
+    });
+  }
+
+  /**
+   * Removes a lot outright — the one capability bulkSetLots deliberately
+   * doesn't have (it only ever creates/updates, never deletes, by design —
+   * see its own doc comment). Needed specifically for
+   * OnboardingPromotionService: a reviewer who adds a lot the documents
+   * never mentioned, then decides it was a mistake, must be able to take
+   * it back out before the scheme has any real activity attached. Hard
+   * delete is safe here ONLY because it's conditional on having zero
+   * dependents (memberships, financial records, maintenance/work-order
+   * history) — this is not a general-purpose "archive a lot" feature, and
+   * never silently cascades anything away. Rejects with a clear error
+   * otherwise. Not used by bulkSetLots/classifySpaces/completeSetup.
+   */
+  async removeLot(organisationId: string, actorUserId: string, propertyId: string, spaceId: string) {
+    await assertOrganisationFeature(this.prisma, organisationId, 'STRATA_MANAGEMENT');
+    const space = await this.prisma.space.findFirst({
+      where: { id: spaceId, propertyId, organisationId },
+      include: {
+        _count: {
+          select: {
+            memberships: true,
+            maintenanceRequests: true,
+            workOrders: true,
+            quoteRounds: true,
+            lotLevyCharges: true,
+            receipts: true,
+            collectionCases: true,
+            paymentReminders: true,
+          },
+        },
+        lotOpeningPosition: { select: { id: true } },
+      },
+    });
+    if (!space) {
+      throw new NotFoundError('Space not found on this property');
+    }
+
+    const dependentCounts = {
+      ...space._count,
+      lotOpeningPosition: space.lotOpeningPosition ? 1 : 0,
+    };
+    const hasDependents = Object.values(dependentCounts).some((count) => count > 0);
+    if (hasDependents) {
+      throw new ConflictError(
+        `"${space.name}" has operational data attached (owners, financial records, or ` +
+          'maintenance history) and can no longer be removed — end its memberships or correct ' +
+          'it in place instead.',
+      );
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.space.delete({ where: { id: spaceId } });
+      await recordActivity(tx, {
+        organisationId,
+        propertyId,
+        actorUserId,
+        eventType: 'SPACE_REMOVED',
+        entityType: 'Space',
+        entityId: spaceId,
+        title: `${space.name} removed`,
+      });
     });
   }
 

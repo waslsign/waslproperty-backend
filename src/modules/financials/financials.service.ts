@@ -166,7 +166,17 @@ export class FinancialsService {
     propertyId: string,
     input: StartFinancialSetupInput,
   ): Promise<FinancialSummary> {
-    await this.getOwnedProperty(organisationId, propertyId);
+    const property = await this.getOwnedProperty(organisationId, propertyId);
+    // A property still mid-onboarding (status: INACTIVE — see
+    // OnboardingPromotionService) can't start financial setup either, even
+    // though the one gate that actually matters (getReconciliation/
+    // activate(), below) already blocks reaching financial ACTIVE on a
+    // non-strata-ACTIVE property. Consistent, not load-bearing on its own.
+    if (property.status !== 'ACTIVE') {
+      throw new ConflictError(
+        'This property is still being onboarded and is not yet active — financial setup can start once it is.',
+      );
+    }
     const organisation = await this.prisma.organisation.findUniqueOrThrow({
       where: { id: organisationId },
       select: { currencyCode: true },

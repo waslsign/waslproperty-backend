@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import {
   bulkSetLotsSchema,
   classifySpacesSchema,
@@ -133,6 +134,34 @@ registry.registerPath({
   request: { params: propertyIdPathParam },
   responses: {
     200: jsonContent(strataSummarySchema, 'Strata setup is now ACTIVE.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+  },
+});
+
+const removeStrataLotPathParam = registry.register(
+  'RemoveStrataLotPathParam',
+  z.object({ propertyId: z.string(), spaceId: z.string() }),
+);
+
+registry.registerPath({
+  method: 'delete',
+  path: '/properties/{propertyId}/strata/lots/{spaceId}',
+  operationId: 'removeStrataLot',
+  tags: [TAG],
+  summary: 'Removes a lot outright — only when it has zero dependents.',
+  description:
+    'Hard-deletes the Space only if it has zero memberships, financial records, or maintenance/' +
+    'work-order history — rejects with 409 otherwise. Not part of the ordinary ' +
+    'enable/bulk-set-lots/classify/complete setup sequence; needed specifically so a mistakenly ' +
+    'added lot (e.g. during onboarding, before any real activity exists) can be taken back out. ' +
+    'Requires `strata.manage`.',
+  security: SECURITY_CUSTOMER,
+  request: { params: removeStrataLotPathParam },
+  responses: {
+    204: { description: 'Removed.' },
     401: commonErrors[401],
     403: commonErrors[403],
     404: commonErrors[404],

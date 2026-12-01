@@ -4,11 +4,15 @@ import { requireCapability } from '../../middlewares/authorize.middleware.js';
 import { asyncHandler } from '../../middlewares/asyncHandler.js';
 import {
   cancelOnboardingSession,
+  confirmOnboardingPeople,
+  confirmOnboardingScheme,
   correctOnboardingExtractedField,
   createOnboardingSession,
   getOnboardingDocumentExtraction,
   getOnboardingDocumentSourceUrl,
+  getOnboardingPeopleDraft,
   getOnboardingReconciliation,
+  getOnboardingSchemeDraft,
   getOnboardingSession,
   listOnboardingDocuments,
   listOnboardingSessions,
@@ -64,3 +68,8 @@ onboardingRouter.patch(
   asyncHandler(correctOnboardingExtractedField),
 );
 onboardingRouter.get('/:id/reconciliation', asyncHandler(getOnboardingReconciliation));
+
+onboardingRouter.get('/:id/scheme-draft', asyncHandler(getOnboardingSchemeDraft));
+onboardingRouter.post('/:id/confirm-scheme', asyncHandler(confirmOnboardingScheme));
+onboardingRouter.get('/:id/people-draft', asyncHandler(getOnboardingPeopleDraft));
+onboardingRouter.post('/:id/confirm-people', asyncHandler(confirmOnboardingPeople));

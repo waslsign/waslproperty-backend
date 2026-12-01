@@ -2879,7 +2879,14 @@ model PropertyContact {
   userId         String?
   firstName      String
   lastName       String
-  email          String
+  /// Optional — an onboarding-sourced contact (e.g. a lot owner from a
+  /// strata roll) may have no email on file yet. A null email is never
+  /// deduped against another null (Postgres treats them as distinct under
+  /// the unique index below, which is exactly what's wanted — there is no
+  /// reliable key to dedupe on without one). Every write path that needs
+  /// an email (invites, audience resolution, the existing-User auto-link
+  /// in findOrCreateContact) must check for null explicitly.
+  email          String?
   phone          String?
   status         ContactStatus @default(ACTIVE)
   createdAt      DateTime      @default(now())
@@ -2921,6 +2928,16 @@ model PropertyMembership {
   startDate      DateTime
   endDate        DateTime?
   status         MembershipStatus @default(ACTIVE)
+  /// Ownership share for an OWNER membership on a specific lot (spaceId
+  /// non-null). Optional by design — a reviewer may know some owners'
+  /// shares and not others; never defaulted/inferred/split evenly.
+  /// Validated at the service layer (PeopleService.assertOwnershipShareFits),
+  /// never a DB CHECK: the sum of every ACTIVE OWNER membership's non-null
+  /// share for the same spaceId must never exceed 100 — checked
+  /// unconditionally, regardless of how many other owners on that lot have
+  /// no share recorded (an unknown share is never treated as 0, but known
+  /// shares alone can already overflow and must still be caught).
+  ownershipSharePercent Decimal? @db.Decimal(5, 2)
   createdAt      DateTime         @default(now())
   updatedAt      DateTime         @updatedAt
 
@@ -3021,6 +3038,10 @@ enum ActivityEventType {
   PROPERTY_UPDATED
   SPACE_CREATED
   SPACE_UPDATED
+  /// Phase 3 — StrataService.removeLot, the one place a Space is ever hard
+  /// deleted (only when it has zero dependents — see removeLot's own doc
+  /// comment).
+  SPACE_REMOVED
   PERSON_ADDED
   MAINTENANCE_REQUEST_CREATED
   MAINTENANCE_REQUEST_STATUS_CHANGED
@@ -3232,6 +3253,9 @@ enum ActivityEventType {
   ONBOARDING_DOCUMENT_EXTRACTED
   ONBOARDING_DOCUMENT_EXTRACTION_FAILED
   ONBOARDING_FIELD_CORRECTED
+  /// Phase 3 — OnboardingPromotionService.confirmScheme/confirmPeople.
+  ONBOARDING_SCHEME_CONFIRMED
+  ONBOARDING_PEOPLE_CONFIRMED
 }
 
 // --- Resident invitations (Slice 2 / M6.5) ---

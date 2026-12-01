@@ -50,8 +50,11 @@ export class MaintenanceService {
   }
 
   private async assertPropertyInOrg(organisationId: string, propertyId: string) {
+    // status: 'ACTIVE' excludes a property still mid-onboarding (see
+    // OnboardingPromotionService) — no maintenance request can be filed
+    // against a scheme that hasn't been activated yet, staff included.
     const property = await this.prisma.property.findFirst({
-      where: { id: propertyId, organisationId },
+      where: { id: propertyId, organisationId, status: 'ACTIVE' },
     });
     if (!property) {
       throw new NotFoundError('Property not found');

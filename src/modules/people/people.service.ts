@@ -1,6 +1,6 @@
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { recordActivity } from '../activity/activity.js';
-import { ConflictError, ForbiddenError, NotFoundError } from '../../errors/AppError.js';
+import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '../../errors/AppError.js';
 import { notifyUser } from '../notifications/notifications.js';
 import type { AuthContext } from '../../middlewares/auth.middleware.js';
 import type { PaginatedResult, PaginationQuery } from '../../lib/pagination.js';
@@ -41,6 +41,7 @@ function formatRoleLabel(role: string): string {
     .join(' ');
 }
 
+
 export class PeopleService {
   private readonly authz: AuthorizationService;
 
@@ -68,13 +69,63 @@ export class PeopleService {
     return space;
   }
 
+  /** Sums every ACTIVE OWNER membership's non-null ownershipSharePercent
+   * for one lot (excluding excludeMembershipId, for an in-place update)
+   * plus the share about to be written, and rejects if that KNOWN sum
+   * exceeds 100 — checked unconditionally, regardless of how many other
+   * owners on the same lot have no share recorded (an unknown share is
+   * never treated as 0, but known shares alone can already overflow and
+   * must still be caught). Locks the space row first so two concurrent
+   * share writes on the same lot can't both pass a check that's
+   * individually true but jointly invalid. */
+  private async assertOwnershipShareFits(
+    tx: Prisma.TransactionClient,
+    spaceId: string,
+    newShare: number | null | undefined,
+    excludeMembershipId?: string,
+  ): Promise<void> {
+    if (newShare === null || newShare === undefined) return;
+
+    await tx.$queryRaw`SELECT id FROM "spaces" WHERE id = ${spaceId} FOR UPDATE`;
+
+    const existing = await tx.propertyMembership.findMany({
+      where: {
+        spaceId,
+        role: 'OWNER',
+        status: 'ACTIVE',
+        ...(excludeMembershipId ? { id: { not: excludeMembershipId } } : {}),
+      },
+      select: { ownershipSharePercent: true },
+    });
+
+    const knownSum = existing.reduce(
+      (sum, m) => sum + (m.ownershipSharePercent !== null ? Number(m.ownershipSharePercent) : 0),
+      newShare,
+    );
+    if (knownSum > 100) {
+      throw new ValidationError(
+        `Known ownership shares for this lot would total ${knownSum.toFixed(2)}%, which exceeds 100%.`,
+      );
+    }
+  }
+
   private async findOrCreateContact(
     tx: Prisma.TransactionClient,
     organisationId: string,
-    email: string,
+    email: string | null,
     firstName: string,
     lastName: string,
   ) {
+    if (!email) {
+      // No reliable key to dedupe on without an email — always a new
+      // contact. Never auto-links to an existing User either (nothing to
+      // match against), so this person gets no portal access until an
+      // email is added later through the ordinary People directory.
+      return tx.propertyContact.create({
+        data: { organisationId, email: null, firstName, lastName },
+      });
+    }
+
     const existing = await tx.propertyContact.findUnique({
       where: { organisationId_email: { organisationId, email } },
     });
@@ -116,6 +167,13 @@ export class PeopleService {
     input: AddPersonInput,
   ) {
     const property = await this.assertPropertyInOrg(organisationId, propertyId);
+    if (
+      input.ownershipSharePercent !== undefined &&
+      input.ownershipSharePercent !== null &&
+      input.role !== 'OWNER'
+    ) {
+      throw new ValidationError('Ownership share only applies to an OWNER membership');
+    }
 
     const space = input.spaceId
       ? await this.assertSpaceInProperty(organisationId, propertyId, input.spaceId)
@@ -125,7 +183,7 @@ export class PeopleService {
       const contact = await this.findOrCreateContact(
         tx,
         organisationId,
-        input.email,
+        input.email ?? null,
         input.firstName,
         input.lastName,
       );
@@ -143,6 +201,10 @@ export class PeopleService {
         throw new ConflictError('This person already has this role for this property or space');
       }
 
+      if (input.role === 'OWNER' && input.spaceId) {
+        await this.assertOwnershipShareFits(tx, input.spaceId, input.ownershipSharePercent);
+      }
+
       const membership = await tx.propertyMembership.create({
         data: {
           organisationId,
@@ -152,6 +214,7 @@ export class PeopleService {
           role: input.role,
           status: 'ACTIVE',
           startDate: new Date(),
+          ownershipSharePercent: input.ownershipSharePercent ?? null,
         },
         include: membershipInclude,
       });
@@ -188,6 +251,13 @@ export class PeopleService {
     input: AssignExistingPersonInput,
   ) {
     const property = await this.assertPropertyInOrg(organisationId, propertyId);
+    if (
+      input.ownershipSharePercent !== undefined &&
+      input.ownershipSharePercent !== null &&
+      input.role !== 'OWNER'
+    ) {
+      throw new ValidationError('Ownership share only applies to an OWNER membership');
+    }
     const contact = await this.prisma.propertyContact.findFirst({
       where: { id: input.contactId, organisationId },
     });
@@ -213,6 +283,10 @@ export class PeopleService {
         throw new ConflictError('This person already has this role for this property or space');
       }
 
+      if (input.role === 'OWNER' && input.spaceId) {
+        await this.assertOwnershipShareFits(tx, input.spaceId, input.ownershipSharePercent);
+      }
+
       const membership = await tx.propertyMembership.create({
         data: {
           organisationId,
@@ -222,6 +296,7 @@ export class PeopleService {
           role: input.role,
           status: 'ACTIVE',
           startDate: new Date(),
+          ownershipSharePercent: input.ownershipSharePercent ?? null,
         },
         include: membershipInclude,
       });
@@ -311,16 +386,42 @@ export class PeopleService {
     if (membership.status !== 'ACTIVE') {
       throw new ConflictError('Cannot change a membership that has already ended');
     }
+
+    const effectiveRole = input.role ?? membership.role;
+    const effectiveSpaceId = input.spaceId !== undefined ? input.spaceId : membership.spaceId;
+
+    const effectiveShare =
+      input.ownershipSharePercent !== undefined
+        ? input.ownershipSharePercent
+        : membership.ownershipSharePercent !== null
+          ? Number(membership.ownershipSharePercent)
+          : null;
+    if (effectiveShare !== null && effectiveRole !== 'OWNER') {
+      throw new ValidationError('Ownership share only applies to an OWNER membership');
+    }
+
     if (input.spaceId) {
       await this.assertSpaceInProperty(organisationId, membership.propertyId, input.spaceId);
     }
 
     return this.prisma.$transaction(async (tx) => {
+      if (effectiveRole === 'OWNER' && effectiveSpaceId && input.ownershipSharePercent !== undefined) {
+        await this.assertOwnershipShareFits(
+          tx,
+          effectiveSpaceId,
+          input.ownershipSharePercent,
+          membershipId,
+        );
+      }
+
       const updated = await tx.propertyMembership.update({
         where: { id: membershipId },
         data: {
           ...(input.role !== undefined ? { role: input.role } : {}),
           ...(input.spaceId !== undefined ? { spaceId: input.spaceId } : {}),
+          ...(input.ownershipSharePercent !== undefined
+            ? { ownershipSharePercent: input.ownershipSharePercent }
+            : {}),
         },
         include: membershipInclude,
       });
@@ -398,6 +499,123 @@ export class PeopleService {
     });
   }
 
+  /** Idempotent owner upsert for one lot — the capability
+   * OnboardingPromotionService.confirmPeople needs that neither addPerson
+   * nor assignExistingPerson provide: re-confirming after a correction
+   * must be able to patch an already-created owner's ownershipSharePercent
+   * in place, not just reject a duplicate. Finds or creates the contact
+   * (by email when present, otherwise always new — see
+   * findOrCreateContact), then finds an ACTIVE OWNER membership for
+   * (contactId, propertyId, spaceId): patches its share if one already
+   * exists, creates it via the same shape addPerson uses otherwise. Always
+   * re-validates the ownership-share rule for the lot first. Safe to call
+   * repeatedly with the same input. */
+  async upsertOwnerMembership(
+    organisationId: string,
+    actorUserId: string,
+    propertyId: string,
+    input: {
+      email?: string | null;
+      firstName: string;
+      lastName: string;
+      phone?: string | null;
+      spaceId: string;
+      ownershipSharePercent?: number | null;
+    },
+  ) {
+    const property = await this.assertPropertyInOrg(organisationId, propertyId);
+    await this.assertSpaceInProperty(organisationId, propertyId, input.spaceId);
+
+    return this.prisma.$transaction(async (tx) => {
+      const contact = await this.findOrCreateContact(
+        tx,
+        organisationId,
+        input.email ?? null,
+        input.firstName,
+        input.lastName,
+      );
+      if (input.phone !== undefined && contact.phone !== input.phone) {
+        await tx.propertyContact.update({
+          where: { id: contact.id },
+          data: { phone: input.phone },
+        });
+      }
+
+      const existing = await tx.propertyMembership.findFirst({
+        where: {
+          contactId: contact.id,
+          propertyId,
+          spaceId: input.spaceId,
+          role: 'OWNER',
+          status: 'ACTIVE',
+        },
+      });
+
+      await this.assertOwnershipShareFits(
+        tx,
+        input.spaceId,
+        input.ownershipSharePercent,
+        existing?.id,
+      );
+
+      const newShare = input.ownershipSharePercent ?? null;
+
+      if (existing) {
+        const existingShare =
+          existing.ownershipSharePercent !== null ? Number(existing.ownershipSharePercent) : null;
+        if (existingShare === newShare) {
+          return tx.propertyMembership.findUniqueOrThrow({
+            where: { id: existing.id },
+            include: membershipInclude,
+          });
+        }
+        const updated = await tx.propertyMembership.update({
+          where: { id: existing.id },
+          data: { ownershipSharePercent: newShare },
+          include: membershipInclude,
+        });
+        await recordActivity(tx, {
+          organisationId,
+          propertyId,
+          spaceId: input.spaceId,
+          actorUserId,
+          eventType: 'MEMBERSHIP_UPDATED',
+          entityType: 'PropertyMembership',
+          entityId: existing.id,
+          title: `${contact.firstName} ${contact.lastName}'s ownership share updated`,
+          metadata: { ownershipSharePercent: newShare },
+        });
+        return updated;
+      }
+
+      const membership = await tx.propertyMembership.create({
+        data: {
+          organisationId,
+          propertyId,
+          spaceId: input.spaceId,
+          contactId: contact.id,
+          role: 'OWNER',
+          status: 'ACTIVE',
+          startDate: new Date(),
+          ownershipSharePercent: newShare,
+        },
+        include: membershipInclude,
+      });
+      await recordActivity(tx, {
+        organisationId,
+        propertyId,
+        spaceId: input.spaceId,
+        actorUserId,
+        eventType: 'PERSON_ADDED',
+        entityType: 'PropertyMembership',
+        entityId: membership.id,
+        title: `${contact.firstName} ${contact.lastName} added as Owner to ${property.name}`,
+        metadata: { role: 'OWNER', contactId: contact.id },
+      });
+      return membership;
+    });
+  }
+
   async listForProperty(organisationId: string, propertyId: string, query: PaginationQuery) {
     await this.assertPropertyInOrg(organisationId, propertyId);
     return this.paginateMemberships({ organisationId, propertyId }, query);
@@ -421,7 +639,11 @@ export class PeopleService {
     }
 
     return this.prisma.propertyMembership.findMany({
-      where: { contactId: contact.id, status: 'ACTIVE' },
+      // Excludes a property still mid-onboarding (status: INACTIVE) — a
+      // resident/owner never sees it via "my properties" until Phase 6
+      // activation, even if their contact happened to auto-link to an
+      // existing WaslProp account at creation time.
+      where: { contactId: contact.id, status: 'ACTIVE', property: { status: 'ACTIVE' } },
       include: {
         property: { select: { id: true, name: true, code: true } },
         space: { select: { id: true, name: true, code: true } },

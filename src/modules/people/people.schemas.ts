@@ -1,12 +1,27 @@
 import { PropertyRole } from '@prisma/client';
 import { z } from 'zod';
 
+/** Ownership share — a percentage, 2dp, optional, OWNER-only. Never
+ * defaulted/inferred/split evenly; a missing share is tracked as null,
+ * never 0. */
+const ownershipSharePercentSchema = z.coerce.number().min(0).max(100).nullable().optional();
+
 export const addPersonSchema = z.object({
-  email: z.string().trim().toLowerCase().email(),
+  // Optional — an onboarding-sourced owner may have no email on file yet.
+  // A present-but-empty string is treated the same as omitted (never
+  // creates a contact with email: '').
+  email: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .email()
+    .optional()
+    .or(z.literal('').transform(() => undefined)),
   firstName: z.string().trim().min(1).max(80),
   lastName: z.string().trim().min(1).max(80),
   role: z.nativeEnum(PropertyRole),
   spaceId: z.string().trim().min(1).optional(),
+  ownershipSharePercent: ownershipSharePercentSchema,
 });
 export type AddPersonInput = z.infer<typeof addPersonSchema>;
 
@@ -26,14 +41,18 @@ export const assignExistingPersonSchema = z.object({
   contactId: z.string().trim().min(1),
   role: z.nativeEnum(PropertyRole),
   spaceId: z.string().trim().min(1).optional(),
+  ownershipSharePercent: ownershipSharePercentSchema,
 });
 export type AssignExistingPersonInput = z.infer<typeof assignExistingPersonSchema>;
 
 /** null spaceId means "move to whole-property" (property-level role);
- * omitted means "leave the space assignment as-is". */
+ * omitted means "leave the space assignment as-is". Same convention for
+ * ownershipSharePercent: null clears a previously-recorded share, omitted
+ * leaves it unchanged. */
 export const updateMembershipSchema = z.object({
   role: z.nativeEnum(PropertyRole).optional(),
   spaceId: z.string().trim().min(1).nullable().optional(),
+  ownershipSharePercent: ownershipSharePercentSchema,
 });
 export type UpdateMembershipInput = z.infer<typeof updateMembershipSchema>;
 

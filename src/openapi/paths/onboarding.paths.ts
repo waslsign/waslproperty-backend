@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import {
+  confirmOnboardingPeopleSchema,
+  confirmOnboardingSchemeSchema,
   correctExtractedFieldSchema,
   createOnboardingSessionSchema,
   presignOnboardingDocumentSchema,
@@ -21,6 +23,7 @@ import { registry, SECURITY_CUSTOMER } from '../registry.js';
 
 const TAG = 'Scheme Onboarding (Phase 1)';
 const TAG_PHASE2 = 'Scheme Onboarding (Phase 2 — Document Intelligence)';
+const TAG_PHASE3 = 'Scheme Onboarding (Phase 3 — Scheme, Lots, People)';
 
 const sessionIdPathParam = registry.register(
   'OnboardingSessionIdPathParam',
@@ -463,5 +466,127 @@ registry.registerPath({
     401: commonErrors[401],
     403: commonErrors[403],
     404: commonErrors[404],
+  },
+});
+
+const draftFieldValueSchema = z.object({
+  suggested: z.unknown().nullable(),
+  conflict: z.boolean(),
+  sources: z.array(z.object({ documentId: z.string(), fileName: z.string(), value: z.unknown() })),
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/onboarding-sessions/{id}/scheme-draft',
+  operationId: 'getOnboardingSchemeDraft',
+  tags: [TAG_PHASE3],
+  summary:
+    'An auto-populated, conflict-aware scheme identity + lot list, merged across every document ' +
+    "in the session's already-reviewed/corrected extracted fields — never auto-picks a value " +
+    'when documents genuinely disagree.',
+  security: SECURITY_CUSTOMER,
+  request: { params: sessionIdPathParam },
+  responses: {
+    200: jsonContent(
+      z.object({
+        propertyId: z.string().nullable(),
+        identity: z.record(z.string(), draftFieldValueSchema.or(z.object({ suggested: z.unknown() }))),
+        lots: z.array(
+          z.object({
+            lotNumber: z.string(),
+            unitsOfEntitlement: z.number().nullable(),
+            conflict: z.boolean(),
+            sources: z.array(
+              z.object({ documentId: z.string(), fileName: z.string(), value: z.unknown() }),
+            ),
+            spaceId: z.string().nullable(),
+          }),
+        ),
+      }),
+      'Scheme draft.',
+    ),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/onboarding-sessions/{id}/confirm-scheme',
+  operationId: 'confirmOnboardingScheme',
+  tags: [TAG_PHASE3],
+  summary:
+    'Promotes the reviewed scheme draft into a real Property (created INACTIVE — not yet ' +
+    'operationally visible) and its lots, composing PropertiesService.create + ' +
+    'StrataService.enable/bulkSetLots. Idempotent/resumable; never calls completeSetup() — ' +
+    'activation is a later phase.',
+  security: SECURITY_CUSTOMER,
+  request: {
+    params: sessionIdPathParam,
+    body: { content: { 'application/json': { schema: confirmOnboardingSchemeSchema } } },
+  },
+  responses: {
+    200: jsonContent(
+      z.object({ session: z.unknown(), property: z.unknown(), strataSummary: z.unknown() }),
+      'Scheme confirmed.',
+    ),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+    422: commonErrors[422],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/onboarding-sessions/{id}/people-draft',
+  operationId: 'getOnboardingPeopleDraft',
+  tags: [TAG_PHASE3],
+  summary:
+    'Owners extracted from the Strata/Lot Roll, resolved against the confirmed lots, plus the ' +
+    "session's already-assigned strata manager/financial reviewer. Requires the scheme to " +
+    'already be confirmed (propertyId set).',
+  security: SECURITY_CUSTOMER,
+  request: { params: sessionIdPathParam },
+  responses: {
+    200: jsonContent(
+      z.object({
+        owners: z.array(z.unknown()),
+        existingOwners: z.array(z.unknown()),
+        assignedStrataManager: z.unknown().nullable(),
+        assignedFinancialReviewer: z.unknown().nullable(),
+      }),
+      'People draft.',
+    ),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/onboarding-sessions/{id}/confirm-people',
+  operationId: 'confirmOnboardingPeople',
+  tags: [TAG_PHASE3],
+  summary:
+    'Upserts one OWNER membership per submitted owner (idempotent — a resubmission patches an ' +
+    "already-created owner's share rather than erroring) and ends (never deletes) any " +
+    'previously-confirmed owner no longer in the list. Email is optional; role is always OWNER.',
+  security: SECURITY_CUSTOMER,
+  request: {
+    params: sessionIdPathParam,
+    body: { content: { 'application/json': { schema: confirmOnboardingPeopleSchema } } },
+  },
+  responses: {
+    200: jsonContent(z.object({ memberships: z.array(z.unknown()) }), 'People confirmed.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+    422: commonErrors[422],
   },
 });

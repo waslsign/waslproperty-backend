@@ -1,5 +1,7 @@
+import { PropertyType } from '@prisma/client';
 import { z } from 'zod';
 import { env } from '../../config/env.js';
+import { bulkSetLotsSchema } from '../strata/strata.schemas.js';
 
 const ONBOARDING_ACCEPTED_CONTENT_TYPES = [
   'application/pdf',
@@ -93,3 +95,58 @@ export const correctExtractedFieldSchema = z.object({
   reason: z.string().trim().max(500).optional(),
 });
 export type CorrectExtractedFieldInput = z.infer<typeof correctExtractedFieldSchema>;
+
+/**
+ * Phase 3 — "Scheme & Lots". The reviewer's final, corrected scheme
+ * identity + lot list, submitted wholesale to confirmScheme — reuses
+ * bulkSetLotsSchema's own lot-entry shapes verbatim (kind: 'new'|'existing',
+ * same validation StrataService.bulkSetLots already enforces) so a lot
+ * already confirmed by a prior call (carrying the spaceId that call
+ * returned) is updated in place on re-submission, never duplicated.
+ */
+export const confirmOnboardingSchemeSchema = z.object({
+  name: z.string().trim().min(1).max(160),
+  code: z.string().trim().min(1).max(40),
+  addressLine1: z.string().trim().min(1).max(200),
+  addressLine2: z.string().trim().max(200).optional(),
+  city: z.string().trim().min(1).max(120),
+  state: z.string().trim().max(120).optional(),
+  country: z.string().trim().min(1).max(120),
+  postalCode: z.string().trim().max(20).optional(),
+  propertyType: z.nativeEnum(PropertyType),
+  strataSchemeName: z.string().trim().max(160).optional(),
+  strataPlanNumber: z.string().trim().max(60).optional(),
+  declaredUnitsOfEntitlement: z.coerce.number().positive().optional(),
+  lots: bulkSetLotsSchema.shape.lots,
+});
+export type ConfirmOnboardingSchemeInput = z.infer<typeof confirmOnboardingSchemeSchema>;
+
+/** Phase 3 — "People & Ownership". Every owner's email is optional (see
+ * PropertyContact.email's own doc comment) — an incomplete contact is
+ * still representable and flagged for review, never blocked from being
+ * recorded. role is always OWNER (hardcoded in the service, not accepted
+ * here) — tenants/residents/managers are added through the ordinary
+ * People directory (addPerson/assignExistingPerson), which already
+ * accepts every role; this endpoint exists specifically for the
+ * owner-per-lot upsert semantics upsertOwnerMembership provides. */
+export const confirmOnboardingPeopleSchema = z.object({
+  owners: z
+    .array(
+      z.object({
+        email: z
+          .string()
+          .trim()
+          .toLowerCase()
+          .email()
+          .optional()
+          .or(z.literal('').transform(() => undefined)),
+        firstName: z.string().trim().min(1).max(80),
+        lastName: z.string().trim().min(1).max(80),
+        phone: z.string().trim().max(40).optional(),
+        spaceId: z.string().trim().min(1),
+        ownershipSharePercent: z.coerce.number().min(0).max(100).nullable().optional(),
+      }),
+    )
+    .min(1),
+});
+export type ConfirmOnboardingPeopleInput = z.infer<typeof confirmOnboardingPeopleSchema>;
