@@ -33,14 +33,21 @@ export class OnboardingSessionService {
 
   async create(organisationId: string, auth: AuthContext, input: CreateOnboardingSessionInput) {
     if (input.type === 'EXISTING_SCHEME_MIGRATION') {
-      if (!input.propertyId) {
-        throw new ValidationError(
-          'propertyId is required when migrating an existing scheme',
-        );
+      // propertyId is deliberately OPTIONAL here, corrected from an earlier
+      // version of this method that wrongly required it. "Migrate an
+      // existing scheme" means a scheme currently managed OUTSIDE WaslProp
+      // (e.g. in another product) — the property/scheme/lots/entitlements
+      // don't exist in WaslProp yet at all, and the whole point of this
+      // pathway is to prepare them from the uploaded documents, inside the
+      // draft, never requiring one to already exist first. Supplying
+      // propertyId remains supported for the genuinely separate "enrich an
+      // existing WaslProp property" case, but it is never a prerequisite
+      // for migration.
+      if (input.propertyId) {
+        // Confirms ownership AND existence in one call — 404, never a 403
+        // that would leak cross-organisation existence (house convention).
+        await this.getOwnedProperty(organisationId, input.propertyId);
       }
-      // Confirms ownership AND existence in one call — 404, never a 403
-      // that would leak cross-organisation existence (house convention).
-      await this.getOwnedProperty(organisationId, input.propertyId);
     } else if (input.propertyId) {
       throw new ValidationError('propertyId must not be set when creating a new scheme');
     }

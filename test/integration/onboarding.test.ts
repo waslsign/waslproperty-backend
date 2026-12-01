@@ -117,6 +117,20 @@ describe('onboarding sessions', () => {
     expect(res.body.propertyId).toBe(property.id);
   });
 
+  it(
+    'creates an EXISTING_SCHEME_MIGRATION session with NO propertyId and no existing property ' +
+      'at all — "migrate an existing scheme" means a scheme managed outside WaslProp today, so ' +
+      'the property/scheme/lots do not exist in WaslProp yet; propertyId is only for the separate ' +
+      '"enrich an existing WaslProp property" case, never a prerequisite for migration',
+    async () => {
+      const owner = await registerTestUser(app, {});
+      const res = await createSession(owner.accessToken, { type: 'EXISTING_SCHEME_MIGRATION' });
+      expect(res.status).toBe(201);
+      expect(res.body.type).toBe('EXISTING_SCHEME_MIGRATION');
+      expect(res.body.propertyId).toBeNull();
+    },
+  );
+
   it('rejects EXISTING_SCHEME_MIGRATION onto a property the caller does not own (404, never 403)', async () => {
     const owner = await registerTestUser(app, {});
     const property = await createProperty(owner.accessToken);

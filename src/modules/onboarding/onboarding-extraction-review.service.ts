@@ -1,7 +1,7 @@
 import { Prisma, type PrismaClient } from '@prisma/client';
 import { NotFoundError } from '../../errors/AppError.js';
 import { recordActivity } from '../activity/activity.js';
-import { redactSensitiveValue } from './processing/extraction/pii-redaction.js';
+import { redactSensitiveValue } from '../../lib/pii-redaction.js';
 import type { CorrectExtractedFieldInput } from './onboarding.schemas.js';
 
 /**

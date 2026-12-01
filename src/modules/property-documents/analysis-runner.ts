@@ -170,6 +170,7 @@ async function runPipeline(
     pdfBytes: bytes,
     extraction: ocrOnlyExtraction,
     ocrRotationDeg: extraction.ocrRotationDeg,
+    pages: extraction.pages,
   });
 
   const draft = seedDraftFromExtraction(structuredExtraction);

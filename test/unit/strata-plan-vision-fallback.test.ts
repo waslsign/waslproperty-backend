@@ -94,6 +94,20 @@ function visionContent(body: Record<string, unknown>) {
   return { content: JSON.stringify(body), finishReason: 'stop' };
 }
 
+// Benign text for every page the mocked mupdf.Document (countPages: 4)
+// exposes — used by every call below as the "original OCR/native pages"
+// the sensitive-content screen checks before withholding a page from
+// vision. None of these should ever trip the detector; a dedicated test
+// (below) covers the withholding behaviour itself with deliberately
+// sensitive text on one page.
+const BENIGN_PAGES: import('../../src/modules/property-documents/extraction-provider.interface.js').ExtractedPage[] =
+  [1, 2, 3, 4].map((pageNumber) => ({
+    pageNumber,
+    text: `Strata Plan Administration Sheet — page ${pageNumber}`,
+    confidence: 1,
+    method: 'OCR',
+  }));
+
 describe('runVisionFallbackIfNeeded', () => {
   beforeEach(() => {
     chatMock.mockReset();
@@ -123,6 +137,7 @@ describe('runVisionFallbackIfNeeded', () => {
       pdfBytes: Buffer.from('%PDF'),
       extraction: clean,
       ocrRotationDeg: 0,
+      pages: BENIGN_PAGES,
     });
 
     expect(chatMock).not.toHaveBeenCalled();
@@ -139,6 +154,7 @@ describe('runVisionFallbackIfNeeded', () => {
       pdfBytes: Buffer.from('%PDF'),
       extraction: degraded,
       ocrRotationDeg: 0,
+      pages: BENIGN_PAGES,
     });
 
     expect(getVisionProviderMock).not.toHaveBeenCalled();
@@ -172,6 +188,7 @@ describe('runVisionFallbackIfNeeded', () => {
       pdfBytes: Buffer.from('%PDF'),
       extraction: baseExtraction(),
       ocrRotationDeg: 270,
+      pages: BENIGN_PAGES,
     });
 
     expect(chatMock).toHaveBeenCalledTimes(1);
@@ -201,6 +218,7 @@ describe('runVisionFallbackIfNeeded', () => {
       pdfBytes: Buffer.from('%PDF'),
       extraction: baseExtraction(),
       ocrRotationDeg: 0,
+      pages: BENIGN_PAGES,
     });
 
     expect(result.visionAssist.outcome).toBe('SUCCEEDED'); // vision ran and returned validly-shaped (if empty) output
@@ -231,6 +249,7 @@ describe('runVisionFallbackIfNeeded', () => {
       pdfBytes: Buffer.from('%PDF'),
       extraction: withOcrLot,
       ocrRotationDeg: 0,
+      pages: BENIGN_PAGES,
     });
 
     const disagreement = result.extraction.issues.find(
@@ -264,6 +283,7 @@ describe('runVisionFallbackIfNeeded', () => {
       pdfBytes: Buffer.from('%PDF'),
       extraction: withOcrLot,
       ocrRotationDeg: 0,
+      pages: BENIGN_PAGES,
     });
 
     const mergedLot = result.extraction.entitlementSchedule.lots.find(
@@ -294,6 +314,7 @@ describe('runVisionFallbackIfNeeded', () => {
       pdfBytes: Buffer.from('%PDF'),
       extraction: baseExtraction(),
       ocrRotationDeg: 0,
+      pages: BENIGN_PAGES,
     });
 
     expect(result.extraction.entitlementSchedule.calculatedTotal).toBe(300);
@@ -322,6 +343,7 @@ describe('runVisionFallbackIfNeeded', () => {
       pdfBytes: Buffer.from('%PDF'),
       extraction: baseExtraction(),
       ocrRotationDeg: 0,
+      pages: BENIGN_PAGES,
     });
 
     expect(result.extraction.issues.some((i) => i.code === 'DUPLICATE_LOT_NUMBER')).toBe(true);
@@ -346,6 +368,7 @@ describe('runVisionFallbackIfNeeded', () => {
       pdfBytes: Buffer.from('%PDF'),
       extraction: baseExtraction(),
       ocrRotationDeg: 0,
+      pages: BENIGN_PAGES,
     });
 
     expect(result.extraction.entitlementSchedule.lots).toHaveLength(2);
@@ -363,6 +386,7 @@ describe('runVisionFallbackIfNeeded', () => {
       pdfBytes: Buffer.from('%PDF'),
       extraction: baseExtraction(),
       ocrRotationDeg: 0,
+      pages: BENIGN_PAGES,
     });
 
     const sentPrompt = chatMock.mock.calls[0]![0].systemPrompt as string;
@@ -382,6 +406,7 @@ describe('runVisionFallbackIfNeeded', () => {
       pdfBytes: Buffer.from('%PDF'),
       extraction: original,
       ocrRotationDeg: 0,
+      pages: BENIGN_PAGES,
     });
 
     expect(result.visionAssist.outcome).toBe('FAILED');
@@ -430,6 +455,7 @@ describe('runVisionFallbackIfNeeded', () => {
         pdfBytes: Buffer.from('%PDF'),
         extraction: partialScheduleOnLaterPage,
         ocrRotationDeg: 0,
+      pages: BENIGN_PAGES,
       });
 
       // DOCUMENT_ANALYSIS_VISION_MAX_PAGES defaults to 1 — only one page could be rendered.
@@ -448,9 +474,59 @@ describe('runVisionFallbackIfNeeded', () => {
       pdfBytes: Buffer.from('%PDF'),
       extraction: baseExtraction(),
       ocrRotationDeg: 0,
+      pages: BENIGN_PAGES,
     });
 
     expect(result.visionAssist.outcome).toBe('FAILED');
     expect(chatMock.mock.calls.length).toBeLessThanOrEqual(2); // default DOCUMENT_ANALYSIS_VISION_MAX_RETRIES=1 -> at most 2 calls
+  });
+
+  it(
+    "never sends a page image to vision when that page's own OCR text trips the sensitive-" +
+      'identifier detector — an image can\'t be redacted after the fact, so the only safe move ' +
+      'is to withhold it; this is the residual-risk case of a human misclassifying some other, ' +
+      'genuinely sensitive document AS a strata plan (the only category wired to vision at all)',
+    async () => {
+      isVisionPlatformAvailableMock.mockReturnValue(true);
+      const pagesWithOneSensitive = BENIGN_PAGES.map((p) =>
+        p.pageNumber === 1 ? { ...p, text: 'TFN 123456782 appears on this page' } : p,
+      );
+      const original = baseExtraction(); // weak fields default to page 1 (see field()'s own default)
+
+      const result = await runVisionFallbackIfNeeded({
+        pdfBytes: Buffer.from('%PDF'),
+        extraction: original,
+        ocrRotationDeg: 0,
+        pages: pagesWithOneSensitive,
+      });
+
+      expect(chatMock).not.toHaveBeenCalled();
+      expect(renderPageToPngMock).not.toHaveBeenCalled();
+      expect(result.visionAssist.attempted).toBe(false);
+      expect(result.visionAssist.outcome).toBe('WITHHELD_SENSITIVE_CONTENT');
+      expect(result.extraction).toBe(original); // unchanged, never a crash
+    },
+  );
+
+  it('still runs vision normally when only a NON-candidate page (one vision was never going to use) has sensitive text', async () => {
+    isVisionPlatformAvailableMock.mockReturnValue(true);
+    // Page 4 is never a candidate for baseExtraction() (every weak field points at page 1) —
+    // sensitive text there must never block a legitimate vision call on page 1.
+    const pagesWithUnrelatedSensitivePage = BENIGN_PAGES.map((p) =>
+      p.pageNumber === 4 ? { ...p, text: 'ABN 51824753556 appears on this unrelated page' } : p,
+    );
+    chatMock.mockResolvedValueOnce(
+      visionContent({ lots: [], declaredTotalUoe: null, planNumber: null, address: 'Resolved address' }),
+    );
+
+    const result = await runVisionFallbackIfNeeded({
+      pdfBytes: Buffer.from('%PDF'),
+      extraction: baseExtraction(),
+      ocrRotationDeg: 0,
+      pages: pagesWithUnrelatedSensitivePage,
+    });
+
+    expect(chatMock).toHaveBeenCalledTimes(1);
+    expect(result.visionAssist.outcome).toBe('SUCCEEDED');
   });
 });

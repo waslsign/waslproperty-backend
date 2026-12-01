@@ -3,7 +3,8 @@
  * it ever reaches an AI provider — this is the real finding this module
  * exists to close: a strata scheme's financial intake form routinely
  * states its TFN, ABN, BSB and bank account number in plain text, and
- * the "capture every other labelled field" catch-all contracts (see
+ * the onboarding module's "capture every other labelled field" catch-all
+ * contracts (see onboarding/processing/extraction/category-contracts/
  * roll-and-intake-forms.contract.ts) would otherwise faithfully extract
  * (and a naive implementation would transmit to the AI provider) exactly
  * those numbers. Replacing them with a labelled placeholder BEFORE
@@ -12,6 +13,14 @@
  * the model still correctly reports that a labelled field (e.g. "TFN")
  * was present on the form, honestly, without inventing or losing the
  * presence of that field.
+ *
+ * Lives in `lib/`, not the `onboarding` module, deliberately — it is also
+ * used by `property-documents/nsw-strata-plan/vision-fallback.ts` to
+ * decide which page IMAGES are safe to send to a vision model (see
+ * `redactSensitiveIdentifiers`'s use there), and `property-documents` is
+ * the more foundational module `onboarding` already builds on top of;
+ * having that module import FROM `onboarding` would invert the
+ * dependency direction. A shared `lib/` utility has no such direction.
  *
  * Deliberately pattern-based, not a registered-field-name allowlist like
  * platform/privacy-policy.ts's maskPiiFields — that function masks known

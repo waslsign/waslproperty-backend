@@ -14,7 +14,7 @@ import { readXlsxAsRecords } from './xlsx-reader.js';
 import { interpretDocument } from './ai-interpreter.js';
 import { validateExtractedFields } from './validate.js';
 import { detectDocumentSimilarities } from './duplicate-detection.js';
-import { redactSensitiveIdentifiers, redactSensitiveValue } from './pii-redaction.js';
+import { redactSensitiveIdentifiers, redactSensitiveValue } from '../../../../lib/pii-redaction.js';
 import type { ExtractedPage } from '../../../property-documents/extraction-provider.interface.js';
 
 const extractionProvider = new PdfOcrExtractionProvider();
@@ -135,6 +135,11 @@ async function extractRegisteredStrataPlan(
     pdfBytes: fileBytes,
     extraction: ocrOnly,
     ocrRotationDeg: extraction.ocrRotationDeg,
+    // Deliberately the UNREDACTED extraction.pages, not redactedPages —
+    // the sensitive-content screen inside runVisionFallbackIfNeeded needs
+    // to see real text to detect a real identifier; it only ever uses
+    // this to decide which pages to withhold, never transmits it anywhere.
+    pages: extraction.pages,
   });
   return {
     fields: flattenStrataPlanExtraction(assembled, `nsw-strata-plan-pipeline:${extraction.engine}`),

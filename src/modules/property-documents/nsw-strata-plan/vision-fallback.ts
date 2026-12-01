@@ -11,6 +11,8 @@ import type {
   VisionProvider,
 } from '../../ai/providers/vision-provider.interface.js';
 import { renderPageToPng } from '../providers/pdf-page-renderer.js';
+import type { ExtractedPage } from '../extraction-provider.interface.js';
+import { redactSensitiveIdentifiers } from '../../../lib/pii-redaction.js';
 import { deriveFieldConfidence, type ConfidenceInputs } from './confidence.js';
 import type {
   ExtractedField,
@@ -106,6 +108,22 @@ function selectCandidatePages(extraction: StrataPlanExtraction, maxPages: number
   ];
   if (ordered.length === 0) ordered.push(1);
   return ordered.slice(0, maxPages);
+}
+
+/** A page whose own OCR/native text trips the same identifier detector
+ * used before any AI text call (see lib/pii-redaction.ts) is never
+ * rendered or sent to the vision model at all — an image can't be
+ * redacted after the fact the way text can, so the only safe move is to
+ * withhold it entirely. In practice this category (`REGISTERED_STRATA_PLAN`)
+ * is the ONLY category wired to vision at all, and a land-title/
+ * subdivision document doesn't structurally carry a TFN/ABN/bank account
+ * number — this check exists for the residual case of a human
+ * reclassifying some other, genuinely sensitive document AS this category
+ * by mistake, so that mistake still can't leak an image of it. */
+function pageHasSensitiveContent(pages: ExtractedPage[], pageNumber: number): boolean {
+  const page = pages.find((p) => p.pageNumber === pageNumber);
+  if (!page) return false;
+  return redactSensitiveIdentifiers(page.text).found.length > 0;
 }
 
 function renderCandidatePages(
@@ -495,6 +513,11 @@ export interface RunVisionFallbackParams {
   pdfBytes: Buffer;
   extraction: StrataPlanExtraction;
   ocrRotationDeg: number | null;
+  /** The same OCR/native-text pages the earlier text-interpretation stage
+   * read — used only to screen candidate pages for sensitive content
+   * before any image of them is sent to vision (see
+   * pageHasSensitiveContent's own doc comment). */
+  pages: ExtractedPage[];
 }
 
 export interface RunVisionFallbackResult {
@@ -533,10 +556,33 @@ export async function runVisionFallbackIfNeeded(
   const provider = getVisionProvider();
   if (!provider) return notAttempted('DISABLED');
 
-  const pageNumbers = selectCandidatePages(
+  const allCandidates = selectCandidatePages(
     params.extraction,
     env.DOCUMENT_ANALYSIS_VISION_MAX_PAGES,
   );
+  const pageNumbers = allCandidates.filter((p) => !pageHasSensitiveContent(params.pages, p));
+  if (pageNumbers.length < allCandidates.length) {
+    // At least one candidate page was withheld — if ALL of them were,
+    // this is a deliberate security refusal, never silently reported as
+    // an ordinary FAILED/provider error.
+    if (pageNumbers.length === 0) {
+      return {
+        extraction: params.extraction,
+        visionAssist: {
+          attempted: false,
+          triggeredBy,
+          provider: provider.name,
+          model: provider.model,
+          pagesUsed: [],
+          outcome: 'WITHHELD_SENSITIVE_CONTENT',
+          error:
+            'Every candidate page for vision re-reading was withheld because its own OCR text ' +
+            'matched a sensitive identifier pattern (TFN/ABN/BSB/bank account number) — review ' +
+            "this document's category; a correctly-classified strata plan should never trip this.",
+        },
+      };
+    }
+  }
 
   try {
     const images = renderCandidatePages(

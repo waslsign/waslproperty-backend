@@ -155,7 +155,7 @@ export interface VisionAssistMeta {
   provider: string | null;
   model: string | null;
   pagesUsed: number[];
-  outcome: 'DISABLED' | 'NOT_TRIGGERED' | 'SUCCEEDED' | 'FAILED';
+  outcome: 'DISABLED' | 'NOT_TRIGGERED' | 'SUCCEEDED' | 'FAILED' | 'WITHHELD_SENSITIVE_CONTENT';
   error: string | null;
 }
 

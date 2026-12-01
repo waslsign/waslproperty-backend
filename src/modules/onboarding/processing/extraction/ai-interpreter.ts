@@ -6,7 +6,7 @@ import { getAiProvider } from '../../../ai/providers/provider-factory.js';
 import { AiAuditService } from '../../../ai/audit/ai-audit.service.js';
 import type { ExtractedPage } from '../../../property-documents/extraction-provider.interface.js';
 import { assertWithinExtractionBudget } from './budget.js';
-import { redactSensitiveIdentifiers } from './pii-redaction.js';
+import { redactSensitiveIdentifiers } from '../../../../lib/pii-redaction.js';
 
 export class InterpretationFailedError extends Error {}
 export class InterpretationUnavailableError extends Error {}
