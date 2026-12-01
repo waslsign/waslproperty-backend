@@ -106,6 +106,35 @@ export class OnboardingSessionService {
     }
   }
 
+  /** Resolves the "assigned strata manager"/"assigned financial reviewer"
+   * fields to a real internal User id. Staff naturally think of each other
+   * by email, not by an opaque internal id, so either is accepted here —
+   * but it's always re-verified against this organisation's own active
+   * membership before being written, since the column is a hard foreign
+   * key: writing an unresolvable value (e.g. a typo, or an email with no
+   * matching account) would otherwise surface as an unhandled foreign-key
+   * violation (a raw 500) instead of a clear, actionable error naming the
+   * field that's wrong. */
+  private async resolveAssignedUserId(
+    organisationId: string,
+    fieldLabel: string,
+    raw: string,
+  ): Promise<string> {
+    const user = raw.includes('@')
+      ? await this.prisma.user.findUnique({ where: { email: raw.toLowerCase() } })
+      : await this.prisma.user.findUnique({ where: { id: raw } });
+    if (!user) {
+      throw new ValidationError(`${fieldLabel}: no WaslProp user found for "${raw}"`);
+    }
+    const membership = await this.prisma.organisationMembership.findFirst({
+      where: { organisationId, userId: user.id, status: 'ACTIVE' },
+    });
+    if (!membership) {
+      throw new ValidationError(`${fieldLabel}: "${raw}" is not an active member of this organisation`);
+    }
+    return user.id;
+  }
+
   async updateGettingStarted(
     organisationId: string,
     sessionId: string,
@@ -114,6 +143,21 @@ export class OnboardingSessionService {
     const session = await this.getOwned(organisationId, sessionId);
     this.assertEditable(session);
 
+    const assignedStrataManagerUserId = input.assignedStrataManagerUserId
+      ? await this.resolveAssignedUserId(
+          organisationId,
+          'Assigned strata manager',
+          input.assignedStrataManagerUserId,
+        )
+      : input.assignedStrataManagerUserId;
+    const assignedFinancialReviewerUserId = input.assignedFinancialReviewerUserId
+      ? await this.resolveAssignedUserId(
+          organisationId,
+          'Assigned financial reviewer',
+          input.assignedFinancialReviewerUserId,
+        )
+      : input.assignedFinancialReviewerUserId;
+
     // Decision #4 (maker-checker): the assigned reviewer must not be the
     // same person as whoever will eventually submit for financial
     // approval. Phase 1 doesn't implement submission yet, but checking
@@ -121,9 +165,9 @@ export class OnboardingSessionService {
     // problem to the person setting the session up, not to whoever
     // discovers it months later at the approval gate.
     if (
-      input.assignedStrataManagerUserId &&
-      input.assignedFinancialReviewerUserId &&
-      input.assignedStrataManagerUserId === input.assignedFinancialReviewerUserId
+      assignedStrataManagerUserId &&
+      assignedFinancialReviewerUserId &&
+      assignedStrataManagerUserId === assignedFinancialReviewerUserId
     ) {
       throw new ValidationError(
         'The assigned financial reviewer must be a different person from the assigned strata manager',
@@ -138,8 +182,8 @@ export class OnboardingSessionService {
         previousManagementProvider: input.previousManagementProvider,
         managementCommencementDate: input.managementCommencementDate,
         financialMigrationCutoverDate: input.financialMigrationCutoverDate,
-        assignedStrataManagerUserId: input.assignedStrataManagerUserId,
-        assignedFinancialReviewerUserId: input.assignedFinancialReviewerUserId,
+        assignedStrataManagerUserId,
+        assignedFinancialReviewerUserId,
       },
     });
   }

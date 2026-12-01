@@ -439,7 +439,11 @@ export class OnboardingPromotionService {
         : null,
     ]);
 
-    return { owners, existingOwners, assignedStrataManager, assignedFinancialReviewer };
+    const lots = spaces
+      .map((s) => ({ spaceId: s.id, lotNumber: s.lotNumber as string }))
+      .sort((a, b) => a.lotNumber.localeCompare(b.lotNumber, undefined, { numeric: true }));
+
+    return { lots, owners, existingOwners, assignedStrataManager, assignedFinancialReviewer };
   }
 
   async confirmPeople(
@@ -456,12 +460,48 @@ export class OnboardingPromotionService {
 
     const existingActiveOwners = await this.prisma.propertyMembership.findMany({
       where: { propertyId, role: 'OWNER', status: 'ACTIVE' },
-      select: { id: true },
+      include: { contact: { select: { id: true, firstName: true, lastName: true, email: true, phone: true } } },
     });
+
+    // An email-less contact can't be deduped by email (see
+    // findOrCreateContact), so a repeated confirmation — e.g. resubmitting
+    // after a validation error on a *different* lot — would otherwise
+    // create a brand new contact + membership for the same person every
+    // time, double-counting their share until it's stuck over 100% with no
+    // way to correct it. Matched here by (spaceId, name) instead, which is
+    // the only identity available without an email, scoped to this one
+    // onboarding promotion step rather than a general contact-merge rule.
+    const matchEmaillessOwner = (spaceId: string, firstName: string, lastName: string) =>
+      existingActiveOwners.find(
+        (m) =>
+          m.spaceId === spaceId &&
+          m.contact.email === null &&
+          m.contact.firstName.trim().toLowerCase() === firstName.trim().toLowerCase() &&
+          m.contact.lastName.trim().toLowerCase() === lastName.trim().toLowerCase(),
+      );
 
     const memberships = [];
     const keptMembershipIds = new Set<string>();
     for (const owner of input.owners) {
+      const matchedExisting = !owner.email
+        ? matchEmaillessOwner(owner.spaceId, owner.firstName, owner.lastName)
+        : undefined;
+
+      if (matchedExisting && !keptMembershipIds.has(matchedExisting.id)) {
+        const updated = await this.peopleService.updateMembership(organisationId, actorUserId, matchedExisting.id, {
+          ownershipSharePercent: owner.ownershipSharePercent ?? null,
+        });
+        if (owner.phone && owner.phone !== matchedExisting.contact.phone) {
+          await this.prisma.propertyContact.update({
+            where: { id: matchedExisting.contact.id },
+            data: { phone: owner.phone },
+          });
+        }
+        memberships.push(updated);
+        keptMembershipIds.add(updated.id);
+        continue;
+      }
+
       const membership = await this.peopleService.upsertOwnerMembership(
         organisationId,
         actorUserId,

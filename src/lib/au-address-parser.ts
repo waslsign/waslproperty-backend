@@ -7,6 +7,13 @@ const STATE_POSTCODE_PATTERN = new RegExp(
   'i',
 );
 
+/** A bare 4-digit postcode at the very end, with no state token before
+ * it — common on a registered strata plan, which is already understood
+ * to be within one jurisdiction and often omits the state abbreviation
+ * entirely (e.g. "49 Tungarra Road, Girraween 2145", found live against
+ * the real SP98390 plan). Never guesses the state from this alone. */
+const POSTCODE_ONLY_PATTERN = /\b(\d{4})\s*$/;
+
 export interface ParsedAuAddress {
   addressLine1: string;
   city: string | null;
@@ -32,7 +39,7 @@ export function parseAuAddress(raw: string): ParsedAuAddress {
   const trimmed = raw.trim();
   const match = STATE_POSTCODE_PATTERN.exec(trimmed);
   if (!match || match.index === undefined || !match[1] || !match[2]) {
-    return { addressLine1: trimmed, city: null, state: null, postalCode: null };
+    return parseWithoutState(trimmed);
   }
 
   const state = match[1].toUpperCase();
@@ -54,4 +61,30 @@ export function parseAuAddress(raw: string): ParsedAuAddress {
     state,
     postalCode,
   };
+}
+
+/** Falls back to a bare trailing postcode with no state token — still
+ * extracts a suburb when a comma marks where it starts, but never
+ * guesses the state (unlike a wrong street/suburb split, a wrong state
+ * could misdirect statutory correspondence, so it's left for the
+ * reviewer instead). */
+function parseWithoutState(trimmed: string): ParsedAuAddress {
+  const match = POSTCODE_ONLY_PATTERN.exec(trimmed);
+  if (!match || match.index === undefined || !match[1]) {
+    return { addressLine1: trimmed, city: null, state: null, postalCode: null };
+  }
+
+  const postalCode = match[1];
+  const before = trimmed.slice(0, match.index).replace(/[,\s]+$/, '');
+  const lastComma = before.lastIndexOf(',');
+  if (lastComma === -1) {
+    // No comma to mark where the suburb starts — e.g. "49 Tungarra Road
+    // Girraween 2145" has no reliable boundary between street and
+    // suburb, so only the postcode is extracted.
+    return { addressLine1: before || trimmed, city: null, state: null, postalCode };
+  }
+
+  const addressLine1 = before.slice(0, lastComma).trim();
+  const city = before.slice(lastComma + 1).trim();
+  return { addressLine1: addressLine1 || before, city: city || null, state: null, postalCode };
 }

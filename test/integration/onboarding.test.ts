@@ -195,6 +195,33 @@ describe('onboarding sessions', () => {
     expect(res.status).toBe(422);
   });
 
+  it('resolves the assigned strata manager by email, not just by raw user id', async () => {
+    const managerEmail = `manager+${Date.now()}-${Math.random().toString(36).slice(2)}@example.com`;
+    const owner = await registerTestUser(app, { email: managerEmail });
+    const session = await createSession(owner.accessToken, { type: 'NEW_SCHEME' });
+
+    const res = await request(app)
+      .patch(`/api/v1/onboarding-sessions/${session.body.id}/getting-started`)
+      .set(authHeader(owner.accessToken))
+      .send({ assignedStrataManagerUserId: managerEmail.toUpperCase() });
+
+    expect(res.status).toBe(200);
+    expect(res.body.assignedStrataManagerUserId).toBe(owner.userId);
+  });
+
+  it('rejects an unresolvable assigned strata manager with a clear 422, not a raw foreign-key crash', async () => {
+    const owner = await registerTestUser(app, {});
+    const session = await createSession(owner.accessToken, { type: 'NEW_SCHEME' });
+
+    const res = await request(app)
+      .patch(`/api/v1/onboarding-sessions/${session.body.id}/getting-started`)
+      .set(authHeader(owner.accessToken))
+      .send({ assignedStrataManagerUserId: 'nobody-like-this@example.com' });
+
+    expect(res.status).toBe(422);
+    expect(res.body.error.message).toMatch(/no WaslProp user found/i);
+  });
+
   it('cancels a session and then refuses further edits', async () => {
     const owner = await registerTestUser(app, {});
     const session = await createSession(owner.accessToken, { type: 'NEW_SCHEME' });

@@ -379,6 +379,54 @@ describe('OnboardingPromotionService — People & Ownership', () => {
 
     expect(res.status).toBe(422);
   });
+
+  it('does not duplicate an email-less owner on a resubmission that corrects an earlier rejected request', async () => {
+    const owner = await registerAuOrg();
+    const session = await createSession(owner.accessToken);
+    const { property } = await confirmSimpleScheme(owner.accessToken, session.id);
+    const lot1 = await testPrisma.space.findFirstOrThrow({ where: { propertyId: property.id, lotNumber: '1' } });
+
+    // The first request is itself invalid (160% total) — it fails, but
+    // only after Jane and John were already upserted earlier in the loop
+    // (confirmPeople processes owners sequentially, not inside one outer
+    // transaction, per the "resumable" rather than fully-atomic design).
+    const firstAttempt = await request(app)
+      .post(`/api/v1/onboarding-sessions/${session.id}/confirm-people`)
+      .set(authHeader(owner.accessToken))
+      .send({
+        owners: [
+          { firstName: 'Jane', lastName: 'Doe', spaceId: lot1.id, ownershipSharePercent: 60 },
+          { firstName: 'John', lastName: 'Smith', email: 'john.smith@example.com', spaceId: lot1.id, ownershipSharePercent: 40 },
+          { firstName: 'Pat', lastName: 'Lee', spaceId: lot1.id, ownershipSharePercent: 60 },
+        ],
+      });
+    expect(firstAttempt.status).toBe(422);
+
+    // Retry with the corrected (valid) owner list — Jane has no email, so
+    // the only way to recognise she's the SAME person as before is by
+    // (spaceId, name); without that, this resubmission would create a
+    // second "Jane Doe" contact/membership instead of reusing the first.
+    const retry = await request(app)
+      .post(`/api/v1/onboarding-sessions/${session.id}/confirm-people`)
+      .set(authHeader(owner.accessToken))
+      .send({
+        owners: [
+          { firstName: 'Jane', lastName: 'Doe', spaceId: lot1.id, ownershipSharePercent: 60 },
+          { firstName: 'John', lastName: 'Smith', email: 'john.smith@example.com', spaceId: lot1.id, ownershipSharePercent: 40 },
+        ],
+      });
+    expect(retry.status).toBe(200);
+
+    const activeOwners = await testPrisma.propertyMembership.findMany({
+      where: { propertyId: property.id, spaceId: lot1.id, role: 'OWNER', status: 'ACTIVE' },
+      include: { contact: true },
+    });
+    expect(activeOwners).toHaveLength(2);
+    const janeContacts = new Set(
+      activeOwners.filter((m) => m.contact.firstName === 'Jane').map((m) => m.contactId),
+    );
+    expect(janeContacts.size).toBe(1);
+  });
 });
 
 describe('StrataService.removeLot', () => {

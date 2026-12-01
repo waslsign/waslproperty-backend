@@ -45,6 +45,24 @@ describe('parseAuAddress', () => {
     });
   });
 
+  it('still extracts suburb and postcode from a real registered-strata-plan address with no state token at all (SP98390)', () => {
+    expect(parseAuAddress('49 Tungarra Road, Girraween 2145')).toEqual({
+      addressLine1: '49 Tungarra Road',
+      city: 'Girraween',
+      state: null,
+      postalCode: '2145',
+    });
+  });
+
+  it('extracts only the postcode, never guessing a street/suburb split, when there is no comma to mark the boundary', () => {
+    expect(parseAuAddress('49 Tungarra Road Girraween 2145')).toEqual({
+      addressLine1: '49 Tungarra Road Girraween',
+      city: null,
+      state: null,
+      postalCode: '2145',
+    });
+  });
+
   it('never fabricates a postcode shorter or longer than 4 digits', () => {
     expect(parseAuAddress('1 Example St, Nowhere, NSW 123')).toEqual({
       addressLine1: '1 Example St, Nowhere, NSW 123',
