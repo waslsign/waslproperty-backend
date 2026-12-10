@@ -2,8 +2,11 @@ import type { PrismaClient } from '@prisma/client';
 import { ConflictError, NotFoundError, ValidationError } from '../../errors/AppError.js';
 import { recordActivity } from '../activity/activity.js';
 import { FinancialsService } from '../financials/financials.service.js';
+import { OpeningJournalService } from '../financials/opening-journal.service.js';
+import { StrataService } from '../strata/strata.service.js';
 import type { AuthContext } from '../../middlewares/auth.middleware.js';
 import type {
+  ActivateOnboardingSessionInput,
   CreateOnboardingSessionInput,
   UpdateOnboardingGettingStartedInput,
 } from './onboarding.schemas.js';
@@ -21,9 +24,13 @@ const NOT_SUBMITTABLE_STATUSES = new Set(['CANCELLED', 'ACTIVATING', 'ACTIVE', '
 
 export class OnboardingSessionService {
   private readonly financialsService: FinancialsService;
+  private readonly strataService: StrataService;
+  private readonly openingJournalService: OpeningJournalService;
 
   constructor(private readonly prisma: PrismaClient) {
     this.financialsService = new FinancialsService(prisma);
+    this.strataService = new StrataService(prisma);
+    this.openingJournalService = new OpeningJournalService(prisma);
   }
 
   private async getOwnedProperty(organisationId: string, propertyId: string) {
@@ -327,6 +334,110 @@ export class OnboardingSessionService {
         entityType: 'OnboardingSession',
         entityId: session.id,
         title: 'Financial approval granted — ready to activate',
+      });
+
+      return result;
+    });
+
+    return updated;
+  }
+
+  /**
+   * Phase 6 — Activation. Composes StrataService/FinancialsService/
+   * OpeningJournalService directly, exactly like OnboardingPromotionService
+   * already composes PropertiesService/StrataService/PeopleService —
+   * never reimplements any of their logic. Each inner step
+   * (completeSetup/activate/generate/generateSupplierOpeningJournal) is
+   * already independently idempotent and transactional on its own, so
+   * this deliberately doesn't wrap everything in one outer transaction —
+   * same "resumable, not monolithically atomic" discipline
+   * OnboardingPromotionService.confirmScheme already established: a
+   * failure partway (e.g. missing lotFundSplits) leaves the session at
+   * READY_TO_ACTIVATE, safely retryable, re-running already-done steps as
+   * no-ops. Only the final Property/OnboardingSession status flip is
+   * wrapped in its own small transaction, guarded by a row lock.
+   */
+  async activate(
+    organisationId: string,
+    actorUserId: string,
+    sessionId: string,
+    input: ActivateOnboardingSessionInput,
+  ) {
+    const session = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "onboarding_sessions" WHERE id = ${sessionId} FOR UPDATE`;
+      const locked = await tx.onboardingSession.findFirst({ where: { id: sessionId, organisationId } });
+      if (!locked) throw new NotFoundError('Onboarding session not found');
+      return locked;
+    });
+
+    // Idempotent — a repeated activate() call (double-click, retried
+    // request) after this session is already ACTIVE simply returns it,
+    // never re-runs any of the steps below or errors.
+    if (session.status === 'ACTIVE') {
+      return session;
+    }
+    if (session.status !== 'READY_TO_ACTIVATE') {
+      throw new ConflictError(`Cannot activate this session while it is ${session.status}`);
+    }
+    const propertyId = session.propertyId as string; // guaranteed: only reachable via submitForFinancialApproval, which already requires it
+
+    const report = await this.financialsService.getReconciliation(organisationId, propertyId);
+    if (!report.readyToActivate) {
+      throw new ValidationError(
+        'This scheme’s financial setup is no longer reconciled — resolve these before activating',
+        { errors: report.errors },
+      );
+    }
+
+    // Idempotent no-op in the normal case — Part 1's fix already got
+    // strataStatus to ACTIVE at confirm-scheme time. Kept for the
+    // EXISTING_SCHEME_MIGRATION-into-an-already-active-property pathway
+    // and as defense in depth.
+    await this.strataService.completeSetup(organisationId, actorUserId, propertyId);
+
+    // Idempotent no-op if FinancialConfiguration is already ACTIVE.
+    await this.financialsService.activate(organisationId, actorUserId, propertyId);
+
+    const [hasLotOpeningActivity, hasSupplierOpeningActivity] = await Promise.all([
+      this.prisma.lotOpeningPosition.count({
+        where: { propertyId, OR: [{ amountOwing: { gt: 0 } }, { creditBalance: { gt: 0 } }] },
+      }),
+      this.prisma.supplierOpeningPosition.count({
+        where: { propertyId, invoiceLevel: false, amount: { gt: 0 } },
+      }),
+    ]);
+
+    // Only called when there's genuinely something to post — calling it
+    // regardless would hit OpeningJournalService's own "nothing to post"
+    // error for no reason on a clean scheme with zero opening debts.
+    if (hasLotOpeningActivity) {
+      await this.openingJournalService.generate(organisationId, actorUserId, propertyId, {
+        effectiveDate: input.effectiveDate,
+        lotFundSplits: input.lotFundSplits ?? [],
+      });
+    }
+    if (hasSupplierOpeningActivity) {
+      await this.openingJournalService.generateSupplierOpeningJournal(organisationId, actorUserId, propertyId, {
+        effectiveDate: input.effectiveDate,
+      });
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "onboarding_sessions" WHERE id = ${sessionId} FOR UPDATE`;
+      const current = await tx.onboardingSession.findFirstOrThrow({ where: { id: sessionId, organisationId } });
+      if (current.status === 'ACTIVE') return current; // lost a race to a concurrent activate() — idempotent return
+
+      await tx.property.update({ where: { id: propertyId }, data: { status: 'ACTIVE' } });
+      const result = await tx.onboardingSession.update({ where: { id: sessionId }, data: { status: 'ACTIVE' } });
+
+      await recordActivity(tx, {
+        organisationId,
+        propertyId,
+        actorUserId,
+        eventType: 'ONBOARDING_ACTIVATED',
+        entityType: 'OnboardingSession',
+        entityId: sessionId,
+        title: 'Scheme onboarding activated',
       });
 
       return result;

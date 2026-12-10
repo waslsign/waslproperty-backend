@@ -2,6 +2,7 @@ import { PropertyType } from '@prisma/client';
 import { z } from 'zod';
 import { env } from '../../config/env.js';
 import { bulkSetLotsSchema } from '../strata/strata.schemas.js';
+import { generateOpeningJournalSchema } from '../financials/ledger.schemas.js';
 
 const ONBOARDING_ACCEPTED_CONTENT_TYPES = [
   'application/pdf',
@@ -150,3 +151,15 @@ export const confirmOnboardingPeopleSchema = z.object({
     .min(1),
 });
 export type ConfirmOnboardingPeopleInput = z.infer<typeof confirmOnboardingPeopleSchema>;
+
+/** Phase 6 — activation. `lotFundSplits` reuses
+ * generateOpeningJournalSchema's own exact shape (never redefined) but is
+ * optional here — only required when the property actually has a
+ * nonzero LotOpeningPosition to post (OnboardingSessionService.activate
+ * decides whether OpeningJournalService.generate needs to be called at
+ * all, never fabricating a split if one is needed but omitted). */
+export const activateOnboardingSessionSchema = z.object({
+  effectiveDate: generateOpeningJournalSchema.shape.effectiveDate,
+  lotFundSplits: generateOpeningJournalSchema.shape.lotFundSplits.optional(),
+});
+export type ActivateOnboardingSessionInput = z.infer<typeof activateOnboardingSessionSchema>;

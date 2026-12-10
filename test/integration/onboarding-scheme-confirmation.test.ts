@@ -176,7 +176,10 @@ describe('OnboardingPromotionService — Scheme & Lots', () => {
       .send(confirmBody);
     expect(firstRes.status).toBe(200);
     expect(firstRes.body.property.status).toBe('INACTIVE');
-    expect(firstRes.body.property.strataStatus).toBe('SETUP_IN_PROGRESS');
+    // Phase 6 sequencing fix: strataStatus flips to ACTIVE as soon as the
+    // scheme is confirmed (decoupled from Property.status, which stays
+    // INACTIVE until actual activation) — see OnboardingSessionService.activate.
+    expect(firstRes.body.property.strataStatus).toBe('ACTIVE');
     expect(firstRes.body.session.propertyId).toBe(firstRes.body.property.id);
 
     const propertyCountAfterFirst = await testPrisma.property.count({
@@ -216,8 +219,11 @@ describe('OnboardingPromotionService — Scheme & Lots', () => {
     });
     expect(spacesAfterSecond).toHaveLength(2);
 
-    // Never activated — completeSetup() is a later phase's job.
-    expect(secondRes.body.property.strataStatus).not.toBe('ACTIVE');
+    // Phase 6 sequencing fix: strataStatus was already flipped ACTIVE by
+    // the first confirm-scheme call; completeSetup() is idempotent, so
+    // resubmitting (even with an identical lot list) leaves it ACTIVE,
+    // never erroring or duplicating.
+    expect(secondRes.body.property.strataStatus).toBe('ACTIVE');
   });
 
   it('two truly concurrent confirm-scheme calls for the same session create exactly one property', async () => {

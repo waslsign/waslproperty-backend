@@ -3591,6 +3591,8 @@ enum ActivityEventType {
   /// Phase 5 — invalidateFinancialApprovalForProperty, fired from
   /// whichever financial-data mutator triggered the reopening.
   ONBOARDING_FINANCIAL_APPROVAL_INVALIDATED
+  /// Phase 6 — OnboardingSessionService.activate.
+  ONBOARDING_ACTIVATED
   /// M16.8+ — Accounts Payable Foundation.
   SUPPLIER_CREATED
   SUPPLIER_UPDATED

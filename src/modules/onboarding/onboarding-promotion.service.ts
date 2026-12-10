@@ -334,6 +334,24 @@ export class OnboardingPromotionService {
       lots: input.lots,
     });
 
+    // Phase 6 sequencing fix: get strataStatus to ACTIVE as soon as the
+    // scheme itself is confirmed (lots finalized), decoupled from
+    // Property.status (which deliberately stays INACTIVE — operational
+    // visibility — until the later activation phase; see this method's
+    // own class doc comment). This is what unblocks
+    // FinancialsService.startSetup, which now gates on strataStatus, not
+    // Property.status. Best-effort: completeSetup() can legitimately fail
+    // here (e.g. no strataPlanNumber was ever supplied, ADR/schema makes
+    // it optional) — that must never break an otherwise-successful
+    // confirm-scheme call. Resubmitting confirm-scheme, or completing
+    // strata setup directly, retries this safely (completeSetup is
+    // itself idempotent).
+    try {
+      await this.strataService.completeSetup(organisationId, actorUserId, propertyId);
+    } catch (err) {
+      if (!(err instanceof ConflictError)) throw err;
+    }
+
     await recordActivity(this.prisma, {
       organisationId,
       propertyId,

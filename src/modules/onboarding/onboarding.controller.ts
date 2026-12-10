@@ -8,6 +8,7 @@ import { OnboardingExtractionReviewService } from './onboarding-extraction-revie
 import { OnboardingPromotionService } from './onboarding-promotion.service.js';
 import { retryExtraction } from './onboarding-extraction.service.js';
 import {
+  activateOnboardingSessionSchema,
   confirmOnboardingPeopleSchema,
   confirmOnboardingSchemeSchema,
   correctExtractedFieldSchema,
@@ -81,6 +82,13 @@ export async function approveOnboardingFinancialApproval(req: Request, res: Resp
     auth.userId,
     req.params.id as string,
   );
+  res.json(session);
+}
+
+export async function activateOnboardingSession(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const input = activateOnboardingSessionSchema.parse(req.body);
+  const session = await sessionService.activate(auth.organisationId, auth.userId, req.params.id as string, input);
   res.json(session);
 }
 

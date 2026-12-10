@@ -560,25 +560,61 @@ onboarding module's own `confirmScheme`/`confirmPeople`): any correction to prev
 the session at `AWAITING_FINANCIAL_APPROVAL`, tested explicitly, including a case proving the hook
 reaches the AP module, not just `FinancialsService`.
 
-**A real cross-phase sequencing gap was discovered during implementation, not fixed here**: a
-`NEW_SCHEME` session's own `confirm-scheme` creates its property with `status: INACTIVE` (Phase
-3's deliberate operational isolation), but `FinancialsService.startSetup` explicitly refuses to
-start on a non-`ACTIVE` property — and nothing in the codebase today flips that status back to
-`ACTIVE` before this phase's own approval would need to exist (Phase 6, Activation, comes
-*after*). A `NEW_SCHEME` session therefore cannot reach financial/AP setup at all yet through any
-legitimate flow. This phase's own tests exercise the `EXISTING_SCHEME_MIGRATION`
-"enrich an already-existing (and already-`ACTIVE`) property" pathway instead, which is unaffected
-and fully supported today. Whoever plans Phase 6 (or an earlier phase) needs to resolve this —
-either `Property.status` flips to `ACTIVE` earlier than Phase 6, or financial/AP setup during
-onboarding needs its own code path that doesn't require it.
+**Resolved in Phase 6 (10 December 2026)** — see that entry below for the fix: the cross-phase
+sequencing gap flagged above (a `NEW_SCHEME` session couldn't reach financial/AP setup at all,
+since `FinancialsService.startSetup` required `Property.status === 'ACTIVE'`, which nothing set
+before this phase's own activation) was resolved by getting an onboarding-created property's
+`strataStatus` (the scheme itself finalized) to `ACTIVE` immediately at `confirm-scheme` time and
+widening `startSetup`'s gate to accept either that or the pre-existing `Property.status ===
+'ACTIVE'` case.
 
-## Phase 6 — Activation (not started)
+## Phase 6 — Activation (done, 10 December 2026)
 
-Extends the existing atomic-`confirm()` pattern (transaction-wrapped, idempotent via a unique "already
-activated" marker, same race-handling shape already proven by `PropertyDocumentOnboardingService.confirm`) to
-activate everything a session has accumulated: property/lots/people/funds/opening journals/AP opening
-balances/budgets/levy schedules, in one transaction. No communications/invitations/levy notices sent as a side
-effect of activation, per the brief.
+**The sequencing fix**: `OnboardingPromotionService.confirmScheme` now also calls
+`StrataService.completeSetup()` immediately after `bulkSetLots` (best-effort — a missing
+`strataPlanNumber`, which the API leaves optional, never breaks an otherwise-successful
+confirm-scheme call; idempotent to retry). `FinancialsService.startSetup`'s precondition widened
+from `property.status !== 'ACTIVE'` to `property.status !== 'ACTIVE' && property.strataStatus
+!== 'ACTIVE'` (an OR, not a replacement) — a manually-created property (`status: ACTIVE` by
+default, `strataStatus` irrelevant) could always start financial setup regardless of strata
+completion, confirmed by the existing `financials.test.ts` suite, which exercises exactly that
+and broke when an earlier version of this fix replaced the check outright instead of widening it.
+An onboarding-created property (`status: INACTIVE` until this phase's own activation) now
+satisfies the `strataStatus` half instead. `Property.status` itself still stays `INACTIVE` through
+financial/AP setup and Phase 5 approval, exactly as Phase 3 intended — only this phase's
+`activate()` flips it.
+
+**`OnboardingSessionService.activate()`**: requires `status === 'READY_TO_ACTIVATE'` (409
+otherwise; idempotent return if already `ACTIVE`), re-validates `FinancialsService.
+getReconciliation` (422 if it's since broken), then composes — never reimplements —
+`StrataService.completeSetup` (idempotent no-op in the normal case),
+`FinancialsService.activate`, and `OpeningJournalService.generate`/
+`generateSupplierOpeningJournal` (each called only when the property actually has a nonzero
+opening position to post; `lotFundSplits` is a genuine caller-supplied input, never fabricated —
+surfaces the existing `unresolvedLots` 422 if omitted when needed). A final small transaction
+(session row locked first) flips `Property.status` and the session itself to `ACTIVE`.
+Deliberately **not** one giant outer transaction across every composed step — each one is already
+independently idempotent and transactional on its own (confirmed), so `activate()` follows the
+same "resumable, not monolithically atomic" discipline `confirmScheme` already established: a
+failure partway (e.g. missing `lotFundSplits`) leaves the session safely retryable at
+`READY_TO_ACTIVATE`, re-running already-done steps as no-ops.
+
+**Not applicable, confirmed not silently dropped**: the backlog's original wording above also
+named "budgets/levy schedules" among what gets activated — nothing in Phases 1–5 ever creates a
+`FinancialBudget` or `LevySchedule` during onboarding, so there is nothing of either kind for this
+phase to activate.
+
+No new capability — `/:id/activate` sits under the same `onboarding.manage` gate as
+`confirm-scheme`/`confirm-people`/`submit-financial-approval` (activation is the mechanical
+execution of a decision already approved via the separate `onboarding.approve`-gated action, not
+a second approval tier).
+
+**Migration**: one new `ActivityEventType` value, `ONBOARDING_ACTIVATED`. Full test/verification
+detail (8 integration tests in `onboarding-activation.test.ts`, covering the sequencing fix
+directly, the 409/422 gates, zero-opening-position and nonzero-lot/nonzero-AP-opening-position
+activation, idempotent re-call, post-activation visibility across `GET /properties`/dashboard, and
+cross-organisation isolation; full backend suite green aside from the already-documented
+connection-pressure flakiness in unrelated files, reconfirmed passing in isolation).
 
 ## Phase 7 — SP98390 acceptance + customer demo (not started)
 

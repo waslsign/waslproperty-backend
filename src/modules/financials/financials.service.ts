@@ -168,14 +168,20 @@ export class FinancialsService {
     input: StartFinancialSetupInput,
   ): Promise<FinancialSummary> {
     const property = await this.getOwnedProperty(organisationId, propertyId);
-    // A property still mid-onboarding (status: INACTIVE — see
-    // OnboardingPromotionService) can't start financial setup either, even
-    // though the one gate that actually matters (getReconciliation/
-    // activate(), below) already blocks reaching financial ACTIVE on a
-    // non-strata-ACTIVE property. Consistent, not load-bearing on its own.
-    if (property.status !== 'ACTIVE') {
+    // Phase 6 sequencing fix: a manually-created property (status:
+    // ACTIVE by default) could always start financial setup regardless
+    // of strata status — this check was never meant to require strata
+    // completion in general, only to exclude a property still mid
+    // ONBOARDING (status: INACTIVE). An onboarding-created property now
+    // gets strataStatus to ACTIVE at confirm-scheme time (see
+    // OnboardingPromotionService), decoupled from Property.status (which
+    // deliberately stays INACTIVE — operationally live in the product —
+    // until the later activation phase). So: either already-operational
+    // (the normal case, unconditionally true) or strata already
+    // finalized (the onboarding case) is sufficient here.
+    if (property.status !== 'ACTIVE' && property.strataStatus !== 'ACTIVE') {
       throw new ConflictError(
-        'This property is still being onboarded and is not yet active — financial setup can start once it is.',
+        'This property is still being onboarded and is not yet active — financial setup can start once strata setup is complete.',
       );
     }
     const organisation = await this.prisma.organisation.findUniqueOrThrow({

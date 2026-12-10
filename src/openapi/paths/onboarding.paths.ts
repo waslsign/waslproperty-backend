@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  activateOnboardingSessionSchema,
   confirmOnboardingPeopleSchema,
   confirmOnboardingSchemeSchema,
   correctExtractedFieldSchema,
@@ -644,6 +645,42 @@ registry.registerPath({
   request: { params: sessionIdPathParam },
   responses: {
     200: jsonContent(onboardingSessionSchema, 'Financial approval granted.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+    422: commonErrors[422],
+  },
+});
+
+const TAG_PHASE6 = 'Scheme Onboarding (Phase 6 — Activation)';
+
+registry.registerPath({
+  method: 'post',
+  path: '/onboarding-sessions/{id}/activate',
+  operationId: 'activateOnboardingSession',
+  tags: [TAG_PHASE6],
+  summary: 'Activates a session that has been financially approved.',
+  description:
+    'Requires `onboarding.manage` — activation is the mechanical execution of a decision already ' +
+    'approved via `approve-financial-approval`, not a separate approval tier. Requires ' +
+    '`status === READY_TO_ACTIVATE` (409 otherwise) and re-validates reconciliation (422 if it ' +
+    'has since broken). Idempotent: calling it again once already ACTIVE returns the session ' +
+    'unchanged. Composes StrataService.completeSetup, FinancialsService.activate, and ' +
+    'OpeningJournalService.generate/generateSupplierOpeningJournal (each already idempotent) — ' +
+    'the latter two only called when the property actually has a nonzero opening position to ' +
+    'post. `lotFundSplits` is required (422 with the exact missing/mismatched lots otherwise, ' +
+    'via OpeningJournalService\'s own existing validation — never fabricated here) only when a ' +
+    'nonzero LotOpeningPosition exists. Flips Property.status and the session itself to ACTIVE — ' +
+    'the property becomes visible in property lists, dashboards, maintenance, and ' +
+    'communications/"my properties" for the first time.',
+  security: SECURITY_CUSTOMER,
+  request: {
+    params: sessionIdPathParam,
+    body: { content: { 'application/json': { schema: activateOnboardingSessionSchema } } },
+  },
+  responses: {
+    200: jsonContent(onboardingSessionSchema, 'Activated.'),
     401: commonErrors[401],
     403: commonErrors[403],
     404: commonErrors[404],

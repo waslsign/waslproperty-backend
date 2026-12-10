@@ -3,6 +3,7 @@ import { authenticate } from '../../middlewares/auth.middleware.js';
 import { requireCapability } from '../../middlewares/authorize.middleware.js';
 import { asyncHandler } from '../../middlewares/asyncHandler.js';
 import {
+  activateOnboardingSession,
   approveOnboardingFinancialApproval,
   cancelOnboardingSession,
   confirmOnboardingPeople,
@@ -93,3 +94,5 @@ onboardingRouter.post(
   '/:id/submit-financial-approval',
   asyncHandler(submitOnboardingFinancialApproval),
 );
+
+onboardingRouter.post('/:id/activate', asyncHandler(activateOnboardingSession));
