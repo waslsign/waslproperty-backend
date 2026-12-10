@@ -5,6 +5,7 @@ import { withPublicReference } from '../../lib/public-reference.js';
 import { recordActivity } from '../activity/activity.js';
 import { generateManualSourceId, LedgerPostingService } from './ledger-posting.service.js';
 import { PostingProfileService } from './posting-profile.service.js';
+import { invalidateFinancialApprovalForProperty } from '../onboarding/onboarding-financial-approval.js';
 import type { CreateSupplierPaymentAllocationInput, RecordSupplierPaymentInput } from './supplier-payments.schemas.js';
 
 /**
@@ -263,6 +264,8 @@ export class SupplierPaymentService {
       title: `Allocated ${amountDecimal.toFixed(2)} from payment ${payment.publicReference} to invoice ${invoice.publicReference}`,
     });
 
+    await invalidateFinancialApprovalForProperty(tx, propertyId);
+
     return allocation;
   }
 
@@ -315,6 +318,8 @@ export class SupplierPaymentService {
         entityId: payment.id,
         title: `Supplier payment recorded: ${new Prisma.Decimal(input.amount).toFixed(2)} to ${supplier.name}`,
       });
+
+      await invalidateFinancialApprovalForProperty(tx, propertyId);
 
       if (input.allocations?.length) {
         for (const alloc of input.allocations) {
@@ -393,6 +398,8 @@ export class SupplierPaymentService {
         entityId: allocation.id,
         title: `Supplier payment allocation reversed: ${allocation.publicReference}`,
       });
+
+      await invalidateFinancialApprovalForProperty(tx, propertyId);
     });
 
     const full = await this.prisma.supplierPaymentAllocation.findUniqueOrThrow({

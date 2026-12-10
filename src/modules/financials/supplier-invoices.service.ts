@@ -5,6 +5,7 @@ import { withPublicReference } from '../../lib/public-reference.js';
 import { recordActivity } from '../activity/activity.js';
 import { LedgerPostingService } from './ledger-posting.service.js';
 import { PostingProfileService } from './posting-profile.service.js';
+import { invalidateFinancialApprovalForProperty } from '../onboarding/onboarding-financial-approval.js';
 import type { CreateMigratedSupplierInvoiceInput, CreateSupplierInvoiceInput } from './supplier-invoices.schemas.js';
 
 /**
@@ -258,6 +259,8 @@ export class SupplierInvoiceService {
         entityId: invoice.id,
         title: `Supplier invoice approved: ${invoice.invoiceNumber} (${invoice.totalAmount.toFixed(2)})`,
       });
+
+      await invalidateFinancialApprovalForProperty(tx, propertyId);
     });
 
     return this.get(organisationId, propertyId, invoiceId);
@@ -347,6 +350,8 @@ export class SupplierInvoiceService {
         title: `Migrated supplier invoice recorded: ${invoice.invoiceNumber} (${totalAmount.toFixed(2)})`,
       });
 
+      await invalidateFinancialApprovalForProperty(tx, propertyId);
+
       return invoice.id;
     });
 
@@ -378,6 +383,8 @@ export class SupplierInvoiceService {
         entityId: invoice.id,
         title: `Supplier invoice voided: ${invoice.invoiceNumber}`,
       });
+
+      await invalidateFinancialApprovalForProperty(tx, propertyId);
     });
 
     return this.get(organisationId, propertyId, invoiceId);

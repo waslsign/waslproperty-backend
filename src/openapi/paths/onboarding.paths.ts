@@ -63,6 +63,11 @@ const onboardingSessionSchema = z.object({
   assignedStrataManagerUserId: z.string().nullable(),
   assignedFinancialReviewerUserId: z.string().nullable(),
   propertyId: z.string().nullable(),
+  financialApprovalSubmittedByUserId: z.string().nullable(),
+  financialApprovalSubmittedAt: z.string().datetime().nullable(),
+  financialApprovalApprovedByUserId: z.string().nullable(),
+  financialApprovalApprovedAt: z.string().datetime().nullable(),
+  financialApprovalInvalidatedAt: z.string().datetime().nullable(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -583,6 +588,62 @@ registry.registerPath({
   },
   responses: {
     200: jsonContent(z.object({ memberships: z.array(z.unknown()) }), 'People confirmed.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+    422: commonErrors[422],
+  },
+});
+
+const TAG_PHASE5 = 'Scheme Onboarding (Phase 5 — Reconciliation & Financial Approval)';
+
+registry.registerPath({
+  method: 'post',
+  path: '/onboarding-sessions/{id}/submit-financial-approval',
+  operationId: 'submitOnboardingFinancialApproval',
+  tags: [TAG_PHASE5],
+  summary: 'Submits this session’s confirmed scheme for financial approval.',
+  description:
+    'Requires `onboarding.manage`. Requires the scheme to already be confirmed (propertyId set) ' +
+    'and its financial reconciliation (FinancialsService.getReconciliation) to pass — rejected ' +
+    '(422) with the reconciliation errors otherwise. Moves the session to ' +
+    'AWAITING_FINANCIAL_APPROVAL. Idempotent and re-runnable: submitting again while already ' +
+    'AWAITING_FINANCIAL_APPROVAL or READY_TO_ACTIVATE re-validates reconciliation and refreshes ' +
+    'the submitted-by/at stamp (a READY_TO_ACTIVATE session correctly drops back to ' +
+    'AWAITING_FINANCIAL_APPROVAL — a fresh submission needs its own fresh approval). By explicit ' +
+    'design the same user may later also approve (see .../approve-financial-approval) — this ' +
+    'action enforces only that reconciliation genuinely passes, never who submits.',
+  security: SECURITY_CUSTOMER,
+  request: { params: sessionIdPathParam },
+  responses: {
+    200: jsonContent(onboardingSessionSchema, 'Submitted for financial approval.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+    422: commonErrors[422],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/onboarding-sessions/{id}/approve-financial-approval',
+  operationId: 'approveOnboardingFinancialApproval',
+  tags: [TAG_PHASE5],
+  summary: 'Grants financial approval for a session awaiting it.',
+  description:
+    'Requires `onboarding.approve` (gated separately from `onboarding.manage` — see ' +
+    'capabilities.ts). Requires `status === AWAITING_FINANCIAL_APPROVAL` (409 otherwise) and ' +
+    're-validates reconciliation (422 if it has since broken). By explicit client decision this ' +
+    'does NOT require the approver to differ from financialApprovalSubmittedByUserId — the same ' +
+    'onboarding operator may submit and approve. Moves the session to READY_TO_ACTIVATE. Any ' +
+    'later correction to the property’s financial data (through Financials or Accounts Payable) ' +
+    'clears the approval and reopens the session at AWAITING_FINANCIAL_APPROVAL.',
+  security: SECURITY_CUSTOMER,
+  request: { params: sessionIdPathParam },
+  responses: {
+    200: jsonContent(onboardingSessionSchema, 'Financial approval granted.'),
     401: commonErrors[401],
     403: commonErrors[403],
     404: commonErrors[404],

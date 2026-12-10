@@ -3,6 +3,7 @@ import { ConflictError, NotFoundError } from '../../errors/AppError.js';
 import { withPublicReference } from '../../lib/public-reference.js';
 import { recordActivity } from '../activity/activity.js';
 import { maskAccountIdentifier } from './bank-accounts.service.js';
+import { invalidateFinancialApprovalForProperty } from '../onboarding/onboarding-financial-approval.js';
 import type { CreateSupplierInput, UpdateSupplierInput } from './suppliers.schemas.js';
 
 /**
@@ -144,6 +145,8 @@ export class SuppliersService {
         title: `Supplier added: ${created.name}`,
       });
 
+      await invalidateFinancialApprovalForProperty(tx, propertyId);
+
       return created;
     });
 
@@ -203,6 +206,8 @@ export class SuppliersService {
         entityId: updated.id,
         title: `Supplier updated: ${updated.name}`,
       });
+
+      await invalidateFinancialApprovalForProperty(tx, propertyId);
 
       return updated;
     });

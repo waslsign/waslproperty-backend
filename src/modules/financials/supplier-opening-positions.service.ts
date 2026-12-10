@@ -4,6 +4,7 @@ import { formatDateOnly, parseDateOnly } from '../../lib/dateOnly.js';
 import { withPublicReference } from '../../lib/public-reference.js';
 import { recordActivity } from '../activity/activity.js';
 import type { BulkSetSupplierOpeningPositionsInput } from './supplier-opening-positions.schemas.js';
+import { invalidateFinancialApprovalForProperty } from '../onboarding/onboarding-financial-approval.js';
 
 /**
  * M16.8+ — Accounts Payable Foundation (ADR-031). The AP-side mirror of
@@ -142,6 +143,8 @@ export class SupplierOpeningPositionService {
         entityId: propertyId,
         title: `Supplier opening positions recorded (${input.positions.length})`,
       });
+
+      await invalidateFinancialApprovalForProperty(tx, propertyId);
     });
 
     return this.list(organisationId, propertyId);

@@ -3,6 +3,7 @@ import { authenticate } from '../../middlewares/auth.middleware.js';
 import { requireCapability } from '../../middlewares/authorize.middleware.js';
 import { asyncHandler } from '../../middlewares/asyncHandler.js';
 import {
+  approveOnboardingFinancialApproval,
   cancelOnboardingSession,
   confirmOnboardingPeople,
   confirmOnboardingScheme,
@@ -22,6 +23,7 @@ import {
   removeOnboardingDocument,
   retryOnboardingDocument,
   retryOnboardingDocumentExtraction,
+  submitOnboardingFinancialApproval,
   updateOnboardingGettingStarted,
 } from './onboarding.controller.js';
 
@@ -31,7 +33,20 @@ export const onboardingRouter = Router();
  * NEW_SCHEME session has no Property yet, and EXISTING_SCHEME_MIGRATION's
  * ownership of the property it names is checked inside the service
  * (OnboardingSessionService.create), not at the route layer. */
-onboardingRouter.use(authenticate, requireCapability('onboarding.manage'));
+onboardingRouter.use(authenticate);
+
+/** Phase 5 — registered ahead of the onboarding.manage blanket `.use`
+ * below so an onboarding.approve holder who does NOT also hold
+ * onboarding.manage can still reach this one action. See
+ * capabilities.ts's own doc comment on why these are deliberately
+ * separate capabilities despite the same person often holding both. */
+onboardingRouter.post(
+  '/:id/approve-financial-approval',
+  requireCapability('onboarding.approve'),
+  asyncHandler(approveOnboardingFinancialApproval),
+);
+
+onboardingRouter.use(requireCapability('onboarding.manage'));
 
 onboardingRouter.post('/', asyncHandler(createOnboardingSession));
 onboardingRouter.get('/', asyncHandler(listOnboardingSessions));
@@ -73,3 +88,8 @@ onboardingRouter.get('/:id/scheme-draft', asyncHandler(getOnboardingSchemeDraft)
 onboardingRouter.post('/:id/confirm-scheme', asyncHandler(confirmOnboardingScheme));
 onboardingRouter.get('/:id/people-draft', asyncHandler(getOnboardingPeopleDraft));
 onboardingRouter.post('/:id/confirm-people', asyncHandler(confirmOnboardingPeople));
+
+onboardingRouter.post(
+  '/:id/submit-financial-approval',
+  asyncHandler(submitOnboardingFinancialApproval),
+);

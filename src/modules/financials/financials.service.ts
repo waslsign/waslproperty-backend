@@ -3,6 +3,7 @@ import { ConflictError, NotFoundError } from '../../errors/AppError.js';
 import { formatDateOnly, parseDateOnly } from '../../lib/dateOnly.js';
 import { withPublicReference } from '../../lib/public-reference.js';
 import { recordActivity } from '../activity/activity.js';
+import { invalidateFinancialApprovalForProperty } from '../onboarding/onboarding-financial-approval.js';
 import type {
   AddFundInput,
   BulkSetLotOpeningPositionsInput,
@@ -255,6 +256,8 @@ export class FinancialsService {
         title: 'Financial year updated',
       });
 
+      await invalidateFinancialApprovalForProperty(tx, propertyId);
+
       return this.buildSummary(tx, organisationId, propertyId);
     });
   }
@@ -337,6 +340,8 @@ export class FinancialsService {
         title: `${name} added`,
       });
 
+      await invalidateFinancialApprovalForProperty(tx, propertyId);
+
       return this.buildSummary(tx, organisationId, propertyId);
     });
   }
@@ -414,6 +419,8 @@ export class FinancialsService {
         entityId: propertyId,
         title: `${fund.name} updated`,
       });
+
+      await invalidateFinancialApprovalForProperty(tx, propertyId);
 
       return this.buildSummary(tx, organisationId, propertyId);
     });
@@ -503,6 +510,8 @@ export class FinancialsService {
         entityId: propertyId,
         title: `${input.positions.length} lot opening position${input.positions.length === 1 ? '' : 's'} recorded`,
       });
+
+      await invalidateFinancialApprovalForProperty(tx, propertyId);
 
       return this.buildSummary(tx, organisationId, propertyId);
     });

@@ -64,6 +64,26 @@ export async function cancelOnboardingSession(req: Request, res: Response) {
   res.json(session);
 }
 
+export async function submitOnboardingFinancialApproval(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const session = await sessionService.submitForFinancialApproval(
+    auth.organisationId,
+    auth.userId,
+    req.params.id as string,
+  );
+  res.json(session);
+}
+
+export async function approveOnboardingFinancialApproval(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const session = await sessionService.approveFinancialApproval(
+    auth.organisationId,
+    auth.userId,
+    req.params.id as string,
+  );
+  res.json(session);
+}
+
 export async function presignOnboardingDocument(req: Request, res: Response) {
   const auth = requireAuth(req);
   const input = presignOnboardingDocumentSchema.parse(req.body);

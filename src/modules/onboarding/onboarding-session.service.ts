@@ -1,6 +1,7 @@
 import type { PrismaClient } from '@prisma/client';
 import { ConflictError, NotFoundError, ValidationError } from '../../errors/AppError.js';
 import { recordActivity } from '../activity/activity.js';
+import { FinancialsService } from '../financials/financials.service.js';
 import type { AuthContext } from '../../middlewares/auth.middleware.js';
 import type {
   CreateOnboardingSessionInput,
@@ -12,8 +13,18 @@ import type {
  * PropertyDocumentsService.updateDraft's own status-gate shape. */
 const EDITABLE_STATUSES = new Set(['DRAFT', 'PROCESSING_DOCUMENTS', 'REQUIRES_ATTENTION']);
 
+/** Statuses from which submitting for financial approval is never valid —
+ * past-activation or terminal states. Everything else (including an
+ * already-submitted/approved session, re-validated and re-stamped — see
+ * submitForFinancialApproval's own doc comment) is a valid submit target. */
+const NOT_SUBMITTABLE_STATUSES = new Set(['CANCELLED', 'ACTIVATING', 'ACTIVE', 'ACTIVATION_FAILED']);
+
 export class OnboardingSessionService {
-  constructor(private readonly prisma: PrismaClient) {}
+  private readonly financialsService: FinancialsService;
+
+  constructor(private readonly prisma: PrismaClient) {
+    this.financialsService = new FinancialsService(prisma);
+  }
 
   private async getOwnedProperty(organisationId: string, propertyId: string) {
     const property = await this.prisma.property.findFirst({
@@ -210,5 +221,117 @@ export class OnboardingSessionService {
     });
 
     return cancelled;
+  }
+
+  /**
+   * Phase 5 — the reconciliation gate. Reuses FinancialsService's own
+   * `getReconciliation` verbatim rather than inventing a parallel check;
+   * requires `readyToActivate` before this session may move to
+   * AWAITING_FINANCIAL_APPROVAL. By explicit decision the same person may
+   * later also approve (see approveFinancialApproval) — this method only
+   * enforces that a scheme has been confirmed (propertyId set) and that
+   * its financial reconciliation genuinely passes, never who submits.
+   *
+   * Idempotent and re-runnable: calling this again while already
+   * AWAITING_FINANCIAL_APPROVAL or READY_TO_ACTIVATE re-validates
+   * reconciliation and refreshes the submitted-by/at stamp — a fresh
+   * submission is a fresh attestation, so a session that was
+   * READY_TO_ACTIVATE correctly drops back to AWAITING_FINANCIAL_APPROVAL
+   * (it needs its own fresh approval, not a stale one carried over).
+   */
+  async submitForFinancialApproval(organisationId: string, actorUserId: string, sessionId: string) {
+    const session = await this.getOwned(organisationId, sessionId);
+    if (NOT_SUBMITTABLE_STATUSES.has(session.status)) {
+      throw new ConflictError(`Cannot submit for financial approval while this session is ${session.status}`);
+    }
+    if (!session.propertyId) {
+      throw new ConflictError('Confirm this session’s scheme before submitting it for financial approval');
+    }
+
+    const report = await this.financialsService.getReconciliation(organisationId, session.propertyId);
+    if (!report.readyToActivate) {
+      throw new ValidationError(
+        'This scheme’s financial setup is not yet reconciled — resolve these before submitting for approval',
+        { errors: report.errors },
+      );
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const result = await tx.onboardingSession.update({
+        where: { id: session.id },
+        data: {
+          status: 'AWAITING_FINANCIAL_APPROVAL',
+          financialApprovalSubmittedByUserId: actorUserId,
+          financialApprovalSubmittedAt: new Date(),
+        },
+      });
+
+      await recordActivity(tx, {
+        organisationId,
+        propertyId: session.propertyId,
+        actorUserId,
+        eventType: 'ONBOARDING_FINANCIAL_APPROVAL_SUBMITTED',
+        entityType: 'OnboardingSession',
+        entityId: session.id,
+        title: 'Submitted for financial approval',
+      });
+
+      return result;
+    });
+
+    return updated;
+  }
+
+  /**
+   * Phase 5 — the approval action. By explicit decision this does NOT
+   * require a different person from financialApprovalSubmittedByUserId
+   * (see this module's Phase 5 plan) — the single onboarding operator,
+   * who already manually cross-verifies the AI's extraction against the
+   * source documents through the Phase 2/3 correction workflow, may
+   * submit and approve themselves. `onboarding.approve` still gates WHO
+   * may perform this action at all, and reconciliation is re-validated
+   * here too — never a rubber stamp against a submission that's since
+   * gone stale.
+   */
+  async approveFinancialApproval(organisationId: string, actorUserId: string, sessionId: string) {
+    const session = await this.getOwned(organisationId, sessionId);
+    if (session.status !== 'AWAITING_FINANCIAL_APPROVAL') {
+      throw new ConflictError(`Cannot approve financial approval while this session is ${session.status}`);
+    }
+    // propertyId is guaranteed set here — AWAITING_FINANCIAL_APPROVAL is
+    // only ever reached via submitForFinancialApproval, which already
+    // requires it.
+    const report = await this.financialsService.getReconciliation(organisationId, session.propertyId as string);
+    if (!report.readyToActivate) {
+      throw new ValidationError(
+        'This scheme’s financial setup is no longer reconciled — resolve these before approving',
+        { errors: report.errors },
+      );
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const result = await tx.onboardingSession.update({
+        where: { id: session.id },
+        data: {
+          status: 'READY_TO_ACTIVATE',
+          financialApprovalApprovedByUserId: actorUserId,
+          financialApprovalApprovedAt: new Date(),
+        },
+      });
+
+      await recordActivity(tx, {
+        organisationId,
+        propertyId: session.propertyId,
+        actorUserId,
+        eventType: 'ONBOARDING_FINANCIAL_APPROVAL_GRANTED',
+        entityType: 'OnboardingSession',
+        entityId: session.id,
+        title: 'Financial approval granted — ready to activate',
+      });
+
+      return result;
+    });
+
+    return updated;
   }
 }

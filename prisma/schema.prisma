@@ -3584,6 +3584,13 @@ enum ActivityEventType {
   /// Phase 3 — OnboardingPromotionService.confirmScheme/confirmPeople.
   ONBOARDING_SCHEME_CONFIRMED
   ONBOARDING_PEOPLE_CONFIRMED
+  /// Phase 5 — OnboardingSessionService.submitForFinancialApproval/
+  /// approveFinancialApproval.
+  ONBOARDING_FINANCIAL_APPROVAL_SUBMITTED
+  ONBOARDING_FINANCIAL_APPROVAL_GRANTED
+  /// Phase 5 — invalidateFinancialApprovalForProperty, fired from
+  /// whichever financial-data mutator triggered the reopening.
+  ONBOARDING_FINANCIAL_APPROVAL_INVALIDATED
   /// M16.8+ — Accounts Payable Foundation.
   SUPPLIER_CREATED
   SUPPLIER_UPDATED

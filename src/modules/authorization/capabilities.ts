@@ -102,11 +102,12 @@ export const CAPABILITIES = [
    */
   'ai.use',
   /** Intelligent Scheme Onboarding — create/edit onboarding sessions and
-   * upload source documents (M15's property-documents router uses the
-   * same "property.manage AND strata.manage" shape for its own
+   * upload source documents, including submitting a session for financial
+   * approval (M15's property-documents router uses the same
+   * "property.manage AND strata.manage" shape for its own
    * pre-property-exists flow, but onboarding sessions span strata AND
-   * financial data and will need a separate onboarding.approve for
-   * Phase 5's maker-checker, so this gets its own capability rather than
+   * financial data and get a separate onboarding.approve for the Phase 5
+   * approval action, so this gets its own capability rather than
    * overloading either existing one — same rationale as
    * financials.manage/financials.approve's original split). Not granted
    * to any PropertyRole by default (same convention as strata.manage/
@@ -114,6 +115,19 @@ export const CAPABILITIES = [
    * AuthorizationService.can's blanket bypass until an organisation
    * explicitly grants an override. */
   'onboarding.manage',
+  /** Phase 5 — grants the onboarding financial-approval action
+   * (`POST .../approve-financial-approval`), moving a session from
+   * AWAITING_FINANCIAL_APPROVAL to READY_TO_ACTIVATE. By explicit client
+   * decision this does NOT enforce that the approver be a different
+   * person from whoever submitted (financialApprovalSubmittedByUserId) —
+   * the single onboarding operator, who already manually cross-verifies
+   * the AI's extraction against the source documents through the Phase
+   * 2/3 correction workflow, may hold both this and onboarding.manage and
+   * perform both actions themselves. This capability still exists
+   * separately so an organisation that wants to restrict who may finalize
+   * a scheme's financial setup can do so — same convention as every other
+   * capability here, not granted to any PropertyRole by default. */
+  'onboarding.approve',
 ] as const;
 
 export type Capability = (typeof CAPABILITIES)[number];
@@ -161,7 +175,7 @@ export const CAPABILITY_GROUPS: Array<{ label: string; capabilities: Capability[
     capabilities: ['financials.view', 'financials.manage', 'financials.approve'],
   },
   { label: 'Wasl AI', capabilities: ['ai.use'] },
-  { label: 'Scheme Onboarding', capabilities: ['onboarding.manage'] },
+  { label: 'Scheme Onboarding', capabilities: ['onboarding.manage', 'onboarding.approve'] },
 ];
 
 /**

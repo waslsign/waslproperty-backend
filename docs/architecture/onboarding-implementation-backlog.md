@@ -536,16 +536,41 @@ recorded on the new `SupplierInvoice` rows from Phase 4A as `MIGRATED_OPENING_BA
 through normal operations afterward, but the *GL* posting is the one lump entry above — not 51 separate GL
 postings, which would be real transaction fabrication the brief forbids).
 
-## Phase 5 — Reconciliation & enforced maker-checker approval (not started)
+## Phase 5 — Reconciliation & Financial Approval Checkpoint (done, 10 December 2026)
 
-New capability `onboarding.approve`, granted independently of `onboarding.manage`. Service-level guard:
-`financialApprovalSubmittedByUserId !== financialApprovalApprovedByUserId`, enforced at the API layer (reject
-with a clear error, not a silent no-op) — this is the one piece of *genuine* separation-of-duties enforcement
-this codebase will have, since today's `financials.manage`/`financials.approve` split (used elsewhere) is only
-capability-gated, never identity-checked. Any correction to previously-approved financial data clears
-`financialApprovalApprovedByUserId`/`financialApprovalApprovedAt` and reopens the session at
-`AWAITING_FINANCIAL_APPROVAL` — tested explicitly, since this is the exact "changes must invalidate approval"
-requirement.
+**Confirmed deviation from this entry's original framing, by explicit client decision**: this
+phase does **not** implement a different-person requirement. The single onboarding operator —
+who already manually cross-verifies the AI's extraction against the source documents through the
+Phase 2/3 correction workflow — may submit *and* approve themselves;
+`financialApprovalSubmittedByUserId !== financialApprovalApprovedByUserId` is **not** enforced.
+`onboarding.approve` still exists as a capability independent of `onboarding.manage` (gating *who*
+may perform the approval action, should an organisation want to restrict that), but it is not an
+identity-based separation-of-duties check — no genuine maker-checker enforcement shipped this
+phase, matching every other `*.approve` capability already in this codebase (`financials.approve`,
+`quotes.approve`), which are likewise purely capability-gated, never identity-gated.
+
+What did ship, exactly as originally scoped: the **reconciliation gate** at submit/approve time
+(`OnboardingSessionService.submitForFinancialApproval`/`approveFinancialApproval`, reusing
+`FinancialsService.getReconciliation` verbatim — reject 422 with the real errors if not
+`readyToActivate`), and **broad invalidation-on-correction**
+(`invalidateFinancialApprovalForProperty`, wired into every pre-activation financial-data mutator
+across both `FinancialsService` and every Accounts Payable service from Phase 4A — not just the
+onboarding module's own `confirmScheme`/`confirmPeople`): any correction to previously-*approved*
+(not merely submitted) financial data clears `financialApprovalApprovedByUserId`/`At` and reopens
+the session at `AWAITING_FINANCIAL_APPROVAL`, tested explicitly, including a case proving the hook
+reaches the AP module, not just `FinancialsService`.
+
+**A real cross-phase sequencing gap was discovered during implementation, not fixed here**: a
+`NEW_SCHEME` session's own `confirm-scheme` creates its property with `status: INACTIVE` (Phase
+3's deliberate operational isolation), but `FinancialsService.startSetup` explicitly refuses to
+start on a non-`ACTIVE` property — and nothing in the codebase today flips that status back to
+`ACTIVE` before this phase's own approval would need to exist (Phase 6, Activation, comes
+*after*). A `NEW_SCHEME` session therefore cannot reach financial/AP setup at all yet through any
+legitimate flow. This phase's own tests exercise the `EXISTING_SCHEME_MIGRATION`
+"enrich an already-existing (and already-`ACTIVE`) property" pathway instead, which is unaffected
+and fully supported today. Whoever plans Phase 6 (or an earlier phase) needs to resolve this —
+either `Property.status` flips to `ACTIVE` earlier than Phase 6, or financial/AP setup during
+onboarding needs its own code path that doesn't require it.
 
 ## Phase 6 — Activation (not started)
 
