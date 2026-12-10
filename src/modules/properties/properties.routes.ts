@@ -97,6 +97,32 @@ import {
   reverseReceipt,
 } from '../financials/receipts.controller.js';
 import {
+  createSupplier,
+  getSupplier,
+  listSuppliers,
+  updateSupplier,
+} from '../financials/suppliers.controller.js';
+import {
+  approveSupplierInvoice,
+  createMigratedSupplierInvoice,
+  createSupplierInvoice,
+  getSupplierInvoice,
+  listSupplierInvoices,
+  voidSupplierInvoice,
+} from '../financials/supplier-invoices.controller.js';
+import {
+  createSupplierPaymentAllocation,
+  getSupplierPayment,
+  listSupplierPayments,
+  recordSupplierPayment,
+  reverseSupplierPaymentAllocation,
+} from '../financials/supplier-payments.controller.js';
+import {
+  bulkSetSupplierOpeningPositions,
+  generateSupplierOpeningJournal,
+  listSupplierOpeningPositions,
+} from '../financials/supplier-opening-positions.controller.js';
+import {
   addCollectionNote,
   cancelReminder,
   createCollectionCase,
@@ -752,6 +778,119 @@ propertiesRouter.post(
   resolvePropertyReference('propertyId'),
   requireCapability('financials.approve', fromParam('propertyId')),
   asyncHandler(reverseAllocation),
+);
+
+// M16.8+ — Accounts Payable Foundation (ADR-031). Suppliers are plain CRUD
+// (financials.manage, no ledger posting). Invoice approval/migration and
+// payment recording/allocation are immediate ledger postings, so they sit
+// on financials.approve, mirroring Receipts above exactly.
+propertiesRouter.post(
+  '/:propertyId/financials/accounts-payable/suppliers',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.manage', fromParam('propertyId')),
+  asyncHandler(createSupplier),
+);
+propertiesRouter.get(
+  '/:propertyId/financials/accounts-payable/suppliers',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.view', fromParam('propertyId')),
+  asyncHandler(listSuppliers),
+);
+propertiesRouter.get(
+  '/:propertyId/financials/accounts-payable/suppliers/:supplierId',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.view', fromParam('propertyId')),
+  asyncHandler(getSupplier),
+);
+propertiesRouter.patch(
+  '/:propertyId/financials/accounts-payable/suppliers/:supplierId',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.manage', fromParam('propertyId')),
+  asyncHandler(updateSupplier),
+);
+propertiesRouter.post(
+  '/:propertyId/financials/accounts-payable/invoices',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.manage', fromParam('propertyId')),
+  asyncHandler(createSupplierInvoice),
+);
+propertiesRouter.post(
+  '/:propertyId/financials/accounts-payable/invoices/migrated',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.approve', fromParam('propertyId')),
+  asyncHandler(createMigratedSupplierInvoice),
+);
+propertiesRouter.get(
+  '/:propertyId/financials/accounts-payable/invoices',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.view', fromParam('propertyId')),
+  asyncHandler(listSupplierInvoices),
+);
+propertiesRouter.get(
+  '/:propertyId/financials/accounts-payable/invoices/:invoiceId',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.view', fromParam('propertyId')),
+  asyncHandler(getSupplierInvoice),
+);
+propertiesRouter.post(
+  '/:propertyId/financials/accounts-payable/invoices/:invoiceId/approve',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.approve', fromParam('propertyId')),
+  asyncHandler(approveSupplierInvoice),
+);
+propertiesRouter.post(
+  '/:propertyId/financials/accounts-payable/invoices/:invoiceId/void',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.manage', fromParam('propertyId')),
+  asyncHandler(voidSupplierInvoice),
+);
+propertiesRouter.post(
+  '/:propertyId/financials/accounts-payable/payments',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.approve', fromParam('propertyId')),
+  asyncHandler(recordSupplierPayment),
+);
+propertiesRouter.get(
+  '/:propertyId/financials/accounts-payable/payments',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.view', fromParam('propertyId')),
+  asyncHandler(listSupplierPayments),
+);
+propertiesRouter.get(
+  '/:propertyId/financials/accounts-payable/payments/:paymentId',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.view', fromParam('propertyId')),
+  asyncHandler(getSupplierPayment),
+);
+propertiesRouter.post(
+  '/:propertyId/financials/accounts-payable/payments/:paymentId/allocations',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.approve', fromParam('propertyId')),
+  asyncHandler(createSupplierPaymentAllocation),
+);
+propertiesRouter.post(
+  '/:propertyId/financials/accounts-payable/payment-allocations/:allocationId/reverse',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.approve', fromParam('propertyId')),
+  asyncHandler(reverseSupplierPaymentAllocation),
+);
+propertiesRouter.put(
+  '/:propertyId/financials/accounts-payable/opening-positions',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.manage', fromParam('propertyId')),
+  asyncHandler(bulkSetSupplierOpeningPositions),
+);
+propertiesRouter.get(
+  '/:propertyId/financials/accounts-payable/opening-positions',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.view', fromParam('propertyId')),
+  asyncHandler(listSupplierOpeningPositions),
+);
+propertiesRouter.post(
+  '/:propertyId/financials/accounts-payable/opening-journal',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.approve', fromParam('propertyId')),
+  asyncHandler(generateSupplierOpeningJournal),
 );
 
 // M16.6 — Arrears Management (ADR-027). Summary/register/lot-detail are

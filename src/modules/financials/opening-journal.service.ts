@@ -226,4 +226,85 @@ export class OpeningJournalService {
       lines,
     });
   }
+
+  /**
+   * M16.8+ — the AP-side opening bridge (ADR-031). Reads ONLY aggregate/
+   * lump SupplierOpeningPosition rows (invoiceLevel: false) — a migrated
+   * invoice with known invoice-level detail already posted its own
+   * Dr OPENING_BALANCE_EQUITY / Cr ACCOUNTS_PAYABLE journal individually at
+   * creation (SupplierInvoiceService.createMigrated), so this method never
+   * re-posts those. Uses its own sourceType ('AP_OPENING_BALANCE'), so
+   * re-running it is independently idempotent and never collides with (or
+   * re-triggers) generate()'s own 'OPENING_BALANCE' journal.
+   */
+  async generateSupplierOpeningJournal(
+    organisationId: string,
+    actorUserId: string,
+    propertyId: string,
+    input: { effectiveDate?: string },
+  ): Promise<JournalEntryView> {
+    const property = await this.prisma.property.findFirst({ where: { id: propertyId, organisationId } });
+    if (!property) {
+      throw new NotFoundError('Property not found');
+    }
+
+    const configuration = await this.prisma.financialConfiguration.findUnique({ where: { propertyId } });
+    if (!configuration) {
+      throw new ConflictError('Start financial setup for this property before generating its supplier opening journal.');
+    }
+    if (configuration.status !== 'ACTIVE') {
+      throw new ConflictError(
+        'Financial management must be ACTIVE (opening position reconciled and activated) before generating the supplier opening journal.',
+      );
+    }
+
+    const effectiveDate =
+      input.effectiveDate ?? (configuration.cutoverDate ? formatDateOnly(configuration.cutoverDate) : undefined);
+    if (!effectiveDate) {
+      throw new ValidationError('No cutoverDate is recorded on this property and no effectiveDate was supplied.');
+    }
+
+    const positions = await this.prisma.supplierOpeningPosition.findMany({
+      where: { propertyId, invoiceLevel: false },
+    });
+
+    const lines: { accountId: string; financialFundId: string; debit: number; credit: number; lineNarration?: string }[] = [];
+
+    for (const position of positions) {
+      const amount = Number(position.amount);
+      if (amount === 0) continue;
+      const [equityAccountId, payableAccountId] = await Promise.all([
+        this.profiles.resolve(this.prisma, propertyId, 'OPENING_BALANCE_EQUITY', position.financialFundId),
+        this.profiles.resolve(this.prisma, propertyId, 'ACCOUNTS_PAYABLE', position.financialFundId),
+      ]);
+      lines.push({
+        accountId: equityAccountId,
+        financialFundId: position.financialFundId,
+        debit: amount,
+        credit: 0,
+        lineNarration: `Opening supplier payable — ${position.referenceNote}`,
+      });
+      lines.push({
+        accountId: payableAccountId,
+        financialFundId: position.financialFundId,
+        debit: 0,
+        credit: amount,
+        lineNarration: `Opening supplier payable — ${position.referenceNote}`,
+      });
+    }
+
+    if (lines.length === 0) {
+      throw new ValidationError('There is no nonzero aggregate supplier opening position to post.');
+    }
+
+    return this.posting.post(organisationId, actorUserId, propertyId, {
+      effectiveDate,
+      currencyCode: configuration.currencyCode ?? undefined,
+      sourceType: 'AP_OPENING_BALANCE',
+      sourceId: configuration.id,
+      sourceEventVersion: 1,
+      narration: `Supplier opening balance journal — ${property.name}`,
+      lines,
+    });
+  }
 }

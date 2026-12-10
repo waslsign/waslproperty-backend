@@ -795,3 +795,44 @@ notices.
 ADR-029. Full test/verification detail (22 integration tests, full 995-test backend suite green,
 no live browser validation yet — no frontend exists to drive it): the traceability matrix's
 "M16.8" entry.
+
+## M16.8+ — Accounts Payable Foundation (9 December 2026, backend only)
+
+**Context:** this is the onboarding backlog's "Phase 4A — Accounts Payable Foundation", built
+after Phase 3 (Scheme, Lots, People onboarding) was approved. It gives `PostingRole.
+ACCOUNTS_PAYABLE` its first real producer and is a hard prerequisite for Phase 4B (Financial
+Onboarding — the worked debit/credit migration example), which remains separately blocked on that
+worked example's sign-off and is **not** part of this milestone.
+
+**Client-facing capability delivered (backend/API):** a strata manager can register a supplier
+(with bank details masked exactly like `BankAccount`'s own discipline), create a native invoice
+as a DRAFT and approve it — posting `Dr expenseAccount [+ Dr GST_RECEIVABLE] / Cr
+ACCOUNTS_PAYABLE` — record a payment and explicitly allocate it against one or more named
+invoices (`Dr ACCOUNTS_PAYABLE / Cr FUND_CASH` per allocation, cross-fund rejected, reversible),
+and void a never-approved DRAFT invoice. For onboarding migration specifically: a scheme's
+Creditors Report can be represented either at full invoice-level detail (each migrated invoice
+posting its own individual `Dr OPENING_BALANCE_EQUITY / Cr ACCOUNTS_PAYABLE` journal, preserving
+per-invoice audit granularity — never collapsed into one lump sum) or, only when no invoice-level
+detail exists at all, as a single aggregate `SupplierOpeningPosition` row bridged into the GL via
+a new `OpeningJournalService.generateSupplierOpeningJournal` method with its own independent
+idempotency key. Both migration paths are locked to pre-`ACTIVE` financial configurations, the
+same freeze `LotOpeningPosition` already enforces.
+
+**Explicitly NOT delivered:** purchase-order commitments/budget reservations (FIN-015),
+budget-actual/committed/available dashboards (FIN-017) — this phase is invoice/payment recording
+only, not procurement; reversal of an already-*approved* invoice's GL effect (only a
+never-posted DRAFT can be voided); auto-allocation on the payable side (explicit-only by design,
+see ADR-031); any frontend screens (backend/API only, matching M16.8's own "backend only" note).
+
+**Open validation item, not resolved by this milestone:** GST posts as a separate
+`GST_RECEIVABLE` line by default (the technically-correct treatment for a GST-registered owners
+corporation) — this needs the client's actual GST-registration status confirmed before it ships
+to a real scheme; see ADR-031's Consequences section.
+
+**Migrations:** `20261209175724_accounts_payable_foundation`,
+`20261209180421_accounts_payable_activity_events`. Full decision record: ADR-031. Full
+test/verification detail (12 integration tests in `financial-accounts-payable.test.ts`; full
+backend suite green aside from the already-documented connection-pressure flakiness in
+`financial-banking`/`financial-reminder-delivery`/`financial-reports`/`onboarding`, each
+reconfirmed passing in isolation, unrelated to this work): the traceability matrix's "FIN-016"
+entry.

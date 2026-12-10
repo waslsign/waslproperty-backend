@@ -1895,3 +1895,150 @@ export const reminderDeliveryAttemptListSchema = registry.register(
   'ReminderDeliveryAttemptList',
   z.object({ items: z.array(reminderDeliveryAttemptSchema) }),
 );
+
+// --- M16.8+ — Accounts Payable Foundation (ADR-031) ---
+
+export const supplierSchema = registry.register(
+  'Supplier',
+  z.object({
+    id: z.string(),
+    publicReference: z.string().openapi({ example: 'SUPP-K7M4Q2' }),
+    propertyId: z.string(),
+    name: z.string(),
+    legalIdentityType: z.string().nullable().openapi({ example: 'ABN' }),
+    legalIdentityValue: z.string().nullable(),
+    bankInstitutionName: z.string().nullable(),
+    bankAccountName: z.string().nullable(),
+    bankAccountIdentifierMasked: z.string().nullable().openapi({
+      description: 'The ONLY representation of the account identifier ever persisted — see BankAccount.accountIdentifierMasked.',
+      example: '••••1234',
+    }),
+    defaultExpenseAccountId: z.string().nullable(),
+    status: z.enum(['ACTIVE', 'INACTIVE']),
+    createdByUserId: z.string().nullable(),
+    createdAt: z.string().datetime(),
+    updatedAt: z.string().datetime(),
+  }),
+);
+
+export const supplierListSchema = registry.register('SupplierList', z.object({ items: z.array(supplierSchema) }));
+
+export const supplierInvoiceSourceEnumSchema = z.enum(['CREATED', 'MIGRATED_OPENING_BALANCE']).openapi({
+  description:
+    'MIGRATED_OPENING_BALANCE = captured during onboarding from a scheme’s own Creditors Report, posted directly ' +
+    'against OPENING_BALANCE_EQUITY rather than through the live approval workflow — mirrors FinancialBudgetSource’s ' +
+    'CREATED/IMPORTED distinction, so a migrated balance can never be mistaken for a native transaction.',
+});
+
+export const supplierInvoiceSchema = registry.register(
+  'SupplierInvoice',
+  z.object({
+    id: z.string(),
+    publicReference: z.string().openapi({ example: 'SINV-K7M4Q2' }),
+    propertyId: z.string(),
+    supplierId: z.string(),
+    supplierName: z.string(),
+    financialFundId: z.string(),
+    fundName: z.string(),
+    expenseAccountId: z.string(),
+    expenseAccountCode: z.string(),
+    expenseAccountName: z.string(),
+    invoiceNumber: z.string(),
+    invoiceDate: z.string().openapi({ example: '2026-11-01' }),
+    dueDate: z.string().openapi({ example: '2026-11-30' }),
+    amount: z.string().openapi({ description: 'Ex-GST amount.', example: '100.10' }),
+    gstAmount: z.string().openapi({ example: '10.01' }),
+    totalAmount: z.string().openapi({ example: '110.11' }),
+    paidAmount: z.string().openapi({ description: 'SUM of APPLIED allocations — derived, never stored.' }),
+    outstandingAmount: z.string(),
+    status: z.enum(['DRAFT', 'APPROVED', 'PART_PAID', 'PAID', 'VOID']),
+    source: supplierInvoiceSourceEnumSchema,
+    description: z.string().nullable(),
+    journalEntryId: z.string().nullable(),
+    createdByUserId: z.string().nullable(),
+    approvedByUserId: z.string().nullable(),
+    approvedAt: z.string().datetime().nullable(),
+    createdAt: z.string().datetime(),
+    updatedAt: z.string().datetime(),
+  }),
+);
+
+export const supplierInvoiceListSchema = registry.register(
+  'SupplierInvoiceList',
+  z.object({ items: z.array(supplierInvoiceSchema) }),
+);
+
+export const supplierPaymentAllocationSchema = registry.register(
+  'SupplierPaymentAllocation',
+  z.object({
+    id: z.string(),
+    publicReference: z.string().openapi({ example: 'SPAL-K7M4Q2' }),
+    supplierPaymentId: z.string(),
+    supplierInvoiceId: z.string(),
+    supplierInvoicePublicReference: z.string(),
+    amount: z.string(),
+    status: z.enum(['APPLIED', 'REVERSED']),
+    journalEntryId: z.string(),
+    reversedByUserId: z.string().nullable(),
+    reversedAt: z.string().datetime().nullable(),
+    reversalReason: z.string().nullable(),
+    createdByUserId: z.string(),
+    createdAt: z.string().datetime(),
+  }),
+);
+
+export const supplierPaymentSchema = registry.register(
+  'SupplierPayment',
+  z.object({
+    id: z.string(),
+    publicReference: z.string().openapi({ example: 'SPAY-K7M4Q2' }),
+    propertyId: z.string(),
+    supplierId: z.string(),
+    supplierName: z.string(),
+    financialFundId: z.string(),
+    fundName: z.string(),
+    sourceCashAccountId: z.string(),
+    amount: z.string(),
+    appliedAmount: z.string(),
+    unappliedAmount: z.string(),
+    paymentDate: z.string().openapi({ example: '2026-11-15' }),
+    paymentMethod: z.enum(['BANK_TRANSFER', 'CASH', 'CHEQUE', 'OTHER']),
+    paymentReference: z.string().nullable(),
+    description: z.string().nullable(),
+    createdByUserId: z.string(),
+    createdAt: z.string().datetime(),
+    allocations: z.array(supplierPaymentAllocationSchema),
+  }),
+);
+
+export const supplierPaymentListSchema = registry.register(
+  'SupplierPaymentList',
+  z.object({ items: z.array(supplierPaymentSchema) }),
+);
+
+export const supplierOpeningPositionSchema = registry.register(
+  'SupplierOpeningPosition',
+  z.object({
+    id: z.string(),
+    publicReference: z.string().openapi({ example: 'SOPB-K7M4Q2' }),
+    supplierId: z.string().nullable(),
+    supplierName: z.string().nullable(),
+    expenseAccountId: z.string(),
+    expenseAccountCode: z.string(),
+    expenseAccountName: z.string(),
+    financialFundId: z.string(),
+    fundName: z.string(),
+    amount: z.string(),
+    asOfDate: z.string().openapi({ example: '2026-09-30' }),
+    currencyCode: z.string(),
+    referenceNote: z.string(),
+    createdByUserId: z.string().nullable(),
+    createdAt: z.string().datetime(),
+    updatedAt: z.string().datetime(),
+  }),
+);
+
+export const supplierOpeningPositionListSchema = registry.register(
+  'SupplierOpeningPositionList',
+  z.object({ items: z.array(supplierOpeningPositionSchema) }),
+);

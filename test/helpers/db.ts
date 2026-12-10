@@ -145,6 +145,20 @@ export async function resetDb() {
     testPrisma.bankReconciliation.deleteMany(),
     testPrisma.bankAccount.deleteMany(),
     testPrisma.receipt.deleteMany(),
+    // M16.9 — supplier_payment_allocations reference supplier_payments/
+    // supplier_invoices/journal_entries — must go before all three.
+    // supplier_payments and supplier_invoices both reference suppliers/
+    // financial_funds/accounting_accounts/financial_configurations (and
+    // supplier_invoices optionally journal_entries) — must go before those.
+    // supplier_opening_positions reference financial_configurations/
+    // suppliers (nullable)/accounting_accounts/financial_funds. suppliers
+    // themselves reference financial_configurations/accounting_accounts
+    // (defaultExpenseAccountId, nullable) — must go before those below.
+    testPrisma.supplierPaymentAllocation.deleteMany(),
+    testPrisma.supplierPayment.deleteMany(),
+    testPrisma.supplierInvoice.deleteMany(),
+    testPrisma.supplierOpeningPosition.deleteMany(),
+    testPrisma.supplier.deleteMany(),
     testPrisma.journalLine.deleteMany(),
     testPrisma.journalEntry.deleteMany(),
     testPrisma.postingProfileRule.deleteMany(),
