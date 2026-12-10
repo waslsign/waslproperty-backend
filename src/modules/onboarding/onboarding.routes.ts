@@ -10,6 +10,7 @@ import {
   confirmOnboardingScheme,
   correctOnboardingExtractedField,
   createOnboardingSession,
+  getOnboardingAcceptanceReport,
   getOnboardingDocumentExtraction,
   getOnboardingDocumentSourceUrl,
   getOnboardingPeopleDraft,
@@ -84,6 +85,8 @@ onboardingRouter.patch(
   asyncHandler(correctOnboardingExtractedField),
 );
 onboardingRouter.get('/:id/reconciliation', asyncHandler(getOnboardingReconciliation));
+// Phase 7 — SP98390 acceptance reporting.
+onboardingRouter.get('/:id/acceptance-report', asyncHandler(getOnboardingAcceptanceReport));
 
 onboardingRouter.get('/:id/scheme-draft', asyncHandler(getOnboardingSchemeDraft));
 onboardingRouter.post('/:id/confirm-scheme', asyncHandler(confirmOnboardingScheme));

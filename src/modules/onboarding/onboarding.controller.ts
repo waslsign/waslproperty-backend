@@ -5,6 +5,7 @@ import { presignGet } from '../../lib/s3.js';
 import { OnboardingSessionService } from './onboarding-session.service.js';
 import { OnboardingDocumentService } from './onboarding-document.service.js';
 import { OnboardingExtractionReviewService } from './onboarding-extraction-review.service.js';
+import { OnboardingAcceptanceReportService } from './onboarding-acceptance-report.service.js';
 import { OnboardingPromotionService } from './onboarding-promotion.service.js';
 import { retryExtraction } from './onboarding-extraction.service.js';
 import {
@@ -22,6 +23,7 @@ import {
 const sessionService = new OnboardingSessionService(getPrismaClient());
 const documentService = new OnboardingDocumentService(getPrismaClient());
 const extractionReviewService = new OnboardingExtractionReviewService(getPrismaClient());
+const acceptanceReportService = new OnboardingAcceptanceReportService(getPrismaClient());
 const promotionService = new OnboardingPromotionService(getPrismaClient());
 
 function requireAuth(req: Request) {
@@ -199,6 +201,14 @@ export async function getOnboardingReconciliation(req: Request, res: Response) {
     auth.organisationId,
     req.params.id as string,
   );
+  res.json(result);
+}
+
+/** Phase 7 — SP98390 acceptance reporting. Composes the existing
+ * reconciliation checks rather than duplicating them. */
+export async function getOnboardingAcceptanceReport(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const result = await acceptanceReportService.build(auth.organisationId, req.params.id as string);
   res.json(result);
 }
 

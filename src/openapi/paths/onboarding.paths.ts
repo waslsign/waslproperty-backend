@@ -688,3 +688,31 @@ registry.registerPath({
     422: commonErrors[422],
   },
 });
+
+const TAG_PHASE7 = 'Scheme Onboarding (Phase 7 — SP98390 Acceptance)';
+
+registry.registerPath({
+  method: 'get',
+  path: '/onboarding-sessions/{id}/acceptance-report',
+  operationId: 'getOnboardingAcceptanceReport',
+  tags: [TAG_PHASE7],
+  summary: 'Composed acceptance report for this session — document coverage, discrepancies, financial reconciliation, ownership provisionality.',
+  description:
+    'Composes existing checks rather than a new engine: `extractionDiscrepancies` reuses ' +
+    'GET .../reconciliation verbatim; `financialReconciliation` reuses ' +
+    'FinancialsService.getReconciliation (null until the session has a property with financial ' +
+    'setup started). `documentCoverage` diffs the 14 expected onboarding document categories ' +
+    'against what this session actually has. `ownership.jointLotsWithUnverifiedSplit` lists any ' +
+    'lot with more than one ACTIVE owner where at least one has no recorded ownership share — ' +
+    'never defaulted. `humanVerificationChecklist` lists the acceptance criteria this report ' +
+    'cannot assert automatically (rescinded-motion legal status, accrued-interest exclusion), so ' +
+    'they are surfaced honestly rather than faked.',
+  security: SECURITY_CUSTOMER,
+  request: { params: sessionIdPathParam },
+  responses: {
+    200: jsonContent(z.record(z.unknown()), 'Acceptance report.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+  },
+});
