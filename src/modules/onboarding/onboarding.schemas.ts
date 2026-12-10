@@ -160,6 +160,10 @@ export type ConfirmOnboardingPeopleInput = z.infer<typeof confirmOnboardingPeopl
  * all, never fabricating a split if one is needed but omitted). */
 export const activateOnboardingSessionSchema = z.object({
   effectiveDate: generateOpeningJournalSchema.shape.effectiveDate,
+  // Phase 4B — only set when the scheme's financial-year start predates its
+  // migration cutoverDate; passed straight through to OpeningJournalService.
+  // generate(), which then splits fund equity into its own journal.
+  fundOpeningEffectiveDate: generateOpeningJournalSchema.shape.fundOpeningEffectiveDate,
   lotFundSplits: generateOpeningJournalSchema.shape.lotFundSplits.optional(),
 });
 export type ActivateOnboardingSessionInput = z.infer<typeof activateOnboardingSessionSchema>;

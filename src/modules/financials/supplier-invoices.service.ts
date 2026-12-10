@@ -146,6 +146,27 @@ export class SupplierInvoiceService {
     return { supplier, fund, account };
   }
 
+  /** Closes the double-posting gap between the two migration mechanisms:
+   * an individually-posted migrated invoice (this method, or createMigrated)
+   * and a lump SupplierOpeningPosition row would otherwise be free to
+   * represent the same real-world creditor balance twice, each posting its
+   * own GL entry for it. bulkRecordMigratedInvoices is deliberately exempt
+   * — it never posts its own GL entry, by construction (see that method). */
+  private async assertNoLumpOpeningPosition(
+    tx: Prisma.TransactionClient,
+    propertyId: string,
+    supplierId: string,
+    financialFundId: string,
+  ) {
+    const existing = await tx.supplierOpeningPosition.findFirst({ where: { propertyId, supplierId, financialFundId } });
+    if (existing) {
+      throw new ConflictError(
+        'This supplier already has a lump opening-position balance recorded for this fund — ' +
+          'migrate it as part of that aggregate instead of a second, individually-posted invoice.',
+      );
+    }
+  }
+
   async create(
     organisationId: string,
     actorUserId: string,
@@ -290,6 +311,7 @@ export class SupplierInvoiceService {
         );
       }
       await this.assertSupplierAndFundAndAccount(tx, organisationId, propertyId, input);
+      await this.assertNoLumpOpeningPosition(tx, propertyId, input.supplierId, input.financialFundId);
 
       const amount = new Prisma.Decimal(input.amount);
       const gstAmount = new Prisma.Decimal(input.gstAmount);
@@ -356,6 +378,95 @@ export class SupplierInvoiceService {
     });
 
     return this.get(organisationId, propertyId, invoiceId);
+  }
+
+  /** Phase 4B — the "many invoices, one lump GL entry" migration path. For
+   * a supplier with invoice-level evidence (e.g. a 51-invoice creditors
+   * report) that should still land as ONE lump GL posting (via the
+   * existing SupplierOpeningPositionService/generateSupplierOpeningJournal
+   * aggregate mechanism) rather than 51 individual GL postings. Unlike
+   * createMigrated(), this records each SupplierInvoice row for later
+   * operational tracking/settlement but posts NO journal at all here — the
+   * GL effect comes solely from the matching SupplierOpeningPosition lump
+   * row, so this is deliberately exempt from the lump/individual
+   * double-posting guard (it's designed to coexist with the lump row, not
+   * conflict with it). Only while FinancialConfiguration is not yet ACTIVE. */
+  async bulkRecordMigratedInvoices(
+    organisationId: string,
+    actorUserId: string,
+    propertyId: string,
+    input: { invoices: CreateMigratedSupplierInvoiceInput[] },
+  ): Promise<SupplierInvoiceView[]> {
+    await this.getOwnedProperty(organisationId, propertyId);
+
+    const invoiceIds = await this.prisma.$transaction(async (tx) => {
+      const configuration = await tx.financialConfiguration.findUnique({ where: { propertyId } });
+      if (!configuration) {
+        throw new ConflictError('Start financial setup for this property before migrating supplier invoices.');
+      }
+      if (configuration.status === 'ACTIVE') {
+        throw new ConflictError(
+          'This scheme’s financial opening position is already active and historically fixed. ' +
+            'Corrections are made as a formal adjustment, not new migrated invoices.',
+        );
+      }
+
+      const ids: string[] = [];
+      for (const invoiceInput of input.invoices) {
+        await this.assertSupplierAndFundAndAccount(tx, organisationId, propertyId, invoiceInput);
+
+        const amount = new Prisma.Decimal(invoiceInput.amount);
+        const gstAmount = new Prisma.Decimal(invoiceInput.gstAmount);
+        const totalAmount = amount.plus(gstAmount);
+        if (totalAmount.lessThanOrEqualTo(0)) {
+          throw new ValidationError('A migrated invoice must have a positive total amount.');
+        }
+
+        const invoice = await withPublicReference('SINV', (publicReference) =>
+          tx.supplierInvoice.create({
+            data: {
+              publicReference,
+              organisationId,
+              propertyId,
+              financialConfigurationId: configuration.id,
+              supplierId: invoiceInput.supplierId,
+              financialFundId: invoiceInput.financialFundId,
+              expenseAccountId: invoiceInput.expenseAccountId,
+              invoiceNumber: invoiceInput.invoiceNumber,
+              invoiceDate: parseDateOnly(invoiceInput.invoiceDate),
+              dueDate: parseDateOnly(invoiceInput.dueDate),
+              amount,
+              gstAmount,
+              totalAmount,
+              status: 'APPROVED',
+              source: 'MIGRATED_OPENING_BALANCE',
+              description: invoiceInput.description ?? null,
+              createdByUserId: actorUserId,
+              approvedByUserId: actorUserId,
+              approvedAt: new Date(),
+              // journalEntryId deliberately left null — no GL posting here.
+            },
+          }),
+        );
+        ids.push(invoice.id);
+      }
+
+      await recordActivity(tx, {
+        organisationId,
+        propertyId,
+        actorUserId,
+        eventType: 'SUPPLIER_MIGRATED_INVOICES_BULK_RECORDED',
+        entityType: 'Property',
+        entityId: propertyId,
+        title: `Migrated supplier invoices recorded in bulk (${input.invoices.length}, no individual GL posting)`,
+      });
+
+      await invalidateFinancialApprovalForProperty(tx, propertyId);
+
+      return ids;
+    });
+
+    return Promise.all(invoiceIds.map((id) => this.get(organisationId, propertyId, id)));
   }
 
   /** Only a DRAFT invoice (never yet posted) can be voided — reversing an

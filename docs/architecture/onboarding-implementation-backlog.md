@@ -438,7 +438,7 @@ real SP98390 results/accuracy, security review, known limitations, Phase 3 readi
   migration/activation logic was deliberately NOT front-loaded here — the migration pathway's later steps
   (scheme-lots onward) remain the same "not built yet" placeholder as the new-scheme pathway.
 
-## Phase 3 — Scheme, lots, people (not started)
+## Phase 3 — Scheme, lots, people (done)
 
 Ownership-share schema change ships here: add `ownershipSharePercent Decimal? @db.Decimal(5,2)` to
 `PropertyMembership`, with a service-level validation that shares sum to ≤100% *only when every membership for
@@ -446,7 +446,7 @@ that space has a non-null share* — partial/unknown shares are left unenforced,
 existing `StrataService.enable/bulkSetLots/classifySpaces/completeSetup` sequence against the onboarding
 session's extracted/corrected draft instead of a human re-typing it field by field.
 
-## Phase 4A — Accounts Payable Foundation (not started)
+## Phase 4A — Accounts Payable Foundation (done, 9 December 2026 — see ADR-031)
 
 New models: `Supplier` (name, ABN/legal identity, bank details — masked at rest using the existing
 `maskAccountIdentifier` pattern, never persisted raw), `SupplierInvoice` (supplier, fund, expense account,
@@ -461,7 +461,39 @@ detail (54 invoices), migrate at invoice level; where only an aggregate is known
 migrated lump balance against the relevant expense account — never fabricate invoice numbers/dates to fill the
 gap.
 
-## Phase 4B — Financial Onboarding (not started — blocked on the worked example below being signed off)
+## Phase 4B — Financial Onboarding (done, 10 December 2026 — see ADR-032)
+
+**Approved, 10 December 2026:** the worked example below is the product owner's sign-off basis.
+Implementing it surfaced two gaps the prose didn't resolve on its own, both closed in ADR-032:
+
+1. `OpeningJournalService.generate()` posted fund equity and lot receivables as one combined
+   journal at one date. Fixed via a new optional `fundOpeningEffectiveDate` input — omitted (the
+   default), behaviour is unchanged; supplied and genuinely distinct from the lot effective date,
+   fund lines post as their own journal (`OPENING_BALANCE_FUNDS`) dated at the financial-year
+   start, while lot lines keep posting under the existing `OPENING_BALANCE` key at the cutover
+   date.
+2. Step 4's "51 invoices, one lump GL entry" needed invoice-level records without 51 individual
+   GL postings — `createMigrated()` always posted its own journal per call. Fixed with a new
+   `SupplierInvoiceService.bulkRecordMigratedInvoices()` method that records invoices for later
+   settlement/audit with no GL posting at all, leaving the GL effect to the existing aggregate
+   `SupplierOpeningPosition` lump mechanism. A new guard rejects representing the same
+   supplier+fund balance through both the lump and an individually-posted migrated invoice at
+   once (a real double-posting gap, not hypothetical — closed in both directions).
+
+Step 2's "pre-cutover period summary" journal is new: `generateMigratedPeriodSummaryJournal()`
+reads operator-entered `MigratedPeriodSummaryLine` rows (`LEVY_INCOME`/`EXPENSE`, never inferred),
+resolves `PostingRole.LEVY_INCOME` for income (its first real producer) and each line's own
+`expenseAccountId` for expense, and balances each fund's net automatically against
+`OPENING_BALANCE_EQUITY` — the same mechanic `generate()` already uses, not new fabrication.
+Steps 3 (lot receivables) and 4's lump path (aggregate supplier payable) needed no change —
+confirmed unchanged from Phases 4A/6.
+
+`OnboardingSessionService.activate()` composes the new methods the same way Phase 6 composed the
+originals: conditional on there being something to post, idempotent, resumable-not-atomic. Full
+test/verification detail: 10 integration tests in `financial-migration-period-summary.test.ts`,
+1 combined-journals case in `onboarding-activation.test.ts`; full backend suite reconfirmed
+green. Not delivered this phase: any frontend screens, and the customer-demo UI gap flagged in
+Phase 7 below.
 
 ### Worked debit/credit example — SP98390, cut-off 20 November 2026
 
@@ -616,9 +648,30 @@ activation, idempotent re-call, post-activation visibility across `GET /properti
 cross-organisation isolation; full backend suite green aside from the already-documented
 connection-pressure flakiness in unrelated files, reconfirmed passing in isolation).
 
-## Phase 7 — SP98390 acceptance + customer demo (not started)
+## Phase 7 — SP98390 acceptance + customer demo (backend scope done, 10 December 2026)
 
 Run the real scenario end-to-end in an isolated environment once Phases 1–6 exist; produce the extraction
 accuracy / manual-intervention / discrepancy / reconciliation / post-activation-validation reports the brief's
 §13 requires, using the Phase 0 assessment's §6/§7 findings as the starting discrepancy list (independently
 re-verify rather than just replaying them).
+
+**Done this round:** a new `GET /onboarding-sessions/:id/acceptance-report` composes the existing
+cross-document reconciliation and financial-setup reconciliation checks, plus a small number of
+genuinely new ones (document-category coverage against the 14 expected types; joint-ownership
+provisionality; a human-verification checklist for the two criteria — rescinded-motion legal
+status, accrued-interest exclusion — that aren't automatable from structured data alone). A new
+sanitised, SP98390-shaped fixture scenario (`test/integration/onboarding-acceptance-sp98390.test.ts`)
+exercises all 11 of §14's criteria programmatically where feasible. Full results:
+`docs/architecture/onboarding-phase7-acceptance-report.md`.
+
+**Not done this round, flagged not dropped:**
+- The **real-document pass**: the actual SP98390 source files were found to still exist locally
+  (same path Phase 2's completion report used), but running the live upload→AI-extraction
+  pipeline against them is a consequential action (real customer PII, live AI calls) deliberately
+  left for an explicit decision rather than run silently — see the acceptance report's own
+  "Real-document pass" section.
+- The **customer-demo UI**: the onboarding wizard (`waslproperty-frontend`) has screens only
+  through Phase 3 (scheme/lots, people) — financial setup, reconciliation/exceptions, and
+  approval/activation have no UI yet. A real customer demo needs those three wizard steps built
+  first, Stitch-first per `waslproperty/CLAUDE.md` — separate frontend-repo work, not performed
+  this round.

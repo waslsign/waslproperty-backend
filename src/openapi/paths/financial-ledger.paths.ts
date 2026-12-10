@@ -296,16 +296,19 @@ registry.registerPath({
     'Requires `financials.approve` and financial management to already be ACTIVE. ' +
     '`lotFundSplits` must give an exact, explicit fund allocation for every lot with a nonzero ' +
     'opening position — never fabricated or defaulted (422 listing unresolved/mismatched lots ' +
-    'otherwise). Idempotent: calling again after a successful generation returns the same journal, ' +
+    'otherwise). Idempotent: calling again after a successful generation returns the same journal(s), ' +
     'never a duplicate. Requires the posting profile (FUND_CASH, LOT_LEVY_RECEIVABLE, ' +
-    'UNAPPLIED_CASH, OPENING_BALANCE_EQUITY) to already be configured (409 otherwise).',
+    'UNAPPLIED_CASH, OPENING_BALANCE_EQUITY) to already be configured (409 otherwise). When ' +
+    '`fundOpeningEffectiveDate` is supplied and differs from `effectiveDate`, fund opening equity ' +
+    'posts as its own separate journal dated `fundOpeningEffectiveDate`, and lot receivables/credits ' +
+    'post as a second journal dated `effectiveDate` — `items` then has two entries instead of one.',
   security: SECURITY_CUSTOMER,
   request: {
     params: propertyIdPathParam,
     body: { content: { 'application/json': { schema: generateOpeningJournalSchema } } },
   },
   responses: {
-    201: jsonContent(journalEntrySchema, 'Opening journal posted (or the existing one, if already generated).'),
+    201: jsonContent(journalEntryListSchema, 'Opening journal(s) posted (or the existing ones, if already generated).'),
     401: commonErrors[401],
     403: commonErrors[403],
     404: commonErrors[404],

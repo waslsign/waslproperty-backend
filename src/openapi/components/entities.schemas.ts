@@ -2042,3 +2042,27 @@ export const supplierOpeningPositionListSchema = registry.register(
   'SupplierOpeningPositionList',
   z.object({ items: z.array(supplierOpeningPositionSchema) }),
 );
+
+export const migratedPeriodSummaryLineSchema = registry.register(
+  'MigratedPeriodSummaryLine',
+  z.object({
+    id: z.string(),
+    publicReference: z.string().openapi({ example: 'MPSL-K7M4Q2' }),
+    financialFundId: z.string(),
+    fundName: z.string(),
+    lineType: z.enum(['LEVY_INCOME', 'EXPENSE']),
+    expenseAccountId: z.string().nullable(),
+    expenseAccountCode: z.string().nullable(),
+    expenseAccountName: z.string().nullable(),
+    amount: z.string(),
+    referenceNote: z.string().nullable(),
+    createdByUserId: z.string().nullable(),
+    createdAt: z.string().datetime(),
+    updatedAt: z.string().datetime(),
+  }),
+);
+
+export const migratedPeriodSummaryLineListSchema = registry.register(
+  'MigratedPeriodSummaryLineList',
+  z.object({ items: z.array(migratedPeriodSummaryLineSchema) }),
+);

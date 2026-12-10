@@ -347,7 +347,8 @@ export class OnboardingSessionService {
    * OpeningJournalService directly, exactly like OnboardingPromotionService
    * already composes PropertiesService/StrataService/PeopleService —
    * never reimplements any of their logic. Each inner step
-   * (completeSetup/activate/generate/generateSupplierOpeningJournal) is
+   * (completeSetup/activate/generate/generateSupplierOpeningJournal/
+   * generateMigratedPeriodSummaryJournal — the last added in Phase 4B) is
    * already independently idempotent and transactional on its own, so
    * this deliberately doesn't wrap everything in one outer transaction —
    * same "resumable, not monolithically atomic" discipline
@@ -398,26 +399,37 @@ export class OnboardingSessionService {
     // Idempotent no-op if FinancialConfiguration is already ACTIVE.
     await this.financialsService.activate(organisationId, actorUserId, propertyId);
 
-    const [hasLotOpeningActivity, hasSupplierOpeningActivity] = await Promise.all([
-      this.prisma.lotOpeningPosition.count({
-        where: { propertyId, OR: [{ amountOwing: { gt: 0 } }, { creditBalance: { gt: 0 } }] },
-      }),
-      this.prisma.supplierOpeningPosition.count({
-        where: { propertyId, invoiceLevel: false, amount: { gt: 0 } },
-      }),
-    ]);
+    const [hasLotOpeningActivity, hasFundOpeningActivity, hasSupplierOpeningActivity, hasMigratedPeriodActivity] =
+      await Promise.all([
+        this.prisma.lotOpeningPosition.count({
+          where: { propertyId, OR: [{ amountOwing: { gt: 0 } }, { creditBalance: { gt: 0 } }] },
+        }),
+        this.prisma.financialOpeningBalance.count({ where: { propertyId, amount: { gt: 0 } } }),
+        this.prisma.supplierOpeningPosition.count({
+          where: { propertyId, invoiceLevel: false, amount: { gt: 0 } },
+        }),
+        this.prisma.migratedPeriodSummaryLine.count({ where: { propertyId, amount: { gt: 0 } } }),
+      ]);
 
     // Only called when there's genuinely something to post — calling it
     // regardless would hit OpeningJournalService's own "nothing to post"
-    // error for no reason on a clean scheme with zero opening debts.
-    if (hasLotOpeningActivity) {
+    // error for no reason on a clean scheme with zero opening debts. Fund
+    // balances are included here too (not just lot activity) — a scheme
+    // with opening fund cash but zero lot debts still needs that posted.
+    if (hasLotOpeningActivity || hasFundOpeningActivity) {
       await this.openingJournalService.generate(organisationId, actorUserId, propertyId, {
         effectiveDate: input.effectiveDate,
+        fundOpeningEffectiveDate: input.fundOpeningEffectiveDate,
         lotFundSplits: input.lotFundSplits ?? [],
       });
     }
     if (hasSupplierOpeningActivity) {
       await this.openingJournalService.generateSupplierOpeningJournal(organisationId, actorUserId, propertyId, {
+        effectiveDate: input.effectiveDate,
+      });
+    }
+    if (hasMigratedPeriodActivity) {
+      await this.openingJournalService.generateMigratedPeriodSummaryJournal(organisationId, actorUserId, propertyId, {
         effectiveDate: input.effectiveDate,
       });
     }

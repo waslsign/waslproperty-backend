@@ -67,6 +67,12 @@ export type TrialBalanceQuery = z.infer<typeof trialBalanceQuerySchema>;
  * defaulted (the "no fabricated opening-balance allocations" safeguard). */
 export const generateOpeningJournalSchema = z.object({
   effectiveDate: dateOnlySchema.optional(),
+  /** M16.9/Phase 4B — when a scheme's financial-year start predates its
+   * migration cutoverDate, fund opening equity is posted at this date
+   * instead, as its own separate journal; lot receivables/credits still
+   * post at `effectiveDate`. Omitted (the default) keeps today's behaviour
+   * of one combined journal at a single date — see OpeningJournalService. */
+  fundOpeningEffectiveDate: dateOnlySchema.optional(),
   lotFundSplits: z.array(
     z.object({
       spaceId: z.string().min(1),

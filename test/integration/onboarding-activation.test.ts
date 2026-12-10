@@ -296,6 +296,118 @@ describe('Phase 6 — Activation', () => {
     expect(journalCount).toBe(1);
   });
 
+  it('Phase 4B: activates with fund equity, migrated period summary, lot receivables and aggregate AP all posting as separate, correctly-dated journals', async () => {
+    const owner = await registerAuOrg();
+    const session = await createOnboardingSession(owner.accessToken);
+    const { property } = await confirmSimpleScheme(owner.accessToken, session.id);
+    await startFinancialSetup(owner.accessToken, property.id); // FY 2026-07-01..2027-06-30, cutover 2026-10-01
+    const adminFund = await addFund(owner.accessToken, property.id, 'ADMINISTRATION');
+    await addFund(owner.accessToken, property.id, 'CAPITAL_WORKS');
+    const administrationFundId = (adminFund.funds as Array<{ id: string; fundType: string }>).find(
+      (f) => f.fundType === 'ADMINISTRATION',
+    )!.id;
+
+    await request(app)
+      .patch(`/api/v1/properties/${property.id}/financials/funds/${administrationFundId}`)
+      .set(authHeader(owner.accessToken))
+      .send({ openingBalance: { amount: 1000, asOfDate: '2026-07-01' } });
+
+    const spaces = await testPrisma.space.findMany({ where: { propertyId: property.id, strataClassification: 'LOT' } });
+    await setLotPositions(
+      owner.accessToken,
+      property.id,
+      spaces.map((s, i) => ({ spaceId: s.id, amountOwing: i === 0 ? 100 : 0, creditBalance: 0, asOfDate: '2026-10-01' })),
+    );
+
+    const cash = await request(app)
+      .post(`/api/v1/properties/${property.id}/financials/accounts`)
+      .set(authHeader(owner.accessToken))
+      .send({ code: '110000', name: 'Admin Bank Account', classification: 'ASSET' });
+    const receivable = await request(app)
+      .post(`/api/v1/properties/${property.id}/financials/accounts`)
+      .set(authHeader(owner.accessToken))
+      .send({ code: '310000', name: 'Lot Levy Receivable', classification: 'ASSET' });
+    const equity = await request(app)
+      .post(`/api/v1/properties/${property.id}/financials/accounts`)
+      .set(authHeader(owner.accessToken))
+      .send({ code: '390000', name: 'Opening Balance Equity', classification: 'EQUITY' });
+    const levyIncome = await request(app)
+      .post(`/api/v1/properties/${property.id}/financials/accounts`)
+      .set(authHeader(owner.accessToken))
+      .send({ code: '400000', name: 'Levy Income', classification: 'INCOME' });
+    const expense = await request(app)
+      .post(`/api/v1/properties/${property.id}/financials/accounts`)
+      .set(authHeader(owner.accessToken))
+      .send({ code: '500000', name: 'Repairs', classification: 'EXPENSE' });
+    const accountsPayable = await request(app)
+      .post(`/api/v1/properties/${property.id}/financials/accounts`)
+      .set(authHeader(owner.accessToken))
+      .send({ code: '200000', name: 'Accounts Payable', classification: 'LIABILITY' });
+
+    for (const [role, accountId, fundId] of [
+      ['FUND_CASH', cash.body.id, administrationFundId],
+      ['LOT_LEVY_RECEIVABLE', receivable.body.id, administrationFundId],
+      ['OPENING_BALANCE_EQUITY', equity.body.id, undefined],
+      ['LEVY_INCOME', levyIncome.body.id, administrationFundId],
+      ['ACCOUNTS_PAYABLE', accountsPayable.body.id, undefined],
+    ] as const) {
+      await request(app)
+        .put(`/api/v1/properties/${property.id}/financials/posting-profile`)
+        .set(authHeader(owner.accessToken))
+        .send({ role, accountId, financialFundId: fundId });
+    }
+
+    await request(app)
+      .post(`/api/v1/properties/${property.id}/financials/periods`)
+      .set(authHeader(owner.accessToken))
+      .send({ startDate: '2026-07-01', endDate: '2026-12-31' });
+
+    await request(app)
+      .put(`/api/v1/properties/${property.id}/financials/migrated-period-summary`)
+      .set(authHeader(owner.accessToken))
+      .send({
+        lines: [
+          { financialFundId: administrationFundId, lineType: 'LEVY_INCOME', amount: 300 },
+          { financialFundId: administrationFundId, lineType: 'EXPENSE', expenseAccountId: expense.body.id, amount: 200 },
+        ],
+      });
+
+    await request(app)
+      .put(`/api/v1/properties/${property.id}/financials/accounts-payable/opening-positions`)
+      .set(authHeader(owner.accessToken))
+      .send({
+        positions: [
+          {
+            expenseAccountId: expense.body.id,
+            financialFundId: administrationFundId,
+            amount: 50,
+            asOfDate: '2026-09-30',
+            referenceNote: 'Aggregate payable with no invoice-level detail',
+          },
+        ],
+      });
+
+    expect((await submitForApproval(owner.accessToken, session.id)).status).toBe(200);
+    expect((await approveFinancial(owner.accessToken, session.id)).status).toBe(200);
+
+    const res = await activate(owner.accessToken, session.id, {
+      fundOpeningEffectiveDate: '2026-07-01',
+      lotFundSplits: [
+        { spaceId: spaces[0]!.id, allocations: [{ financialFundId: administrationFundId, amountOwing: 100, creditBalance: 0 }] },
+      ],
+    });
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('ACTIVE');
+
+    const journals = await testPrisma.journalEntry.findMany({ where: { propertyId: property.id }, select: { sourceType: true, effectiveDate: true } });
+    const bySourceType = new Map(journals.map((j) => [j.sourceType, j.effectiveDate.toISOString().slice(0, 10)]));
+    expect(bySourceType.get('OPENING_BALANCE_FUNDS')).toBe('2026-07-01');
+    expect(bySourceType.get('OPENING_BALANCE')).toBe('2026-10-01');
+    expect(bySourceType.get('MIGRATED_PERIOD_SUMMARY')).toBe('2026-10-01');
+    expect(bySourceType.get('AP_OPENING_BALANCE')).toBe('2026-10-01');
+    expect(journals).toHaveLength(4);
+  });
+
   it('is idempotent — re-calling after success returns the same ACTIVE session with no duplicate journals', async () => {
     const owner = await registerAuOrg();
     const { session } = await createSessionReadyToActivate(owner.accessToken);

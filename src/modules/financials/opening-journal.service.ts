@@ -36,12 +36,8 @@ export class OpeningJournalService {
     this.profiles = new PostingProfileService(prisma);
   }
 
-  async generate(
-    organisationId: string,
-    actorUserId: string,
-    propertyId: string,
-    input: GenerateOpeningJournalInput,
-  ): Promise<JournalEntryView> {
+  /** Shared precondition check — property exists, financial setup is ACTIVE. */
+  private async loadActiveProperty(organisationId: string, propertyId: string) {
     const property = await this.prisma.property.findFirst({
       where: { id: propertyId, organisationId },
     });
@@ -60,12 +56,35 @@ export class OpeningJournalService {
         'Financial management must be ACTIVE (opening position reconciled and activated) before generating the opening journal.',
       );
     }
+    return { property, configuration };
+  }
 
-    const effectiveDate =
-      input.effectiveDate ?? (configuration.cutoverDate ? formatDateOnly(configuration.cutoverDate) : undefined);
+  /** Shared effectiveDate fallback — an explicit date wins; otherwise the
+   * configuration's cutoverDate; otherwise a validation error. */
+  private resolveEffectiveDate(
+    configuration: { cutoverDate: Date | null },
+    explicit: string | undefined,
+  ): string {
+    const effectiveDate = explicit ?? (configuration.cutoverDate ? formatDateOnly(configuration.cutoverDate) : undefined);
     if (!effectiveDate) {
       throw new ValidationError('No cutoverDate is recorded on this property and no effectiveDate was supplied.');
     }
+    return effectiveDate;
+  }
+
+  async generate(
+    organisationId: string,
+    actorUserId: string,
+    propertyId: string,
+    input: GenerateOpeningJournalInput,
+  ): Promise<JournalEntryView[]> {
+    const { property, configuration } = await this.loadActiveProperty(organisationId, propertyId);
+
+    const lotEffectiveDate = this.resolveEffectiveDate(configuration, input.effectiveDate);
+    // Defaults to lotEffectiveDate — a scheme with no financial-year-start/
+    // cutover gap posts one combined journal exactly as before. Only a
+    // genuinely distinct date splits fund equity into its own journal.
+    const fundEffectiveDate = input.fundOpeningEffectiveDate ?? lotEffectiveDate;
 
     const [openingBalances, lotPositions] = await Promise.all([
       this.prisma.financialOpeningBalance.findMany({
@@ -134,13 +153,15 @@ export class OpeningJournalService {
     const equityRoleFor = (fundId: string) =>
       this.profiles.resolve(this.prisma, propertyId, 'OPENING_BALANCE_EQUITY', fundId);
 
-    const lines: {
+    type Line = {
       accountId: string;
       financialFundId: string;
       debit: number;
       credit: number;
       lineNarration?: string;
-    }[] = [];
+    };
+    const fundLines: Line[] = [];
+    const lotLines: Line[] = [];
 
     for (const balance of openingBalances) {
       const amount = Number(balance.amount);
@@ -149,14 +170,14 @@ export class OpeningJournalService {
         fundCashRoleFor(balance.financialFundId),
         equityRoleFor(balance.financialFundId),
       ]);
-      lines.push({
+      fundLines.push({
         accountId: cashAccountId,
         financialFundId: balance.financialFundId,
         debit: amount,
         credit: 0,
         lineNarration: `Opening cash balance — ${balance.fund.name}`,
       });
-      lines.push({
+      fundLines.push({
         accountId: equityAccountId,
         financialFundId: balance.financialFundId,
         debit: 0,
@@ -174,14 +195,14 @@ export class OpeningJournalService {
             lotReceivableRoleFor(allocation.financialFundId),
             equityRoleFor(allocation.financialFundId),
           ]);
-          lines.push({
+          lotLines.push({
             accountId: receivableAccountId,
             financialFundId: allocation.financialFundId,
             debit: allocation.amountOwing,
             credit: 0,
             lineNarration: `Opening lot receivable — space ${position.spaceId}`,
           });
-          lines.push({
+          lotLines.push({
             accountId: equityAccountId,
             financialFundId: allocation.financialFundId,
             debit: 0,
@@ -194,14 +215,14 @@ export class OpeningJournalService {
             unappliedCashRoleFor(allocation.financialFundId),
             equityRoleFor(allocation.financialFundId),
           ]);
-          lines.push({
+          lotLines.push({
             accountId: equityAccountId,
             financialFundId: allocation.financialFundId,
             debit: allocation.creditBalance,
             credit: 0,
             lineNarration: `Opening lot credit balance — space ${position.spaceId}`,
           });
-          lines.push({
+          lotLines.push({
             accountId: unappliedAccountId,
             financialFundId: allocation.financialFundId,
             debit: 0,
@@ -212,19 +233,62 @@ export class OpeningJournalService {
       }
     }
 
-    if (lines.length === 0) {
+    if (fundLines.length === 0 && lotLines.length === 0) {
       throw new ValidationError('There is no nonzero opening balance or lot position to post.');
     }
 
-    return this.posting.post(organisationId, actorUserId, propertyId, {
-      effectiveDate,
-      currencyCode: configuration.currencyCode ?? undefined,
-      sourceType: 'OPENING_BALANCE',
-      sourceId: configuration.id,
-      sourceEventVersion: 1,
-      narration: `Opening balance journal — ${property.name}`,
-      lines,
-    });
+    const journals: JournalEntryView[] = [];
+
+    if (fundEffectiveDate === lotEffectiveDate) {
+      // Default case — one combined journal, exactly as before this split
+      // was introduced, under the original 'OPENING_BALANCE' key.
+      const lines = [...fundLines, ...lotLines];
+      if (lines.length > 0) {
+        journals.push(
+          await this.posting.post(organisationId, actorUserId, propertyId, {
+            effectiveDate: lotEffectiveDate,
+            currencyCode: configuration.currencyCode ?? undefined,
+            sourceType: 'OPENING_BALANCE',
+            sourceId: configuration.id,
+            sourceEventVersion: 1,
+            narration: `Opening balance journal — ${property.name}`,
+            lines,
+          }),
+        );
+      }
+    } else {
+      // A genuinely distinct financial-year-start date — fund equity posts
+      // as its own journal, under its own idempotency key, so it can never
+      // collide with (or be mistaken for) the lot-receivable journal below.
+      if (fundLines.length > 0) {
+        journals.push(
+          await this.posting.post(organisationId, actorUserId, propertyId, {
+            effectiveDate: fundEffectiveDate,
+            currencyCode: configuration.currencyCode ?? undefined,
+            sourceType: 'OPENING_BALANCE_FUNDS',
+            sourceId: configuration.id,
+            sourceEventVersion: 1,
+            narration: `Opening fund equity journal — ${property.name}`,
+            lines: fundLines,
+          }),
+        );
+      }
+      if (lotLines.length > 0) {
+        journals.push(
+          await this.posting.post(organisationId, actorUserId, propertyId, {
+            effectiveDate: lotEffectiveDate,
+            currencyCode: configuration.currencyCode ?? undefined,
+            sourceType: 'OPENING_BALANCE',
+            sourceId: configuration.id,
+            sourceEventVersion: 1,
+            narration: `Opening balance journal — ${property.name}`,
+            lines: lotLines,
+          }),
+        );
+      }
+    }
+
+    return journals;
   }
 
   /**
@@ -243,26 +307,8 @@ export class OpeningJournalService {
     propertyId: string,
     input: { effectiveDate?: string },
   ): Promise<JournalEntryView> {
-    const property = await this.prisma.property.findFirst({ where: { id: propertyId, organisationId } });
-    if (!property) {
-      throw new NotFoundError('Property not found');
-    }
-
-    const configuration = await this.prisma.financialConfiguration.findUnique({ where: { propertyId } });
-    if (!configuration) {
-      throw new ConflictError('Start financial setup for this property before generating its supplier opening journal.');
-    }
-    if (configuration.status !== 'ACTIVE') {
-      throw new ConflictError(
-        'Financial management must be ACTIVE (opening position reconciled and activated) before generating the supplier opening journal.',
-      );
-    }
-
-    const effectiveDate =
-      input.effectiveDate ?? (configuration.cutoverDate ? formatDateOnly(configuration.cutoverDate) : undefined);
-    if (!effectiveDate) {
-      throw new ValidationError('No cutoverDate is recorded on this property and no effectiveDate was supplied.');
-    }
+    const { property, configuration } = await this.loadActiveProperty(organisationId, propertyId);
+    const effectiveDate = this.resolveEffectiveDate(configuration, input.effectiveDate);
 
     const positions = await this.prisma.supplierOpeningPosition.findMany({
       where: { propertyId, invoiceLevel: false },
@@ -304,6 +350,95 @@ export class OpeningJournalService {
       sourceId: configuration.id,
       sourceEventVersion: 1,
       narration: `Supplier opening balance journal — ${property.name}`,
+      lines,
+    });
+  }
+
+  /**
+   * Phase 4B — the pre-cutover current-financial-year activity summary
+   * (migrating a mid-year scheme: the period between the financial-year
+   * start and the migration cutoverDate is known only as a per-fund total,
+   * not as individual transactions, so it is carried forward as ONE
+   * summary journal rather than fabricated transaction-level detail).
+   * Reads MigratedPeriodSummaryLine rows the operator explicitly entered —
+   * never infers or defaults a figure. Each fund's lines are balanced by an
+   * automatic OPENING_BALANCE_EQUITY counter-entry for that same fund (the
+   * same double-entry mechanic generate() already applies to its own
+   * fund/lot lines — not a new kind of invented data, just the other side
+   * of an amount the operator already supplied). Own sourceType
+   * ('MIGRATED_PERIOD_SUMMARY'), independently idempotent, never collides
+   * with generate()'s or generateSupplierOpeningJournal()'s own keys.
+   */
+  async generateMigratedPeriodSummaryJournal(
+    organisationId: string,
+    actorUserId: string,
+    propertyId: string,
+    input: { effectiveDate?: string },
+  ): Promise<JournalEntryView> {
+    const { property, configuration } = await this.loadActiveProperty(organisationId, propertyId);
+    const effectiveDate = this.resolveEffectiveDate(configuration, input.effectiveDate);
+
+    const rows = await this.prisma.migratedPeriodSummaryLine.findMany({ where: { propertyId } });
+
+    const lines: { accountId: string; financialFundId: string; debit: number; credit: number; lineNarration?: string }[] = [];
+    const netByFund = new Map<string, number>(); // credit(income) - debit(expense), per fund
+
+    for (const row of rows) {
+      const amount = Number(row.amount);
+      if (amount === 0) continue;
+      const net = netByFund.get(row.financialFundId) ?? 0;
+
+      if (row.lineType === 'LEVY_INCOME') {
+        const accountId = await this.profiles.resolve(this.prisma, propertyId, 'LEVY_INCOME', row.financialFundId);
+        lines.push({
+          accountId,
+          financialFundId: row.financialFundId,
+          debit: 0,
+          credit: amount,
+          lineNarration: row.referenceNote ?? 'Migrated pre-cutover levy income (summary)',
+        });
+        netByFund.set(row.financialFundId, net + amount);
+      } else {
+        if (!row.expenseAccountId) {
+          throw new ConflictError(`Migrated period summary line ${row.id} is EXPENSE but has no expenseAccountId recorded.`);
+        }
+        lines.push({
+          accountId: row.expenseAccountId,
+          financialFundId: row.financialFundId,
+          debit: amount,
+          credit: 0,
+          lineNarration: row.referenceNote ?? 'Migrated pre-cutover supplier expense (summary)',
+        });
+        netByFund.set(row.financialFundId, net - amount);
+      }
+    }
+
+    if (lines.length === 0) {
+      throw new ValidationError('There is no nonzero migrated period summary line to post.');
+    }
+
+    for (const [fundId, net] of netByFund.entries()) {
+      if (net === 0) continue;
+      const equityAccountId = await this.profiles.resolve(this.prisma, propertyId, 'OPENING_BALANCE_EQUITY', fundId);
+      lines.push({
+        accountId: equityAccountId,
+        financialFundId: fundId,
+        // net > 0 means this fund's migrated income exceeds its migrated
+        // expense so far — balance with a debit to equity; net < 0 is the
+        // mirror image.
+        debit: net > 0 ? net : 0,
+        credit: net < 0 ? -net : 0,
+        lineNarration: 'Migrated pre-cutover activity — opening equity bridge',
+      });
+    }
+
+    return this.posting.post(organisationId, actorUserId, propertyId, {
+      effectiveDate,
+      currencyCode: configuration.currencyCode ?? undefined,
+      sourceType: 'MIGRATED_PERIOD_SUMMARY',
+      sourceId: configuration.id,
+      sourceEventVersion: 1,
+      narration: `Migrated pre-cutover period summary journal — ${property.name}`,
       lines,
     });
   }

@@ -26,6 +26,16 @@ export type CreateSupplierInvoiceInput = z.infer<typeof createSupplierInvoiceSch
 export const createMigratedSupplierInvoiceSchema = createSupplierInvoiceSchema;
 export type CreateMigratedSupplierInvoiceInput = z.infer<typeof createMigratedSupplierInvoiceSchema>;
 
+/** Phase 4B — the "many invoices, one lump GL entry" migration path (see
+ * SupplierInvoiceService.bulkRecordMigratedInvoices's own doc comment).
+ * Same per-invoice shape as createMigratedSupplierInvoiceSchema — this
+ * endpoint differs only in how many it accepts and that none of them post
+ * their own GL journal. */
+export const bulkRecordMigratedSupplierInvoicesSchema = z.object({
+  invoices: z.array(createMigratedSupplierInvoiceSchema).min(1),
+});
+export type BulkRecordMigratedSupplierInvoicesInput = z.infer<typeof bulkRecordMigratedSupplierInvoicesSchema>;
+
 export const listSupplierInvoicesQuerySchema = z.object({
   supplierId: z.string().trim().min(1).optional(),
   status: z.enum(['DRAFT', 'APPROVED', 'PART_PAID', 'PAID', 'VOID']).optional(),

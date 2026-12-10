@@ -77,11 +77,11 @@ export async function getTrialBalance(req: Request, res: Response) {
 export async function generateOpeningJournal(req: Request, res: Response) {
   const auth = requireAuth(req);
   const input = generateOpeningJournalSchema.parse(req.body);
-  const journal = await openingJournalService.generate(
+  const journals = await openingJournalService.generate(
     auth.organisationId,
     auth.userId,
     req.params.propertyId as string,
     input,
   );
-  res.status(201).json(journal);
+  res.status(201).json({ items: journals });
 }

@@ -2,6 +2,7 @@ import type { Request, Response } from 'express';
 import { UnauthorizedError } from '../../errors/AppError.js';
 import { getPrismaClient } from '../../lib/prisma.js';
 import {
+  bulkRecordMigratedSupplierInvoicesSchema,
   createMigratedSupplierInvoiceSchema,
   createSupplierInvoiceSchema,
   listSupplierInvoicesQuerySchema,
@@ -32,6 +33,18 @@ export async function createMigratedSupplierInvoice(req: Request, res: Response)
     input,
   );
   res.status(201).json(invoice);
+}
+
+export async function bulkRecordMigratedSupplierInvoices(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const input = bulkRecordMigratedSupplierInvoicesSchema.parse(req.body);
+  const items = await supplierInvoiceService.bulkRecordMigratedInvoices(
+    auth.organisationId,
+    auth.userId,
+    req.params.propertyId as string,
+    input,
+  );
+  res.status(201).json({ items });
 }
 
 export async function approveSupplierInvoice(req: Request, res: Response) {

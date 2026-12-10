@@ -844,7 +844,8 @@ describe('M16.2.2 General Ledger & Posting Engine', () => {
         })),
       });
       expect(res.status).toBe(201);
-      expect(res.body.sourceType).toBe('OPENING_BALANCE');
+      expect(res.body.items).toHaveLength(1);
+      expect(res.body.items[0].sourceType).toBe('OPENING_BALANCE');
 
       const trialBalance = await getTrialBalance(accessToken, property.id);
       const receivableRow = trialBalance.body.items.find(
@@ -884,7 +885,7 @@ describe('M16.2.2 General Ledger & Posting Engine', () => {
       const second = await generateOpeningJournal(accessToken, property.id, splits);
       expect(first.status).toBe(201);
       expect(second.status).toBe(201);
-      expect(second.body.id).toBe(first.body.id);
+      expect(second.body.items[0].id).toBe(first.body.items[0].id);
 
       const count = await testPrisma.journalEntry.count({
         where: { propertyId: property.id, sourceType: 'OPENING_BALANCE' },

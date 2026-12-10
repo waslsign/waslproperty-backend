@@ -100,6 +100,27 @@ export class SupplierOpeningPositionService {
         if (entry.supplierId) {
           const supplier = await tx.supplier.findFirst({ where: { id: entry.supplierId, organisationId, propertyId } });
           if (!supplier) throw new NotFoundError('Supplier not found');
+          // Double-posting guard: this same creditor balance must not also
+          // be represented by an individually-posted migrated invoice
+          // (createMigrated) for the same supplier+fund — bulk-recorded
+          // invoices (bulkRecordMigratedInvoices) are exempt, by design,
+          // since they never post their own GL entry.
+          const individuallyPosted = await tx.supplierInvoice.findFirst({
+            where: {
+              organisationId,
+              propertyId,
+              supplierId: entry.supplierId,
+              financialFundId: entry.financialFundId,
+              source: 'MIGRATED_OPENING_BALANCE',
+              journalEntryId: { not: null },
+            },
+          });
+          if (individuallyPosted) {
+            throw new ConflictError(
+              `${supplier.name} already has an individually-posted migrated invoice for this fund — ` +
+                'represent it there instead of a second, lump opening-position balance.',
+            );
+          }
         }
         const account = await tx.accountingAccount.findFirst({ where: { id: entry.expenseAccountId, organisationId, propertyId } });
         if (!account) throw new NotFoundError('Expense account not found');

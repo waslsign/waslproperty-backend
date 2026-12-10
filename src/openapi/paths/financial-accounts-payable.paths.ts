@@ -1,10 +1,15 @@
 import { z } from 'zod';
 import { createSupplierSchema, listSuppliersQuerySchema, updateSupplierSchema } from '../../modules/financials/suppliers.schemas.js';
 import {
+  bulkRecordMigratedSupplierInvoicesSchema,
   createMigratedSupplierInvoiceSchema,
   createSupplierInvoiceSchema,
   listSupplierInvoicesQuerySchema,
 } from '../../modules/financials/supplier-invoices.schemas.js';
+import {
+  bulkSetMigratedPeriodSummaryLinesSchema,
+  generateMigratedPeriodSummaryJournalSchema,
+} from '../../modules/financials/migrated-period-summary.schemas.js';
 import {
   createSupplierPaymentAllocationSchema,
   listSupplierPaymentsQuerySchema,
@@ -18,6 +23,7 @@ import { reverseAllocationSchema } from '../../modules/financials/receipts.schem
 import { commonErrors, jsonContent } from '../components/common.schemas.js';
 import {
   journalEntrySchema,
+  migratedPeriodSummaryLineListSchema,
   supplierInvoiceListSchema,
   supplierInvoiceSchema,
   supplierListSchema,
@@ -150,11 +156,40 @@ registry.registerPath({
     'is — the opening position is historically fixed). Posts immediately: Dr OPENING_BALANCE_EQUITY / ' +
     'Cr ACCOUNTS_PAYABLE, with its own journal entry — never through the live approval workflow, and no GST line ' +
     '(a balance migration, not a live GST-claim event). `invoiceNumber` is required — a balance with no known ' +
-    'invoice number belongs in the aggregate opening-position endpoint instead, never fabricated here.',
+    'invoice number belongs in the aggregate opening-position endpoint instead, never fabricated here. Rejected ' +
+    '(409) if this supplier+fund already has a lump SupplierOpeningPosition recorded — the two migration paths ' +
+    'must not represent the same creditor balance twice.',
   security: SECURITY_CUSTOMER,
   request: { params: propertyIdPathParam, body: { content: { 'application/json': { schema: createMigratedSupplierInvoiceSchema } } } },
   responses: {
     201: jsonContent(supplierInvoiceSchema, 'Migrated invoice recorded and posted.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+    422: commonErrors[422],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/properties/{propertyId}/financials/accounts-payable/invoices/migrated/bulk',
+  operationId: 'bulkRecordMigratedSupplierInvoices',
+  tags: [TAG],
+  summary:
+    'Phase 4B — records many historical creditor invoices from a single supplier/fund as one batch, with NO per-invoice GL posting.',
+  description:
+    'Requires `financials.approve`. Only while financial management is NOT YET ACTIVE. Each invoice is recorded ' +
+    '(source=MIGRATED_OPENING_BALANCE) for later operational tracking/settlement, but — unlike ' +
+    'POST .../invoices/migrated — none of them posts its own journal (`journalEntryId` stays null on every row). ' +
+    'The GL effect comes solely from a matching aggregate SupplierOpeningPosition lump row ' +
+    '(PUT .../opening-positions) for the same supplier+fund, posted once via POST .../opening-journal — avoiding ' +
+    '51 individual GL postings for 51 invoices. Deliberately exempt from the lump/individual double-posting ' +
+    'guard that POST .../invoices/migrated and PUT .../opening-positions enforce against each other.',
+  security: SECURITY_CUSTOMER,
+  request: { params: propertyIdPathParam, body: { content: { 'application/json': { schema: bulkRecordMigratedSupplierInvoicesSchema } } } },
+  responses: {
+    201: jsonContent(supplierInvoiceListSchema, 'Migrated invoices recorded, no GL postings.'),
     401: commonErrors[401],
     403: commonErrors[403],
     404: commonErrors[404],
@@ -326,7 +361,9 @@ registry.registerPath({
     'Requires `financials.manage`. Only while financial management is NOT YET ACTIVE (409 once it is — mirrors ' +
     'LotOpeningPosition’s own freeze). Represents ONLY a lump balance with no invoice-level detail — a scheme ' +
     'with known invoice-level detail uses POST .../invoices/migrated instead. A replace-all call, not a per-row ' +
-    'upsert, so a resubmission never accumulates duplicates.',
+    'upsert, so a resubmission never accumulates duplicates. Rejected (409) if any entry’s supplier already has an ' +
+    'individually-posted migrated invoice for the same fund (POST .../invoices/migrated) — never POST ' +
+    '.../invoices/migrated/bulk, which is deliberately exempt since it never posts its own GL entry.',
   security: SECURITY_CUSTOMER,
   request: { params: propertyIdPathParam, body: { content: { 'application/json': { schema: bulkSetSupplierOpeningPositionsSchema } } } },
   responses: {
@@ -370,6 +407,73 @@ registry.registerPath({
     'never collides with the lot/fund opening journal’s own key.',
   security: SECURITY_CUSTOMER,
   request: { params: propertyIdPathParam, body: { content: { 'application/json': { schema: generateSupplierOpeningJournalSchema } } } },
+  responses: {
+    201: jsonContent(journalEntrySchema, 'Journal posted (or the existing one, if already posted).'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+    422: commonErrors[422],
+  },
+});
+
+// --- Phase 4B — Financial Onboarding migration posting (pre-cutover activity summary) ---
+
+registry.registerPath({
+  method: 'put',
+  path: '/properties/{propertyId}/financials/migrated-period-summary',
+  operationId: 'bulkSetMigratedPeriodSummaryLines',
+  tags: [TAG],
+  summary: 'Replaces the whole list of pre-cutover current-financial-year activity summary lines.',
+  description:
+    'Requires `financials.manage`. Only while financial management is NOT YET ACTIVE. Represents a mid-year ' +
+    'migration’s pre-cutover income/expense as a per-fund total (never transaction-level detail that doesn’t ' +
+    'exist in the source documents). A replace-all call, not a per-row upsert. `expenseAccountId` is required ' +
+    'for an EXPENSE line and must be omitted for a LEVY_INCOME line (422 otherwise).',
+  security: SECURITY_CUSTOMER,
+  request: { params: propertyIdPathParam, body: { content: { 'application/json': { schema: bulkSetMigratedPeriodSummaryLinesSchema } } } },
+  responses: {
+    200: jsonContent(migratedPeriodSummaryLineListSchema, 'Lines recorded.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+    422: commonErrors[422],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/properties/{propertyId}/financials/migrated-period-summary',
+  operationId: 'listMigratedPeriodSummaryLines',
+  tags: [TAG],
+  summary: 'Lists the recorded pre-cutover period summary lines.',
+  description: 'Requires `financials.view`.',
+  security: SECURITY_CUSTOMER,
+  request: { params: propertyIdPathParam },
+  responses: {
+    200: jsonContent(migratedPeriodSummaryLineListSchema, 'Lines.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/properties/{propertyId}/financials/migrated-period-summary/opening-journal',
+  operationId: 'generateMigratedPeriodSummaryJournal',
+  tags: [TAG],
+  summary: 'Posts the pre-cutover period summary journal — the mid-year migration activity bridge.',
+  description:
+    'Requires `financials.approve` and financial management to already be ACTIVE. LEVY_INCOME lines resolve ' +
+    'PostingRole.LEVY_INCOME per fund; EXPENSE lines post to each line’s own `expenseAccountId`. Each fund’s net ' +
+    '(income − expense) is balanced by an automatic OPENING_BALANCE_EQUITY counter-entry for that same fund — the ' +
+    'same double-entry mechanic the lot/fund opening journal already applies, never a fabricated figure. Uses its ' +
+    'own `MIGRATED_PERIOD_SUMMARY` idempotency key — never collides with the lot/fund or AP opening journals’ own ' +
+    'keys.',
+  security: SECURITY_CUSTOMER,
+  request: { params: propertyIdPathParam, body: { content: { 'application/json': { schema: generateMigratedPeriodSummaryJournalSchema } } } },
   responses: {
     201: jsonContent(journalEntrySchema, 'Journal posted (or the existing one, if already posted).'),
     401: commonErrors[401],

@@ -836,3 +836,37 @@ backend suite green aside from the already-documented connection-pressure flakin
 `financial-banking`/`financial-reminder-delivery`/`financial-reports`/`onboarding`, each
 reconfirmed passing in isolation, unrelated to this work): the traceability matrix's "FIN-016"
 entry.
+
+## Phase 4B — Financial Onboarding migration posting (10 December 2026, backend only)
+
+**Context:** the onboarding backlog's "Phase 4B — Financial Onboarding", unblocked once the
+product owner approved the worked SP98390 debit/credit example already drafted in
+`docs/architecture/onboarding-implementation-backlog.md`. Two gaps in that example's prose had to
+be resolved against the actual codebase before it could post — see ADR-032.
+
+**Client-facing capability delivered (backend/API):** a mid-year scheme migration can now post
+fund opening equity at the financial year's start date, separately from lot receivables/credits
+posted at the migration cutover date (`POST .../financials/opening-journal`'s new,
+optional `fundOpeningEffectiveDate`) — the default (omitted) behaviour, one combined journal, is
+unchanged for every scheme whose financial year starts exactly at cutover. The pre-cutover
+current-financial-year activity (known only as a per-fund income/expense total, never
+transaction-level detail) is recorded via `PUT/GET .../financials/migrated-period-summary` and
+posted as one journal per property via `POST .../migrated-period-summary/opening-journal` —
+`PostingRole.LEVY_INCOME`'s first real producer, balanced by an automatic
+`OPENING_BALANCE_EQUITY` counter-entry per fund. A supplier's many migrated invoices can post as
+one lump GL entry (`POST .../invoices/migrated/bulk` records the invoices for later
+settlement/audit with no per-invoice posting) instead of each invoice fabricating its own GL
+entry; a new guard rejects representing the same supplier+fund balance through both the lump and
+individually-posted migration paths at once.
+
+**Explicitly NOT delivered:** any frontend screens (backend/API only); GST treatment on migrated
+balances (unchanged open item from ADR-031); the customer-demo UI for financial setup/
+reconciliation/approval/activation steps, which don't exist yet in the onboarding wizard
+(separate frontend-repo work, Stitch-first per `waslproperty/CLAUDE.md`) — see Phase 7.
+
+**Migrations:** `20261210154232_phase4b_migrated_period_summary`. Full decision record:
+ADR-032. Full test/verification detail (10 integration tests in
+`financial-migration-period-summary.test.ts`, 1 new combined-journals case in
+`onboarding-activation.test.ts`; full backend suite green aside from the already-documented
+connection-pressure flakiness, reconfirmed passing in isolation): the traceability matrix's
+"FIN-010"/"FIN-016" entries.

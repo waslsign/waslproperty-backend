@@ -159,6 +159,10 @@ export async function resetDb() {
     testPrisma.supplierInvoice.deleteMany(),
     testPrisma.supplierOpeningPosition.deleteMany(),
     testPrisma.supplier.deleteMany(),
+    // Phase 4B — migrated_period_summary_lines references
+    // financial_configurations/financial_funds/accounting_accounts
+    // (expenseAccountId, nullable) — must go before those below.
+    testPrisma.migratedPeriodSummaryLine.deleteMany(),
     testPrisma.journalLine.deleteMany(),
     testPrisma.journalEntry.deleteMany(),
     testPrisma.postingProfileRule.deleteMany(),

@@ -95,6 +95,7 @@ model Organisation {
   supplierPayments                 SupplierPayment[]
   supplierPaymentAllocations       SupplierPaymentAllocation[]
   supplierOpeningPositions         SupplierOpeningPosition[]
+  migratedPeriodSummaryLines       MigratedPeriodSummaryLine[]
   activityEvents                   ActivityEvent[]
   maintenanceRequests              MaintenanceRequest[]
   maintenanceRequestAttachments    MaintenanceRequestAttachment[]
@@ -224,6 +225,7 @@ model User {
   createdSupplierPaymentAllocations     SupplierPaymentAllocation[]       @relation("SupplierPaymentAllocationCreatedBy")
   reversedSupplierPaymentAllocations    SupplierPaymentAllocation[]       @relation("SupplierPaymentAllocationReversedBy")
   createdSupplierOpeningPositions       SupplierOpeningPosition[]         @relation("SupplierOpeningPositionCreatedBy")
+  createdMigratedPeriodSummaryLines     MigratedPeriodSummaryLine[]       @relation("MigratedPeriodSummaryLineCreatedBy")
   /// Intelligent Scheme Onboarding — Phase 1 foundation.
   createdOnboardingSessions             OnboardingSession[]               @relation("OnboardingSessionCreatedBy")
   strataManagerOnboardingSessions       OnboardingSession[]               @relation("OnboardingSessionStrataManager")
@@ -517,6 +519,7 @@ model Property {
   supplierPayments                SupplierPayment[]
   supplierPaymentAllocations      SupplierPaymentAllocation[]
   supplierOpeningPositions        SupplierOpeningPosition[]
+  migratedPeriodSummaryLines      MigratedPeriodSummaryLine[]
   /// Intelligent Scheme Onboarding — set when an EXISTING_SCHEME_MIGRATION
   /// session links to this property, or once a NEW_SCHEME session's draft
   /// is confirmed in a later phase.
@@ -779,6 +782,7 @@ model FinancialConfiguration {
   supplierInvoices         SupplierInvoice[]
   supplierPayments         SupplierPayment[]
   supplierOpeningPositions SupplierOpeningPosition[]
+  migratedPeriodSummaryLines MigratedPeriodSummaryLine[]
 
   @@index([organisationId])
   @@map("financial_configurations")
@@ -835,6 +839,7 @@ model FinancialFund {
   supplierInvoices         SupplierInvoice[]
   supplierPayments         SupplierPayment[]
   supplierOpeningPositions SupplierOpeningPosition[]
+  migratedPeriodSummaryLines MigratedPeriodSummaryLine[]
 
   @@index([financialConfigurationId])
   @@index([propertyId])
@@ -1253,6 +1258,7 @@ model AccountingAccount {
   supplierInvoicesAsExpenseAccount         SupplierInvoice[]         @relation("SupplierInvoiceExpenseAccount")
   supplierPaymentsAsSourceCashAccount      SupplierPayment[]         @relation("SupplierPaymentSourceCashAccount")
   supplierOpeningPositionsAsExpenseAccount SupplierOpeningPosition[] @relation("SupplierOpeningPositionExpenseAccount")
+  migratedPeriodSummaryLinesAsExpenseAccount MigratedPeriodSummaryLine[] @relation("MigratedPeriodSummaryLineExpenseAccount")
 
   /// Code uniqueness is per property, not global — the same code (e.g.
   /// "150200") may legitimately exist on two different schemes.
@@ -2375,6 +2381,51 @@ model SupplierOpeningPosition {
   @@index([financialConfigurationId])
   @@index([propertyId])
   @@map("supplier_opening_positions")
+}
+
+/// Phase 4B — the pre-cutover current-financial-year activity summary (a
+/// mid-year migration: the period between the scheme's financial-year
+/// start and its migration cutoverDate is carried forward as ONE per-fund
+/// income/expense total, never fabricated transaction-level detail). Gated
+/// by the same FinancialConfiguration/assertMutable freeze as
+/// LotOpeningPosition/SupplierOpeningPosition — editable only pre-ACTIVE,
+/// frozen once activated. See OpeningJournalService.
+/// generateMigratedPeriodSummaryJournal.
+enum MigratedPeriodSummaryLineType {
+  LEVY_INCOME
+  EXPENSE
+}
+
+model MigratedPeriodSummaryLine {
+  id                       String   @id @default(cuid())
+  /// See Property.publicReference's doc comment — same system, "MPSL" prefix.
+  publicReference          String   @unique
+  organisationId           String
+  propertyId               String
+  financialConfigurationId String
+  financialFundId          String
+  lineType                 MigratedPeriodSummaryLineType
+  /// Required when lineType is EXPENSE (the caller picks the account, same
+  /// as SupplierInvoice.expenseAccountId); never set for LEVY_INCOME, which
+  /// resolves PostingRole.LEVY_INCOME instead.
+  expenseAccountId         String?
+  amount                   Decimal  @db.Decimal(12, 2)
+  referenceNote            String?
+  createdByUserId          String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  organisation           Organisation           @relation(fields: [organisationId], references: [id])
+  property               Property               @relation(fields: [propertyId], references: [id])
+  financialConfiguration FinancialConfiguration @relation(fields: [financialConfigurationId], references: [id])
+  fund                   FinancialFund          @relation(fields: [financialFundId], references: [id])
+  expenseAccount         AccountingAccount?     @relation("MigratedPeriodSummaryLineExpenseAccount", fields: [expenseAccountId], references: [id])
+  createdByUser          User?                  @relation("MigratedPeriodSummaryLineCreatedBy", fields: [createdByUserId], references: [id])
+
+  @@index([financialConfigurationId])
+  @@index([propertyId])
+  @@map("migrated_period_summary_lines")
 }
 
 // --- Strata Financial Management: Arrears Management (M16.6, ADR-027) ---
@@ -3604,6 +3655,10 @@ enum ActivityEventType {
   SUPPLIER_PAYMENT_ALLOCATION_REVERSED
   SUPPLIER_OPENING_POSITION_RECORDED
   SUPPLIER_OPENING_JOURNAL_GENERATED
+  // Phase 4B — Financial Onboarding migration posting.
+  MIGRATED_PERIOD_SUMMARY_RECORDED
+  FINANCIAL_MIGRATED_PERIOD_SUMMARY_POSTED
+  SUPPLIER_MIGRATED_INVOICES_BULK_RECORDED
 }
 
 // --- Resident invitations (Slice 2 / M6.5) ---

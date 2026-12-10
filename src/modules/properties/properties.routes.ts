@@ -104,6 +104,7 @@ import {
 } from '../financials/suppliers.controller.js';
 import {
   approveSupplierInvoice,
+  bulkRecordMigratedSupplierInvoices,
   createMigratedSupplierInvoice,
   createSupplierInvoice,
   getSupplierInvoice,
@@ -122,6 +123,11 @@ import {
   generateSupplierOpeningJournal,
   listSupplierOpeningPositions,
 } from '../financials/supplier-opening-positions.controller.js';
+import {
+  bulkSetMigratedPeriodSummaryLines,
+  generateMigratedPeriodSummaryJournal,
+  listMigratedPeriodSummaryLines,
+} from '../financials/migrated-period-summary.controller.js';
 import {
   addCollectionNote,
   cancelReminder,
@@ -820,6 +826,13 @@ propertiesRouter.post(
   requireCapability('financials.approve', fromParam('propertyId')),
   asyncHandler(createMigratedSupplierInvoice),
 );
+// Phase 4B — the "many invoices, one lump GL entry" bulk migration path.
+propertiesRouter.post(
+  '/:propertyId/financials/accounts-payable/invoices/migrated/bulk',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.approve', fromParam('propertyId')),
+  asyncHandler(bulkRecordMigratedSupplierInvoices),
+);
 propertiesRouter.get(
   '/:propertyId/financials/accounts-payable/invoices',
   resolvePropertyReference('propertyId'),
@@ -891,6 +904,26 @@ propertiesRouter.post(
   resolvePropertyReference('propertyId'),
   requireCapability('financials.approve', fromParam('propertyId')),
   asyncHandler(generateSupplierOpeningJournal),
+);
+
+// Phase 4B — Financial Onboarding migration posting (pre-cutover activity summary).
+propertiesRouter.put(
+  '/:propertyId/financials/migrated-period-summary',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.manage', fromParam('propertyId')),
+  asyncHandler(bulkSetMigratedPeriodSummaryLines),
+);
+propertiesRouter.get(
+  '/:propertyId/financials/migrated-period-summary',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.view', fromParam('propertyId')),
+  asyncHandler(listMigratedPeriodSummaryLines),
+);
+propertiesRouter.post(
+  '/:propertyId/financials/migrated-period-summary/opening-journal',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.approve', fromParam('propertyId')),
+  asyncHandler(generateMigratedPeriodSummaryJournal),
 );
 
 // M16.6 — Arrears Management (ADR-027). Summary/register/lot-detail are
