@@ -1,8 +1,10 @@
 import { PropertyType } from '@prisma/client';
 import { z } from 'zod';
 import { env } from '../../config/env.js';
+import { dateOnlySchema } from '../../lib/dateOnly.js';
 import { bulkSetLotsSchema } from '../strata/strata.schemas.js';
 import { generateOpeningJournalSchema } from '../financials/ledger.schemas.js';
+import { addBudgetLineSchema } from '../financials/budgets.schemas.js';
 
 const ONBOARDING_ACCEPTED_CONTENT_TYPES = [
   'application/pdf',
@@ -149,6 +151,28 @@ export const confirmOnboardingPeopleSchema = z.object({
       }),
     )
     .min(1),
+  // Optional — a session with no leased lots submits no tenants at all,
+  // same upsert-and-end-the-rest semantics as owners above but scoped to
+  // role: TENANT (no ownership share; a lease end date instead).
+  tenants: z
+    .array(
+      z.object({
+        email: z
+          .string()
+          .trim()
+          .toLowerCase()
+          .email()
+          .optional()
+          .or(z.literal('').transform(() => undefined)),
+        firstName: z.string().trim().min(1).max(80),
+        lastName: z.string().trim().min(1).max(80),
+        phone: z.string().trim().max(40).optional(),
+        spaceId: z.string().trim().min(1),
+        leaseStartDate: z.coerce.date().optional(),
+        leaseEndDate: z.coerce.date().nullable().optional(),
+      }),
+    )
+    .optional(),
 });
 export type ConfirmOnboardingPeopleInput = z.infer<typeof confirmOnboardingPeopleSchema>;
 
@@ -167,3 +191,43 @@ export const activateOnboardingSessionSchema = z.object({
   lotFundSplits: generateOpeningJournalSchema.shape.lotFundSplits.optional(),
 });
 export type ActivateOnboardingSessionInput = z.infer<typeof activateOnboardingSessionSchema>;
+
+/** Post-activation only. The extracted `budgetLines`/`levyInstallments`
+ * draft from getFinancialDraft has no notion of which line is REVENUE vs
+ * EXPENDITURE, nor which accountId makes a REVENUE line "levy income" (see
+ * getFinancialDraft's own doc comment and LevyService.deriveRegularTotal) —
+ * a human reviewer supplies that mapping here rather than it being guessed.
+ * Reuses addBudgetLineSchema's own per-line shape exactly (never redefined)
+ * so this confirm step can never drift from what FinancialBudgetsService.
+ * addLine actually accepts. The budget is always created with
+ * `source: 'IMPORTED'` — this is always the scheme's own already-approved
+ * pre-WaslProp budget, never one freshly authored inside WaslProp — so
+ * externalApprovalDate is required, matching approveBudgetSchema's own
+ * IMPORTED-only rule. `levySchedule` is optional: a reviewer may confirm
+ * the budget now and raise the regular levy schedule separately later via
+ * the normal Levies feature. */
+const confirmedBudgetLineSchema = addBudgetLineSchema;
+
+const confirmedLevyInstallmentSchema = z.object({
+  dueDate: dateOnlySchema,
+  amount: z.coerce.number().positive(),
+});
+
+export const confirmOnboardingFinancialBudgetSchema = z.object({
+  financialYearStartDate: dateOnlySchema,
+  financialYearEndDate: dateOnlySchema,
+  externalApprovalDate: dateOnlySchema,
+  externalApprovalReference: z.string().trim().max(240).optional(),
+  notes: z.string().trim().max(1000).optional(),
+  budgetLines: z.array(confirmedBudgetLineSchema).min(1),
+  levySchedule: z
+    .object({
+      financialFundId: z.string().min(1),
+      name: z.string().trim().min(1).max(200),
+      installments: z.array(confirmedLevyInstallmentSchema).min(1),
+    })
+    .optional(),
+});
+export type ConfirmOnboardingFinancialBudgetInput = z.infer<
+  typeof confirmOnboardingFinancialBudgetSchema
+>;

@@ -135,6 +135,13 @@ async function getReconciliation(accessToken: string, propertyId: string) {
     .set(authHeader(accessToken));
 }
 
+async function createPeriod(accessToken: string, propertyId: string, startDate: string, endDate: string) {
+  return request(app)
+    .post(`/api/v1/properties/${propertyId}/financials/periods`)
+    .set(authHeader(accessToken))
+    .send({ startDate, endDate });
+}
+
 async function activate(accessToken: string, propertyId: string) {
   return request(app)
     .post(`/api/v1/properties/${propertyId}/financials/activate`)
@@ -187,6 +194,14 @@ async function setUpCleanFinancials(
     propertyId,
     lotSpaceIds.map((spaceId) => ({ spaceId, amountOwing: 0, creditBalance: 0, asOfDate: '2026-10-01' })),
   );
+  // ADR-034 — activation now requires an open accounting period covering
+  // the cutover date; confirms the one Financial Setup suggests (spanning
+  // the financial year above), the real precondition this fixture must
+  // now satisfy to reach a genuinely activate-ready state.
+  const confirmRes = await request(app)
+    .post(`/api/v1/properties/${propertyId}/financials/periods/suggested/confirm`)
+    .set(authHeader(accessToken));
+  expect(confirmRes.status).toBe(201);
 }
 
 describe('M16.1 Strata Financial Management', () => {
@@ -405,6 +420,45 @@ describe('M16.1 Strata Financial Management', () => {
       const res = await addFund(accessToken, property.id, { fundType: 'OTHER', name: 'Too Late Fund' });
       expect(res.status).toBe(409);
     });
+
+    it('design-gap fix: re-submitting a fund\'s exact existing opening balance once ACTIVE is allowed (navigating, not editing), but a genuine change is still rejected', async () => {
+      const { accessToken } = await registerAuOrg();
+      const { property, lots } = await createActiveStrataProperty(accessToken);
+      await setUpCleanFinancials(accessToken, property.id, lots.map((l) => l.spaceId));
+      await activate(accessToken, property.id);
+
+      const summary = await getFinancials(accessToken, property.id);
+      const administrationFund = summary.body.funds.find(
+        (f: { fundType: string }) => f.fundType === 'ADMINISTRATION',
+      );
+
+      const resubmit = await updateFund(accessToken, property.id, administrationFund.id, {
+        openingBalance: { amount: 12450, asOfDate: '2026-10-01' },
+      });
+      expect(resubmit.status).toBe(200);
+
+      const genuineEdit = await updateFund(accessToken, property.id, administrationFund.id, {
+        openingBalance: { amount: 99999, asOfDate: '2026-10-01' },
+      });
+      expect(genuineEdit.status).toBe(409);
+    });
+
+    it("design-gap fix: re-submitting the scheme's exact existing financial year/cutover once ACTIVE is allowed, but a genuine change is still rejected", async () => {
+      const { accessToken } = await registerAuOrg();
+      const { property, lots } = await createActiveStrataProperty(accessToken);
+      await setUpCleanFinancials(accessToken, property.id, lots.map((l) => l.spaceId));
+      await activate(accessToken, property.id);
+
+      const resubmit = await updateYear(accessToken, property.id, {
+        financialYearStartDate: '2026-07-01',
+        financialYearEndDate: '2027-06-30',
+        cutoverDate: '2026-10-01',
+      });
+      expect(resubmit.status).toBe(200);
+
+      const genuineEdit = await updateYear(accessToken, property.id, { cutoverDate: '2026-11-01' });
+      expect(genuineEdit.status).toBe(409);
+    });
   });
 
   describe('lot opening positions', () => {
@@ -503,6 +557,25 @@ describe('M16.1 Strata Financial Management', () => {
       ]);
       expect(res.status).toBe(409);
     });
+
+    it('design-gap fix: re-submitting the exact existing lot positions once ACTIVE is allowed, but a genuine change is still rejected', async () => {
+      const { accessToken } = await registerAuOrg();
+      const { property, lots } = await createActiveStrataProperty(accessToken);
+      await setUpCleanFinancials(accessToken, property.id, lots.map((l) => l.spaceId));
+      await activate(accessToken, property.id);
+
+      const resubmit = await setLotPositions(
+        accessToken,
+        property.id,
+        lots.map((l) => ({ spaceId: l.spaceId, amountOwing: 0, creditBalance: 0, asOfDate: '2026-10-01' })),
+      );
+      expect(resubmit.status).toBe(200);
+
+      const genuineEdit = await setLotPositions(accessToken, property.id, [
+        { spaceId: lots[0].spaceId, amountOwing: 999, asOfDate: '2026-10-01' },
+      ]);
+      expect(genuineEdit.status).toBe(409);
+    });
   });
 
   describe('reconciliation', () => {
@@ -545,6 +618,13 @@ describe('M16.1 Strata Financial Management', () => {
       await addFund(accessToken, property.id, { fundType: 'ADMINISTRATION', openingBalance: { amount: 100, asOfDate: '2026-10-01' } });
       await addFund(accessToken, property.id, { fundType: 'CAPITAL_WORKS', openingBalance: { amount: 100, asOfDate: '2026-10-01' } });
       // Deliberately leave every lot unrecorded.
+      // ADR-034 — the cutover date here is deliberately outside the
+      // financial year, so Financial Setup's own suggested period (which
+      // only ever spans the financial year) wouldn't cover it; open one
+      // directly that covers both, so this test's actual premise (a
+      // cutover-outside-financial-year scheme can still be WARNING-only,
+      // not blocked) is exercised on its own terms.
+      await createPeriod(accessToken, property.id, '2026-07-01', '2026-10-31');
 
       const res = await getReconciliation(accessToken, property.id);
       expect(res.body.errors).toEqual([]);

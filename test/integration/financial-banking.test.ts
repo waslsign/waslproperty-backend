@@ -180,6 +180,14 @@ async function createSchemeReadyForBanking(accessToken: string) {
   const spaceId = lots[0]!.spaceId;
   const space2Id = lots[1]!.spaceId;
 
+  // ADR-034 — reconciliation requires an OPEN accounting period covering
+  // both the cutover date and the financial year start date before
+  // activation; this period (created here rather than via the
+  // suggest/confirm flow, which would span the whole financial year as
+  // one period) already covers both, and leaves the rest of the year free
+  // for this file's own multi-period reconciliation-chain tests to open
+  // real, narrower periods afterward.
+  await createPeriod(accessToken, property.id, '2026-07-01', '2026-12-31');
   const activation = await activateFinancialSetup(accessToken, property.id);
   expect(activation.status).toBe(200);
   const funds = activation.body.funds as Array<{ id: string; fundType: string }>;
@@ -194,8 +202,6 @@ async function createSchemeReadyForBanking(accessToken: string) {
   await upsertPostingProfile(accessToken, property.id, { role: 'LEVY_INCOME', financialFundId: administrationFundId, accountId: income.id });
   await upsertPostingProfile(accessToken, property.id, { role: 'FUND_CASH', financialFundId: administrationFundId, accountId: cash.id });
   await upsertPostingProfile(accessToken, property.id, { role: 'UNAPPLIED_CASH', accountId: unapplied.id });
-
-  await createPeriod(accessToken, property.id, '2026-07-01', '2026-12-31');
 
   const bankAccountRes = await registerBankAccount(accessToken, property.id, {
     accountName: 'Operating Account',

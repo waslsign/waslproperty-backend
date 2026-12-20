@@ -98,6 +98,31 @@ async function activateFinancialSetup(accessToken: string, propertyId: string) {
     .set(authHeader(accessToken));
 }
 
+/** ADR-034 — confirms Financial Setup's suggested accounting period
+ * (spanning the financial year dates startFinancialSetup recorded above),
+ * the now-real precondition for activation/posting. */
+async function confirmSuggestedPeriod(accessToken: string, propertyId: string) {
+  const res = await request(app)
+    .post(`/api/v1/properties/${propertyId}/financials/periods/suggested/confirm`)
+    .set(authHeader(accessToken));
+  expect(res.status).toBe(201);
+  return res.body;
+}
+
+/** Non-asserting variant — for tests exercising the CONFLICT/CLOSED
+ * rejection paths, where a non-201 response is the thing under test. */
+async function confirmSuggestedPeriodRaw(accessToken: string, propertyId: string) {
+  return request(app)
+    .post(`/api/v1/properties/${propertyId}/financials/periods/suggested/confirm`)
+    .set(authHeader(accessToken));
+}
+
+async function getSuggestedPeriod(accessToken: string, propertyId: string) {
+  return request(app)
+    .get(`/api/v1/properties/${propertyId}/financials/periods/suggested`)
+    .set(authHeader(accessToken));
+}
+
 /** Drives a property through strata + financial onboarding to ACTIVE
  * financial management with zero opening lot balances — the baseline every
  * ledger-posting test needs. */
@@ -123,6 +148,7 @@ async function createActiveFinancialProperty(accessToken: string, lotOwing = 0, 
       asOfDate: '2026-10-01',
     })),
   );
+  await confirmSuggestedPeriod(accessToken, property.id);
   const activation = await activateFinancialSetup(accessToken, property.id);
   expect(activation.status).toBe(200);
   const funds = activation.body.funds as Array<{ id: string; fundType: string }>;
@@ -148,6 +174,36 @@ async function createPeriod(accessToken: string, propertyId: string, startDate: 
     .post(`/api/v1/properties/${propertyId}/financials/periods`)
     .set(authHeader(accessToken))
     .send({ startDate, endDate });
+}
+
+/** ADR-034 — createActiveFinancialProperty now confirms its own covering
+ * accounting period as part of activation, so a test that just needs a
+ * real, already-open period's id (to close/reopen it, or to assert on
+ * cross-org/permission access) fetches the one that already exists
+ * rather than trying to open a second, overlapping one. */
+async function getFirstPeriod(accessToken: string, propertyId: string) {
+  const res = await request(app)
+    .get(`/api/v1/properties/${propertyId}/financials/periods`)
+    .set(authHeader(accessToken));
+  expect(res.status).toBe(200);
+  return res.body.items[0];
+}
+
+/** A property with financial setup started but no funds/lot positions/
+ * activation — used only by the handful of tests below that exercise
+ * accounting-period CRUD/concurrency in isolation, which need a genuinely
+ * empty period calendar to create their own periods against (unlike
+ * createActiveFinancialProperty, which now confirms one automatically as
+ * part of activation). */
+async function createPropertyWithFinancialSetupOnly(accessToken: string) {
+  const property = await createProperty(accessToken);
+  await enableStrata(accessToken, property.id);
+  await setLots(accessToken, property.id, [
+    { kind: 'new', name: 'Lot 1', code: 'L1', unitsOfEntitlement: 100 },
+  ]);
+  await completeStrataSetup(accessToken, property.id);
+  await startFinancialSetup(accessToken, property.id);
+  return property;
 }
 
 async function closePeriod(accessToken: string, propertyId: string, periodId: string) {
@@ -259,9 +315,8 @@ async function setupBasicLedger(accessToken: string, property: { id: string }) {
     name: 'Fees Income',
     classification: 'INCOME',
   });
-  const periodRes = await createPeriod(accessToken, property.id, '2026-10-01', '2026-12-31');
-  expect(periodRes.status).toBe(201);
-  return { cash, income, period: periodRes.body };
+  const period = await getFirstPeriod(accessToken, property.id);
+  return { cash, income, period };
 }
 
 describe('M16.2.2 General Ledger & Posting Engine', () => {
@@ -277,7 +332,7 @@ describe('M16.2.2 General Ledger & Posting Engine', () => {
   describe('accounting periods', () => {
     it('opens a period and rejects an overlapping one', async () => {
       const { accessToken } = await registerAuOrg();
-      const { property } = await createActiveFinancialProperty(accessToken);
+      const property = await createPropertyWithFinancialSetupOnly(accessToken);
 
       const first = await createPeriod(accessToken, property.id, '2026-07-01', '2026-12-31');
       expect(first.status).toBe(201);
@@ -291,7 +346,7 @@ describe('M16.2.2 General Ledger & Posting Engine', () => {
 
     it('close/reopen is idempotent-for-close and requires a reason to reopen', async () => {
       const { accessToken } = await registerAuOrg();
-      const { property } = await createActiveFinancialProperty(accessToken);
+      const property = await createPropertyWithFinancialSetupOnly(accessToken);
       const period = (await createPeriod(accessToken, property.id, '2026-07-01', '2026-12-31')).body;
 
       const closed = await closePeriod(accessToken, property.id, period.id);
@@ -309,6 +364,120 @@ describe('M16.2.2 General Ledger & Posting Engine', () => {
       const reopened = await reopenPeriod(accessToken, property.id, period.id, 'Correcting an entry');
       expect(reopened.status).toBe(200);
       expect(reopened.body.status).toBe('OPEN');
+    });
+  });
+
+  describe('ADR-034 — suggested accounting period (suggest + confirm)', () => {
+    it('suggests MISSING for a brand-new scheme, confirms it, then is idempotent (OPEN) on repeat', async () => {
+      const { accessToken } = await registerAuOrg();
+      const property = await createPropertyWithFinancialSetupOnly(accessToken);
+
+      const suggestion1 = await getSuggestedPeriod(accessToken, property.id);
+      expect(suggestion1.status).toBe(200);
+      expect(suggestion1.body.status).toBe('MISSING');
+      expect(suggestion1.body.startDate).toBe('2026-07-01');
+      expect(suggestion1.body.endDate).toBe('2027-06-30');
+
+      const confirmed = await confirmSuggestedPeriod(accessToken, property.id);
+      const periodId = confirmed.id;
+
+      const suggestion2 = await getSuggestedPeriod(accessToken, property.id);
+      expect(suggestion2.body.status).toBe('OPEN');
+      expect(suggestion2.body.existingPeriodId).toBe(periodId);
+
+      // Idempotent — confirming again returns the same period, no duplicate.
+      const confirmedAgain = await confirmSuggestedPeriod(accessToken, property.id);
+      expect(confirmedAgain.id).toBe(periodId);
+
+      const count = await testPrisma.accountingPeriod.count({ where: { propertyId: property.id } });
+      expect(count).toBe(1);
+    });
+
+    it('reports NOT_ENOUGH_INFO before the financial year is recorded', async () => {
+      const { accessToken } = await registerAuOrg();
+      const property = await createProperty(accessToken);
+      await enableStrata(accessToken, property.id);
+      await setLots(accessToken, property.id, [{ kind: 'new', name: 'Lot 1', code: 'L1', unitsOfEntitlement: 100 }]);
+      await completeStrataSetup(accessToken, property.id);
+      // Start financial setup WITHOUT any dates — the real "not enough
+      // info yet" case, distinct from "setup never started at all".
+      const res = await request(app)
+        .post(`/api/v1/properties/${property.id}/financials`)
+        .set(authHeader(accessToken))
+        .send({});
+      expect(res.status).toBe(200);
+
+      const suggestion = await getSuggestedPeriod(accessToken, property.id);
+      expect(suggestion.body.status).toBe('NOT_ENOUGH_INFO');
+      expect(suggestion.body.startDate).toBeNull();
+
+      const confirmBlocked = await confirmSuggestedPeriodRaw(accessToken, property.id);
+      expect(confirmBlocked.status).toBe(409);
+    });
+
+    it('flags CONFLICT for an overlapping-but-not-matching existing period, and confirm rejects it without creating a duplicate', async () => {
+      const { accessToken } = await registerAuOrg();
+      const property = await createPropertyWithFinancialSetupOnly(accessToken);
+      // Overlaps the suggested [2026-07-01, 2027-06-30] range without
+      // matching it exactly — e.g. an org managing its own, differently
+      // shaped period calendar.
+      await createPeriod(accessToken, property.id, '2026-09-01', '2026-12-31');
+
+      const suggestion = await getSuggestedPeriod(accessToken, property.id);
+      expect(suggestion.body.status).toBe('CONFLICT');
+      expect(suggestion.body.conflictDetail).toMatch(/overlaps/i);
+
+      const confirmBlocked = await confirmSuggestedPeriodRaw(accessToken, property.id);
+      expect(confirmBlocked.status).toBe(409);
+
+      const count = await testPrisma.accountingPeriod.count({ where: { propertyId: property.id } });
+      expect(count).toBe(1);
+    });
+
+    it('flags CLOSED for an exact-match period that is closed, and never auto-reopens it', async () => {
+      const { accessToken } = await registerAuOrg();
+      const property = await createPropertyWithFinancialSetupOnly(accessToken);
+      const period = (await createPeriod(accessToken, property.id, '2026-07-01', '2027-06-30')).body;
+      await closePeriod(accessToken, property.id, period.id);
+
+      const suggestion = await getSuggestedPeriod(accessToken, property.id);
+      expect(suggestion.body.status).toBe('CLOSED');
+
+      const confirmBlocked = await confirmSuggestedPeriodRaw(accessToken, property.id);
+      expect(confirmBlocked.status).toBe(409);
+
+      const refetched = await testPrisma.accountingPeriod.findUniqueOrThrow({ where: { id: period.id } });
+      expect(refetched.status).toBe('CLOSED');
+    });
+
+    it('reuses an existing exact-match OPEN period created directly via the periods endpoint (an org managing multiple financial years/periods itself)', async () => {
+      const { accessToken } = await registerAuOrg();
+      const property = await createPropertyWithFinancialSetupOnly(accessToken);
+      await createPeriod(accessToken, property.id, '2026-07-01', '2027-06-30');
+
+      const suggestion = await getSuggestedPeriod(accessToken, property.id);
+      expect(suggestion.body.status).toBe('OPEN');
+
+      const confirmed = await confirmSuggestedPeriod(accessToken, property.id);
+      const count = await testPrisma.accountingPeriod.count({ where: { propertyId: property.id } });
+      expect(count).toBe(1);
+      void confirmed;
+    });
+
+    it('two truly concurrent confirm calls resolve to exactly one period, never a duplicate', async () => {
+      const { accessToken } = await registerAuOrg();
+      const property = await createPropertyWithFinancialSetupOnly(accessToken);
+
+      const [a, b] = await Promise.all([
+        confirmSuggestedPeriodRaw(accessToken, property.id),
+        confirmSuggestedPeriodRaw(accessToken, property.id),
+      ]);
+      expect(a.status).toBe(201);
+      expect(b.status).toBe(201);
+      expect(a.body.id).toBe(b.body.id);
+
+      const count = await testPrisma.accountingPeriod.count({ where: { propertyId: property.id } });
+      expect(count).toBe(1);
     });
   });
 
@@ -481,7 +650,6 @@ describe('M16.2.2 General Ledger & Posting Engine', () => {
         name: 'Unapplied Owner Cash',
         classification: 'LIABILITY',
       });
-      await createPeriod(accessToken, property.id, '2026-10-01', '2026-12-31');
 
       const correction = {
         effectiveDate: '2026-10-21',
@@ -819,8 +987,6 @@ describe('M16.2.2 General Ledger & Posting Engine', () => {
         accountId: equity.id,
       });
 
-      await createPeriod(accessToken, propertyId, '2026-07-01', '2026-12-31');
-
       return { cash, receivable, unapplied, equity };
     }
 
@@ -863,6 +1029,73 @@ describe('M16.2.2 General Ledger & Posting Engine', () => {
       // cash offset (400 debit) = -1600 net credit.
       expect(equityRow.netBalance).toBe('-1600.00');
       void cash;
+    });
+
+    it('ADR-033 — a negative fund opening balance (overdrawn at cutover) posts credit cash / debit equity, never a negative debit', async () => {
+      const { accessToken } = await registerAuOrg();
+      const property = await createProperty(accessToken);
+      await enableStrata(accessToken, property.id);
+      const summary = await setLots(accessToken, property.id, [
+        { kind: 'new', name: 'Lot 1', code: 'L1', unitsOfEntitlement: 50 },
+        { kind: 'new', name: 'Lot 2', code: 'L2', unitsOfEntitlement: 50 },
+      ]);
+      await completeStrataSetup(accessToken, property.id);
+      await startFinancialSetup(accessToken, property.id);
+      const afterAdministration = await addFund(accessToken, property.id, 'ADMINISTRATION');
+      const administrationFundId = (
+        afterAdministration.funds as Array<{ id: string; fundType: string }>
+      ).find((f) => f.fundType === 'ADMINISTRATION')!.id;
+      await addFund(accessToken, property.id, 'CAPITAL_WORKS');
+
+      const updateRes = await request(app)
+        .patch(`/api/v1/properties/${property.id}/financials/funds/${administrationFundId}`)
+        .set(authHeader(accessToken))
+        .send({ openingBalance: { amount: -7029.5, asOfDate: '2026-10-01', referenceNote: 'Overdrawn at migration' } });
+      expect(updateRes.status).toBe(200);
+      const updatedFund = (updateRes.body.funds as Array<{ id: string; openingBalance: { amount: string } }>).find(
+        (f) => f.id === administrationFundId,
+      )!;
+      expect(updatedFund.openingBalance.amount).toBe('-7029.5');
+
+      const reconciliation = await request(app)
+        .get(`/api/v1/properties/${property.id}/financials/reconciliation`)
+        .set(authHeader(accessToken));
+      expect(reconciliation.status).toBe(200);
+      expect(
+        reconciliation.body.errors.some((e: { code: string }) => e.code === 'NEGATIVE_FUND_BALANCE'),
+      ).toBe(false);
+
+      const lots = summary.lots as Array<{ spaceId: string; code: string }>;
+      await setLotPositions(
+        accessToken,
+        property.id,
+        lots.map((l) => ({ spaceId: l.spaceId, amountOwing: 0, creditBalance: 0, asOfDate: '2026-10-01' })),
+      );
+      await confirmSuggestedPeriod(accessToken, property.id);
+      const activation = await activateFinancialSetup(accessToken, property.id);
+      expect(activation.status).toBe(200);
+
+      const { cash, equity } = await setupOpeningProfile(accessToken, property.id, administrationFundId);
+
+      const res = await generateOpeningJournal(accessToken, property.id, { lotFundSplits: [] });
+      expect(res.status).toBe(201);
+
+      const trialBalance = await getTrialBalance(accessToken, property.id);
+      const cashRow = trialBalance.body.items.find((r: { accountId: string }) => r.accountId === cash.id);
+      // Overdrawn fund: cash account nets credit (negative net, since ASSET
+      // is debit-normal), never a negative number sitting in the debit
+      // column itself.
+      expect(cashRow.netBalance).toBe('-7029.50');
+      const equityRow = trialBalance.body.items.find((r: { accountId: string }) => r.accountId === equity.id);
+      // Equity is debited (reduced) by the same amount — EQUITY is
+      // credit-normal, so a debit shows as a positive net here.
+      expect(equityRow.netBalance).toBe('7029.50');
+
+      const journal = res.body.items[0];
+      for (const line of journal.lines) {
+        expect(Number(line.debit)).toBeGreaterThanOrEqual(0);
+        expect(Number(line.credit)).toBeGreaterThanOrEqual(0);
+      }
     });
 
     it('retrying generation after success is a no-op — no duplicate opening journal', async () => {
@@ -937,7 +1170,12 @@ describe('M16.2.2 General Ledger & Posting Engine', () => {
         100,
         0,
       );
-      await createPeriod(accessToken, property.id, '2026-07-01', '2026-12-31');
+      // ADR-034 — startSetup/addFund now auto-provision a Chart of
+      // Accounts and posting profile, so a freshly-activated property no
+      // longer arrives here unconfigured. Delete the auto-provisioned
+      // rules to restore this test's actual premise: the real
+      // not-configured case still blocks generation.
+      await testPrisma.postingProfileRule.deleteMany({ where: { propertyId: property.id } });
 
       const res = await generateOpeningJournal(accessToken, property.id, {
         lotFundSplits: lots.map((l) => ({
@@ -1027,6 +1265,12 @@ describe('M16.2.2 General Ledger & Posting Engine', () => {
         .set(authHeader(accessToken));
       expect(deactivated.status).toBe(200);
 
+      // ADR-034 — startSetup/addFund already auto-provisioned this
+      // property's own posting profile (including a real FUND_CASH rule
+      // for this same fund); this attempt must leave that count
+      // unchanged, not merely "still zero".
+      const before = await testPrisma.postingProfileRule.count({ where: { propertyId: property.id } });
+
       const res = await upsertPostingProfileRaw(accessToken, property.id, {
         role: 'FUND_CASH',
         financialFundId: administrationFundId,
@@ -1034,8 +1278,8 @@ describe('M16.2.2 General Ledger & Posting Engine', () => {
       });
       expect(res.status).toBe(409);
 
-      const rules = await testPrisma.postingProfileRule.findMany({ where: { propertyId: property.id } });
-      expect(rules).toHaveLength(0);
+      const after = await testPrisma.postingProfileRule.count({ where: { propertyId: property.id } });
+      expect(after).toBe(before);
     });
 
     it('rejects configuring an account that belongs to a different property', async () => {
@@ -1078,7 +1322,7 @@ describe('M16.2.2 General Ledger & Posting Engine', () => {
   describe('accounting periods — concurrency (closure verification)', () => {
     it('two truly concurrent requests to open overlapping periods resolve to exactly one period', async () => {
       const { accessToken } = await registerAuOrg();
-      const { property } = await createActiveFinancialProperty(accessToken);
+      const property = await createPropertyWithFinancialSetupOnly(accessToken);
 
       const [a, b] = await Promise.all([
         createPeriod(accessToken, property.id, '2026-07-01', '2026-12-31'),
@@ -1102,7 +1346,7 @@ describe('M16.2.2 General Ledger & Posting Engine', () => {
         name: 'Cash at Bank',
         classification: 'ASSET',
       });
-      const period = (await createPeriod(ownerToken, property.id, '2026-07-01', '2026-12-31')).body;
+      const period = await getFirstPeriod(ownerToken, property.id);
 
       const { accessToken: otherOrgToken } = await registerAuOrg();
 
@@ -1143,7 +1387,7 @@ describe('M16.2.2 General Ledger & Posting Engine', () => {
         name: 'Cash at Bank',
         classification: 'ASSET',
       });
-      const period = (await createPeriod(ownerToken, property.id, '2026-07-01', '2026-12-31')).body;
+      const period = await getFirstPeriod(ownerToken, property.id);
 
       // PROPERTY_MANAGER holds financials.view by default but not
       // financials.manage/financials.approve — grant financials.manage

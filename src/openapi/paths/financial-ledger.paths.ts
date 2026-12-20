@@ -20,6 +20,7 @@ import {
   journalEntrySchema,
   postingProfileRuleListSchema,
   postingProfileRuleSchema,
+  suggestedAccountingPeriodSchema,
   trialBalanceListSchema,
 } from '../components/entities.schemas.js';
 import { registry, SECURITY_CUSTOMER } from '../registry.js';
@@ -52,6 +53,50 @@ registry.registerPath({
     401: commonErrors[401],
     403: commonErrors[403],
     404: commonErrors[404],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/properties/{propertyId}/financials/periods/suggested',
+  operationId: 'getSuggestedAccountingPeriod',
+  tags: [TAG],
+  summary: 'Computes the one accounting period Financial Setup’s financial year implies.',
+  description:
+    'Requires `financials.manage`. Narrowly scoped to the financial year already entered in ' +
+    'Financial Setup — not freeform period management. `NOT_ENOUGH_INFO` when the financial ' +
+    'year isn’t fully recorded yet; `MISSING` when confirming would open a new period; `OPEN`/' +
+    '`CLOSED` when an exact-match period already exists; `CONFLICT` when an existing period ' +
+    'overlaps the range without matching it exactly.',
+  security: SECURITY_CUSTOMER,
+  request: { params: propertyIdPathParam },
+  responses: {
+    200: jsonContent(suggestedAccountingPeriodSchema, 'Suggestion.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/properties/{propertyId}/financials/periods/suggested/confirm',
+  operationId: 'confirmSuggestedAccountingPeriod',
+  tags: [TAG],
+  summary: 'Confirms and opens the suggested accounting period.',
+  description:
+    'Requires `financials.manage`. Reviewer-triggered — never called automatically by posting ' +
+    'or activation. Idempotent: an exact-match period that’s already open is returned as-is, so ' +
+    'confirming twice is always safe. Rejected (409) if the financial year isn’t fully recorded, ' +
+    'if the matching period is closed, or if an existing period conflicts without matching exactly.',
+  security: SECURITY_CUSTOMER,
+  request: { params: propertyIdPathParam },
+  responses: {
+    201: jsonContent(accountingPeriodSchema, 'Period confirmed open.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
   },
 });
 

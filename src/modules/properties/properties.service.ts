@@ -173,7 +173,10 @@ export class PropertiesService {
       this.prisma.propertyMembership.findMany({
         where: {
           propertyId,
-          role: { in: ['TENANT', 'RESIDENT'] },
+          // Matches lib/occupancy.ts's own OWNER/TENANT/RESIDENT definition
+          // of occupied — an owner living in their own lot occupies it
+          // just as much as a tenant does.
+          role: { in: ['TENANT', 'RESIDENT', 'OWNER'] },
           status: 'ACTIVE',
           spaceId: { not: null },
         },

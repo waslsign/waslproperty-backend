@@ -4,12 +4,15 @@ import { dateOnlySchema } from '../../lib/dateOnly.js';
 /** An opening balance's own fields — shared verbatim across fund creation
  * and fund update (see fundOpeningBalanceInputSchema below), and matching
  * the Section 6.5 requirements: amount, as-of/cutover date, currency,
- * optional reference/note. Money is validated as a non-negative JS number
- * at this boundary (z.coerce.number(), the same pattern already used for
- * ContractorQuote.amount/WorkOrderVariation.amountDelta), then persisted
- * as Prisma.Decimal — never a raw float carried through any arithmetic. */
+ * optional reference/note. Unlike most money fields in this codebase, a
+ * fund's opening balance is a signed real-world figure — a fund genuinely
+ * can be in deficit (overdrawn) at cutover (ADR-033) — so this is a plain
+ * coerced number, never `.nonnegative()`. OpeningJournalService.generate()
+ * posts the sign correctly (crediting cash / debiting equity when
+ * negative), so a negative amount here is never passed through to the
+ * ledger as a negative debit/credit. */
 const fundOpeningBalanceInputSchema = z.object({
-  amount: z.coerce.number().nonnegative(),
+  amount: z.coerce.number(),
   asOfDate: dateOnlySchema,
   referenceNote: z.string().trim().max(240).optional(),
 });

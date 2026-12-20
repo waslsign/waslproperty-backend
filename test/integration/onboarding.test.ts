@@ -243,6 +243,39 @@ describe('onboarding sessions', () => {
       .set(authHeader(owner.accessToken));
     expect(cancelAgainRes.status).toBe(409);
   });
+
+  it('re-submitting the exact same getting-started values is allowed even once the session is no longer editable (navigating forward, not editing)', async () => {
+    const owner = await registerTestUser(app, {});
+    const session = await createSession(owner.accessToken, { type: 'NEW_SCHEME' });
+
+    const firstSave = await request(app)
+      .patch(`/api/v1/onboarding-sessions/${session.body.id}/getting-started`)
+      .set(authHeader(owner.accessToken))
+      .send({ stateJurisdiction: 'NSW', schemeType: 'RESIDENTIAL' });
+    expect(firstSave.status).toBe(200);
+
+    const cancelRes = await request(app)
+      .post(`/api/v1/onboarding-sessions/${session.body.id}/cancel`)
+      .set(authHeader(owner.accessToken));
+    expect(cancelRes.status).toBe(200);
+
+    // Same wizard step, same values — this is the "just clicked Continue
+    // again while navigating" case, never a real edit attempt.
+    const resubmit = await request(app)
+      .patch(`/api/v1/onboarding-sessions/${session.body.id}/getting-started`)
+      .set(authHeader(owner.accessToken))
+      .send({ stateJurisdiction: 'NSW', schemeType: 'RESIDENTIAL' });
+    expect(resubmit.status).toBe(200);
+    expect(resubmit.body.stateJurisdiction).toBe('NSW');
+
+    // A genuine change is still rejected — the status gate still protects
+    // against a real edit, only identical resubmission is let through.
+    const genuineEdit = await request(app)
+      .patch(`/api/v1/onboarding-sessions/${session.body.id}/getting-started`)
+      .set(authHeader(owner.accessToken))
+      .send({ stateJurisdiction: 'VIC' });
+    expect(genuineEdit.status).toBe(409);
+  });
 });
 
 describe('onboarding documents — upload, duplicate detection, isolation', () => {

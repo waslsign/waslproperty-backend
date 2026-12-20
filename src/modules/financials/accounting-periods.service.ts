@@ -9,6 +9,27 @@ import type {
   ReopenAccountingPeriodInput,
 } from './accounting-periods.schemas.js';
 
+export interface SuggestedAccountingPeriodView {
+  /** Null only when the scheme's financial year isn't fully known yet
+   * (Financial Setup hasn't recorded both dates) — nothing to suggest. */
+  startDate: string | null;
+  endDate: string | null;
+  /**
+   * NOT_ENOUGH_INFO — financial year start/end not both recorded yet.
+   * MISSING — no period covers this range; confirming will open one.
+   * OPEN — an exact-match period already exists and is open; nothing to do.
+   * CLOSED — an exact-match period exists but is closed; never
+   *   auto-reopened — a human must use the real reopen action, with its
+   *   required reason, if that's genuinely intended.
+   * CONFLICT — an existing period overlaps this range without matching it
+   *   exactly (e.g. a finer-grained monthly calendar, or a mismatched
+   *   migration) — flagged for the reviewer, never silently resolved.
+   */
+  status: 'NOT_ENOUGH_INFO' | 'MISSING' | 'OPEN' | 'CLOSED' | 'CONFLICT';
+  existingPeriodId: string | null;
+  conflictDetail: string | null;
+}
+
 export interface AccountingPeriodView {
   id: string;
   publicReference: string;
@@ -105,52 +126,199 @@ export class AccountingPeriodsService {
     return this.prisma.$transaction(async (tx) => {
       const configuration = await this.getConfiguration(tx, propertyId);
       await tx.$queryRaw`SELECT id FROM "financial_configurations" WHERE id = ${configuration.id} FOR UPDATE`;
+      return this.createInTransaction(tx, organisationId, actorUserId, propertyId, configuration.id, input);
+    });
+  }
 
-      const start = parseDateOnly(input.startDate);
-      const end = parseDateOnly(input.endDate);
-      if (end.getTime() <= start.getTime()) {
-        throw new ValidationError('endDate must be after startDate.');
+  /** The actual creation logic, factored out of create() so
+   * confirmSuggested() can reuse it (same overlap validation, same
+   * activity record) inside its OWN already-locked transaction — calling
+   * create() itself would open a second, independent transaction rather
+   * than genuinely joining the first. Callers are responsible for having
+   * already taken the FinancialConfiguration row lock. */
+  private async createInTransaction(
+    tx: Prisma.TransactionClient,
+    organisationId: string,
+    actorUserId: string,
+    propertyId: string,
+    financialConfigurationId: string,
+    input: CreateAccountingPeriodInput,
+  ): Promise<AccountingPeriodView> {
+    const start = parseDateOnly(input.startDate);
+    const end = parseDateOnly(input.endDate);
+    if (end.getTime() <= start.getTime()) {
+      throw new ValidationError('endDate must be after startDate.');
+    }
+
+    const existing = await tx.accountingPeriod.findMany({
+      where: { propertyId },
+      select: { startDate: true, endDate: true },
+    });
+    for (const period of existing) {
+      const overlaps =
+        start.getTime() <= period.endDate.getTime() && period.startDate.getTime() <= end.getTime();
+      if (overlaps) {
+        throw new ConflictError(
+          `This period overlaps with an existing accounting period (${formatDateOnly(period.startDate)} – ${formatDateOnly(period.endDate)}).`,
+        );
+      }
+    }
+
+    const period = await withPublicReference('PER', (publicReference) =>
+      tx.accountingPeriod.create({
+        data: {
+          publicReference,
+          organisationId,
+          propertyId,
+          financialConfigurationId,
+          startDate: start,
+          endDate: end,
+        },
+      }),
+    );
+
+    await recordActivity(tx, {
+      organisationId,
+      propertyId,
+      actorUserId,
+      eventType: 'FINANCIAL_PERIOD_OPENED',
+      entityType: 'AccountingPeriod',
+      entityId: period.id,
+      title: `Accounting period opened: ${formatDateOnly(start)} – ${formatDateOnly(end)}`,
+    });
+
+    return toView(period);
+  }
+
+  /**
+   * Computes the one accounting period Financial Setup should suggest —
+   * spanning the scheme's own financial year (financialYearStartDate–
+   * financialYearEndDate, never a guessed or default calendar), which by
+   * construction covers both the migration cutover date and the fund-
+   * opening-equity date (both always fall within the financial year).
+   * Pure read — never creates or modifies anything.
+   */
+  async suggestForFinancialYear(
+    organisationId: string,
+    propertyId: string,
+  ): Promise<SuggestedAccountingPeriodView> {
+    await this.getOwnedProperty(organisationId, propertyId);
+    const configuration = await this.getConfiguration(this.prisma, propertyId);
+
+    if (!configuration.financialYearStartDate || !configuration.financialYearEndDate) {
+      return { startDate: null, endDate: null, status: 'NOT_ENOUGH_INFO', existingPeriodId: null, conflictDetail: null };
+    }
+
+    return this.computeSuggestion(
+      propertyId,
+      configuration.financialYearStartDate,
+      configuration.financialYearEndDate,
+    );
+  }
+
+  private async computeSuggestion(
+    propertyId: string,
+    start: Date,
+    end: Date,
+  ): Promise<SuggestedAccountingPeriodView> {
+    const startDate = formatDateOnly(start);
+    const endDate = formatDateOnly(end);
+
+    const existing = await this.prisma.accountingPeriod.findMany({
+      where: { propertyId },
+      select: { id: true, startDate: true, endDate: true, status: true },
+    });
+
+    const exact = existing.find(
+      (p) => p.startDate.getTime() === start.getTime() && p.endDate.getTime() === end.getTime(),
+    );
+    if (exact) {
+      return {
+        startDate,
+        endDate,
+        status: exact.status === 'CLOSED' ? 'CLOSED' : 'OPEN',
+        existingPeriodId: exact.id,
+        conflictDetail: null,
+      };
+    }
+
+    const overlapping = existing.find(
+      (p) => start.getTime() <= p.endDate.getTime() && p.startDate.getTime() <= end.getTime(),
+    );
+    if (overlapping) {
+      return {
+        startDate,
+        endDate,
+        status: 'CONFLICT',
+        existingPeriodId: overlapping.id,
+        conflictDetail:
+          `An existing accounting period (${formatDateOnly(overlapping.startDate)} – ` +
+          `${formatDateOnly(overlapping.endDate)}) overlaps this range without matching it exactly — ` +
+          'resolve manually (adjust or remove it) before activating.',
+      };
+    }
+
+    return { startDate, endDate, status: 'MISSING', existingPeriodId: null, conflictDetail: null };
+  }
+
+  /**
+   * Reviewer-triggered confirmation of the suggested period (never called
+   * automatically by posting or activation — see this file's own ADR-034
+   * doc comment history for why an earlier, eager version of this broke
+   * the core ledger test suite). Idempotent: an exact-match period that's
+   * already OPEN is returned as-is, so confirming twice (or resuming
+   * onboarding) is always safe. CLOSED or CONFLICT are never silently
+   * resolved — confirming then is rejected, directing the reviewer to the
+   * real reopen action (with its required reason) or to adjust the
+   * conflicting period directly instead.
+   */
+  async confirmSuggested(
+    organisationId: string,
+    actorUserId: string,
+    propertyId: string,
+  ): Promise<AccountingPeriodView> {
+    await this.getOwnedProperty(organisationId, propertyId);
+
+    return this.prisma.$transaction(async (tx) => {
+      const configuration = await this.getConfiguration(tx, propertyId);
+      await tx.$queryRaw`SELECT id FROM "financial_configurations" WHERE id = ${configuration.id} FOR UPDATE`;
+
+      if (!configuration.financialYearStartDate || !configuration.financialYearEndDate) {
+        throw new ConflictError(
+          'Record the scheme’s financial year start and end dates before confirming its accounting period.',
+        );
       }
 
-      const existing = await tx.accountingPeriod.findMany({
-        where: { propertyId },
-        select: { startDate: true, endDate: true },
-      });
-      for (const period of existing) {
-        const overlaps =
-          start.getTime() <= period.endDate.getTime() &&
-          period.startDate.getTime() <= end.getTime();
-        if (overlaps) {
-          throw new ConflictError(
-            `This period overlaps with an existing accounting period (${formatDateOnly(period.startDate)} – ${formatDateOnly(period.endDate)}).`,
-          );
-        }
-      }
-
-      const period = await withPublicReference('PER', (publicReference) =>
-        tx.accountingPeriod.create({
-          data: {
-            publicReference,
-            organisationId,
-            propertyId,
-            financialConfigurationId: configuration.id,
-            startDate: start,
-            endDate: end,
-          },
-        }),
+      const suggestion = await this.computeSuggestion(
+        propertyId,
+        configuration.financialYearStartDate,
+        configuration.financialYearEndDate,
       );
 
-      await recordActivity(tx, {
-        organisationId,
-        propertyId,
-        actorUserId,
-        eventType: 'FINANCIAL_PERIOD_OPENED',
-        entityType: 'AccountingPeriod',
-        entityId: period.id,
-        title: `Accounting period opened: ${formatDateOnly(start)} – ${formatDateOnly(end)}`,
-      });
+      if (suggestion.status === 'OPEN' && suggestion.existingPeriodId) {
+        const period = await tx.accountingPeriod.findUniqueOrThrow({
+          where: { id: suggestion.existingPeriodId },
+        });
+        return toView(period);
+      }
+      if (suggestion.status === 'CLOSED') {
+        throw new ConflictError(
+          'The matching accounting period already exists but is closed — reopen it explicitly ' +
+            '(with a reason) if that is genuinely intended, rather than confirming this suggestion.',
+        );
+      }
+      if (suggestion.status === 'CONFLICT') {
+        throw new ConflictError(
+          suggestion.conflictDetail ?? 'This suggested period conflicts with an existing one.',
+        );
+      }
 
-      return toView(period);
+      // MISSING — safe to open, reusing create()'s own overlap check and
+      // activity record inside this transaction's existing row lock.
+      return this.createInTransaction(tx, organisationId, actorUserId, propertyId, configuration.id, {
+        startDate: suggestion.startDate as string,
+        endDate: suggestion.endDate as string,
+      });
     });
   }
 

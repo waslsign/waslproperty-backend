@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import {
   activateOnboardingSessionSchema,
+  confirmOnboardingFinancialBudgetSchema,
   confirmOnboardingPeopleSchema,
   confirmOnboardingSchemeSchema,
   correctExtractedFieldSchema,
@@ -551,9 +552,10 @@ registry.registerPath({
   operationId: 'getOnboardingPeopleDraft',
   tags: [TAG_PHASE3],
   summary:
-    'Owners extracted from the Strata/Lot Roll, resolved against the confirmed lots, plus the ' +
-    "session's already-assigned strata manager/financial reviewer. Requires the scheme to " +
-    'already be confirmed (propertyId set).',
+    'Owners and tenants extracted from the Strata/Lot Roll, resolved against the confirmed lots, ' +
+    "plus the session's already-assigned strata manager/financial reviewer. A tenant is only " +
+    "surfaced when the roll's own tenant columns name one for that lot — never inferred from an " +
+    'occupancy-type column alone. Requires the scheme to already be confirmed (propertyId set).',
   security: SECURITY_CUSTOMER,
   request: { params: sessionIdPathParam },
   responses: {
@@ -561,6 +563,8 @@ registry.registerPath({
       z.object({
         owners: z.array(z.unknown()),
         existingOwners: z.array(z.unknown()),
+        tenants: z.array(z.unknown()),
+        existingTenants: z.array(z.unknown()),
         assignedStrataManager: z.unknown().nullable(),
         assignedFinancialReviewer: z.unknown().nullable(),
       }),
@@ -574,6 +578,121 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: 'get',
+  path: '/onboarding-sessions/{id}/financial-draft',
+  operationId: 'getOnboardingFinancialDraft',
+  tags: [TAG_PHASE3],
+  summary:
+    'Financial year/cutover dates, fund opening balances, lot opening positions, and supplier ' +
+    'opening balances extracted from the uploaded financial documents (Approved Budget/Levy ' +
+    'Schedule, Fund Balance Statement, Levy & Arrears Report, Creditors & Aged Payables) — used ' +
+    'only to pre-fill the Financial Setup step\'s empty fields, never to override a value already ' +
+    'recorded against the property. Requires the scheme to already be confirmed (propertyId set).',
+  security: SECURITY_CUSTOMER,
+  request: { params: sessionIdPathParam },
+  responses: {
+    200: jsonContent(
+      z.object({
+        financialYearStartDate: draftFieldValueSchema,
+        financialYearEndDate: draftFieldValueSchema,
+        funds: z.array(
+          z.object({
+            fundName: z.string(),
+            openingBalance: z.number().nullable(),
+            conflict: z.boolean(),
+            asOfDate: z.string().nullable(),
+            sources: z.array(
+              z.object({ documentId: z.string(), fileName: z.string(), value: z.unknown() }),
+            ),
+          }),
+        ),
+        lotPositions: z.array(
+          z.object({
+            lotNumber: z.string(),
+            spaceId: z.string().nullable(),
+            amountOwing: z.number().nullable(),
+            asOfDate: z.string().nullable(),
+            documentId: z.string(),
+            fileName: z.string(),
+            needsReview: z.boolean(),
+          }),
+        ),
+        suppliers: z.array(
+          z.object({
+            supplierName: z.string(),
+            invoiceReference: z.string().nullable(),
+            amount: z.number().nullable(),
+            documentId: z.string(),
+            fileName: z.string(),
+          }),
+        ),
+        // Read-only — never writes to the ledger. A Budget can only be
+        // created once FinancialConfiguration is ACTIVE (i.e. after this
+        // session's own Activate step), so these are surfaced here purely
+        // to pre-fill the post-activation confirm-financial-budget review
+        // screen; see that endpoint below.
+        budgetLines: z.array(
+          z.object({
+            fundName: z.string().nullable(),
+            category: z.string(),
+            plannedAmount: z.number().nullable(),
+            documentId: z.string(),
+            fileName: z.string(),
+          }),
+        ),
+        levyInstallments: z.array(
+          z.object({
+            dueDate: z.string(),
+            amount: z.number().nullable(),
+            fundName: z.string().nullable(),
+            documentId: z.string(),
+            fileName: z.string(),
+          }),
+        ),
+      }),
+      'Financial draft.',
+    ),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/onboarding-sessions/{id}/confirm-financial-budget',
+  operationId: 'confirmOnboardingFinancialBudget',
+  tags: [TAG_PHASE3],
+  summary:
+    'Post-activation only. Turns the read-only budgetLines/levyInstallments draft from ' +
+    'financial-draft into a real FinancialBudget (created as `source: IMPORTED`, then ' +
+    'DRAFT -> APPROVED -> ACTIVE) and, optionally, a real Regular LevySchedule — once a human ' +
+    'reviewer has confirmed the fund/lineType/accountId mapping the extracted draft has no ' +
+    'notion of (which line is REVENUE vs EXPENDITURE, and which REVENUE line is levy income). ' +
+    'Reuses FinancialBudgetsService/LevyService exactly as the ordinary Budgets/Levies features ' +
+    'would — no financial validation is reimplemented here. `levySchedule` is optional: a ' +
+    'reviewer may confirm the budget now and raise the levy separately later via the normal ' +
+    'Levies feature.',
+  security: SECURITY_CUSTOMER,
+  request: {
+    params: sessionIdPathParam,
+    body: { content: { 'application/json': { schema: confirmOnboardingFinancialBudgetSchema } } },
+  },
+  responses: {
+    200: jsonContent(
+      z.object({ budget: z.unknown(), levySchedule: z.unknown().nullable() }),
+      'Budget (and optional levy schedule) confirmed and created.',
+    ),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+    422: commonErrors[422],
+  },
+});
+
+registry.registerPath({
   method: 'post',
   path: '/onboarding-sessions/{id}/confirm-people',
   operationId: 'confirmOnboardingPeople',
@@ -581,7 +700,11 @@ registry.registerPath({
   summary:
     'Upserts one OWNER membership per submitted owner (idempotent — a resubmission patches an ' +
     "already-created owner's share rather than erroring) and ends (never deletes) any " +
-    'previously-confirmed owner no longer in the list. Email is optional; role is always OWNER.',
+    'previously-confirmed owner no longer in the list. Email is optional; role is always OWNER. ' +
+    '`tenants` is optional and independent of owners: when omitted, existing tenant memberships ' +
+    'are left untouched; when submitted (even as an empty array), it is treated as the full ' +
+    'desired tenant state and reconciled the same way (upsert-by-lot, end any tenant no longer ' +
+    'listed).',
   security: SECURITY_CUSTOMER,
   request: {
     params: sessionIdPathParam,

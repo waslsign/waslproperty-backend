@@ -218,9 +218,12 @@ describe('M16.2.1 Chart of Accounts', () => {
       const row = await testPrisma.accountingAccount.findUnique({ where: { id: created.body.id } });
       expect(row).not.toBeNull();
 
-      const activeOnly = await listAccounts(accessToken, property.id);
+      // ADR-034 — the property's auto-provisioned default accounts are
+      // also active, so scope these two checks to just the one account
+      // this test created and deactivated, by its own unique code.
+      const activeOnly = await listAccounts(accessToken, property.id, '?search=159100');
       expect(activeOnly.body.items).toHaveLength(0);
-      const all = await listAccounts(accessToken, property.id, '?activeOnly=false');
+      const all = await listAccounts(accessToken, property.id, '?search=159100&activeOnly=false');
       expect(all.body.items).toHaveLength(1);
     });
 
@@ -260,6 +263,10 @@ describe('M16.2.1 Chart of Accounts', () => {
     it('does not persist anything from a preview call', async () => {
       const { accessToken } = await registerAuOrg();
       const property = await createPropertyWithFinancialSetup(accessToken);
+      // ADR-034 — startFinancialSetup now auto-provisions the organisation's
+      // default Chart of Accounts, so the baseline is no longer zero; the
+      // real assertion here is that preview adds nothing on top of it.
+      const before = await testPrisma.accountingAccount.count({ where: { propertyId: property.id } });
 
       const res = await previewImport(accessToken, property.id, {
         csvContent: 'Code,Name,Code type\n100000,Levy Contributions,Income\n',
@@ -269,7 +276,7 @@ describe('M16.2.1 Chart of Accounts', () => {
       expect(res.body.totalRows).toBe(1);
 
       const count = await testPrisma.accountingAccount.count({ where: { propertyId: property.id } });
-      expect(count).toBe(0);
+      expect(count).toBe(before);
     });
 
     it('classifies an explicit "Income"/"Expense" Code type cell directly, as READY', async () => {
@@ -363,6 +370,9 @@ describe('M16.2.1 Chart of Accounts', () => {
     it('applies a clean import atomically, creating one account per row', async () => {
       const { accessToken } = await registerAuOrg();
       const property = await createPropertyWithFinancialSetup(accessToken);
+      // ADR-034 — baseline is the auto-provisioned default Chart of
+      // Accounts, not zero; import must add exactly 2 on top of it.
+      const before = await testPrisma.accountingAccount.count({ where: { propertyId: property.id } });
 
       const res = await applyImport(accessToken, property.id, {
         csvContent:
@@ -374,12 +384,13 @@ describe('M16.2.1 Chart of Accounts', () => {
       expect(res.body.batch.createdCount).toBe(2);
 
       const count = await testPrisma.accountingAccount.count({ where: { propertyId: property.id } });
-      expect(count).toBe(2);
+      expect(count).toBe(before + 2);
     });
 
     it('writes nothing if any row is blocking — one bad row rejects the whole batch', async () => {
       const { accessToken } = await registerAuOrg();
       const property = await createPropertyWithFinancialSetup(accessToken);
+      const before = await testPrisma.accountingAccount.count({ where: { propertyId: property.id } });
 
       const res = await applyImport(accessToken, property.id, {
         csvContent:
@@ -388,7 +399,7 @@ describe('M16.2.1 Chart of Accounts', () => {
       expect(res.status).toBe(422);
 
       const count = await testPrisma.accountingAccount.count({ where: { propertyId: property.id } });
-      expect(count).toBe(0);
+      expect(count).toBe(before);
     });
 
     it('resolves a row with no heuristic suggestion via an explicit rowClassifications override', async () => {
@@ -427,6 +438,7 @@ describe('M16.2.1 Chart of Accounts', () => {
     it('applies the real reference CSV end to end with per-row overrides for every unresolved row', async () => {
       const { accessToken } = await registerAuOrg();
       const property = await createPropertyWithFinancialSetup(accessToken);
+      const before = await testPrisma.accountingAccount.count({ where: { propertyId: property.id } });
 
       const preview = await previewImport(accessToken, property.id, { csvContent: realCsvContent });
       const rowClassifications: Record<string, string> = {};
@@ -445,7 +457,7 @@ describe('M16.2.1 Chart of Accounts', () => {
       expect(res.body.accounts).toHaveLength(483);
 
       const count = await testPrisma.accountingAccount.count({ where: { propertyId: property.id } });
-      expect(count).toBe(483);
+      expect(count).toBe(before + 483);
     });
   });
 

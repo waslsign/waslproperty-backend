@@ -10,6 +10,7 @@ import { OnboardingPromotionService } from './onboarding-promotion.service.js';
 import { retryExtraction } from './onboarding-extraction.service.js';
 import {
   activateOnboardingSessionSchema,
+  confirmOnboardingFinancialBudgetSchema,
   confirmOnboardingPeopleSchema,
   confirmOnboardingSchemeSchema,
   correctExtractedFieldSchema,
@@ -236,10 +237,28 @@ export async function getOnboardingPeopleDraft(req: Request, res: Response) {
   res.json(draft);
 }
 
+export async function getOnboardingFinancialDraft(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const draft = await promotionService.getFinancialDraft(auth.organisationId, req.params.id as string);
+  res.json(draft);
+}
+
 export async function confirmOnboardingPeople(req: Request, res: Response) {
   const auth = requireAuth(req);
   const input = confirmOnboardingPeopleSchema.parse(req.body);
   const result = await promotionService.confirmPeople(
+    auth.organisationId,
+    auth.userId,
+    req.params.id as string,
+    input,
+  );
+  res.json(result);
+}
+
+export async function confirmOnboardingFinancialBudget(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const input = confirmOnboardingFinancialBudgetSchema.parse(req.body);
+  const result = await promotionService.confirmFinancialBudget(
     auth.organisationId,
     auth.userId,
     req.params.id as string,

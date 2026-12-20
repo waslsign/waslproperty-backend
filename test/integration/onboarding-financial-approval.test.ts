@@ -122,6 +122,21 @@ async function setLotPositions(accessToken: string, propertyId: string, position
   expect(res.status).toBe(200);
 }
 
+/** ADR-034 — reconciliation now requires an OPEN accounting period
+ * covering the cutover date (and, for a mid-year migration, the
+ * financial year start date too) before activation; see
+ * FinancialsService.getReconciliation's own ACCOUNTING_PERIOD_MISSING
+ * check. Never confirmed automatically by activation itself (reviewer-
+ * triggered, see AccountingPeriodsService.confirmSuggested's own doc
+ * comment) — a real reviewer confirms Financial Setup's suggested period
+ * explicitly, which is what this helper stands in for. */
+async function confirmSuggestedPeriod(accessToken: string, propertyId: string) {
+  const res = await request(app)
+    .post(`/api/v1/properties/${propertyId}/financials/periods/suggested/confirm`)
+    .set(authHeader(accessToken));
+  expect(res.status).toBe(201);
+}
+
 async function submitForApproval(accessToken: string, sessionId: string) {
   return request(app).post(`/api/v1/onboarding-sessions/${sessionId}/submit-financial-approval`).set(authHeader(accessToken));
 }
@@ -158,6 +173,7 @@ async function makeReconciliationPass(accessToken: string, propertyId: string) {
     propertyId,
     spaces.map((s) => ({ spaceId: s.id, amountOwing: 0, creditBalance: 0, asOfDate: '2026-10-01' })),
   );
+  await confirmSuggestedPeriod(accessToken, propertyId);
 }
 
 describe('Phase 5 — Reconciliation & Financial Approval Checkpoint', () => {

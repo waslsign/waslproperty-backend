@@ -870,3 +870,69 @@ ADR-032. Full test/verification detail (10 integration tests in
 `onboarding-activation.test.ts`; full backend suite green aside from the already-documented
 connection-pressure flakiness, reconfirmed passing in isolation): the traceability matrix's
 "FIN-010"/"FIN-016" entries.
+
+## Post-activation — confirm Budget & Levy Schedule from the onboarding draft (19 December 2026, backend only)
+
+**Context:** raised while a real strata-scheme migration (SP98390) was driven end to end through
+the onboarding wizard — an uploaded, correctly-extracted "Approved Budget & Levy Schedule" document
+left the Levy Schedules page showing zero schedules after activation, with no path in the product
+to ever create one from that extracted data. `OnboardingPromotionService.getFinancialDraft()`
+already surfaced the extracted `budgetLines`/`levyInstallments` read-only (see that method's own
+doc comment), but nothing ever turned them into a real `FinancialBudget`/`LevySchedule` — and
+cannot do so automatically: a Regular Levy's total is derived only from a Budget's REVENUE line(s)
+explicitly linked (via `accountId`) to whatever the posting profile resolves for `LEVY_INCOME` on
+that fund (`LevyService.deriveRegularTotal`), and the extracted draft has no notion of
+`lineType`/`accountId` at all — guessing which line is levy income risks posting a wrong amount to
+the real ledger.
+
+**Client-facing capability delivered (backend/API):** `POST
+.../onboarding-sessions/{id}/confirm-financial-budget` (post-activation only — a Budget requires
+`FinancialConfiguration.status === 'ACTIVE'`, which only happens at the session's own Activate
+step). A human reviewer supplies the fund/lineType/accountId mapping for each budget line (reusing
+`addBudgetLineSchema`'s own shape exactly) plus, optionally, a Regular Levy Schedule's installments;
+`OnboardingPromotionService.confirmFinancialBudget` then orchestrates the existing, unmodified
+`FinancialBudgetsService.create()` (always `source: 'IMPORTED'` — this is always the scheme's own
+pre-WaslProp-approved budget) → `.addLine()` → `.approve()` → `.activate()`, then
+`LevyService.createRegular()` — no financial validation/lifecycle logic is reimplemented. The GET
+read side needed no change: `financial-draft` already works identically pre/post-activation.
+
+**Explicitly NOT delivered:** any frontend review screen (backend/API only, Stitch-first per
+`waslproperty/CLAUDE.md` once built); auto-selection of which budget line is levy income (the whole
+point of this milestone is that a human confirms this, never guessed); Special Levy Schedules from
+this flow (no budget dependency, so out of scope here — a reviewer can already raise one via the
+ordinary Levies feature).
+
+**Migrations:** `20261219173245_onboarding_financial_budget_confirmed_event` (new
+`ActivityEventType` value only). Full test/verification detail (4 integration tests in
+`onboarding-financial-budget-confirmation.test.ts`, covering: pre-activation rejection, full
+budget+levy creation, budget-only creation with no levy schedule, and installment-sum validation
+failure; its own setup now also confirms the ADR-034 accounting period below before activation).
+
+## ADR-034 — Automatic Chart of Accounts & Posting Profile Provisioning, and Accounting Period Suggest/Confirm (19 December 2026)
+
+**Context:** the same SP98390 live walkthrough surfaced two further gaps once the above feature was
+in place: a brand-new organisation has no Chart of Accounts/posting profile at all (Activation
+failed with "No posting profile account is configured", no guided fix from inside onboarding), and
+nothing in onboarding ever created the accounting period an opening journal needs to post into.
+
+**Delivered:** `FinancialProvisioningService` auto-provisions a default Chart of Accounts (via
+`AccountTemplateService.ensureDefaultForOrganisation()`) and wires every shared/fund-specific
+posting role automatically from `FinancialsService.startSetup()`/`addFund()`/`updateFund()` —
+idempotent throughout, never overwriting a human's own configuration. `AccountingPeriodsService`
+gained a reviewer-triggered suggest/confirm flow (`GET`/`POST
+.../financials/periods/suggested[/confirm]`, `financials.manage`) for the one accounting period a
+scheme's financial year needs, and `FinancialsService.getReconciliation()` now requires an OPEN
+period covering both the cutover date and the financial-year start date before activation. Full
+detail, consequences, and the "every fund now gets a `LEVY_INCOME` rule automatically" behaviour
+change: `docs/architecture/adr/ADR-034-automatic-chart-of-accounts-and-accounting-period-confirmation.md`.
+
+**Test impact:** this reconciliation gate is new precondition every existing financial/onboarding
+integration test's setup must now satisfy before activating — fixed across
+`onboarding-financial-approval.test.ts`, `onboarding-activation.test.ts`, `financial-levies.test.ts`,
+`financial-banking.test.ts`, `financial-arrears.test.ts`, `financial-lot-ledger.test.ts`,
+`financial-receipts.test.ts`, `financial-reminder-delivery.test.ts`, `financial-reports.test.ts`,
+`financial-budgets.test.ts`, and `onboarding-financial-budget-confirmation.test.ts` (each either
+confirms the suggested whole-financial-year period via the new endpoint, or opens an equivalent
+narrower period before activation where a file's own later tests need multiple, non-overlapping
+periods). Full backend suite green afterward (aside from the already-documented connection-pressure
+flakiness under heavy concurrent load, reconfirmed passing in isolation).

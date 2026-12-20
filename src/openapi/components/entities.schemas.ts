@@ -396,6 +396,17 @@ export const accountingPeriodSchema = registry.register(
   }),
 );
 
+export const suggestedAccountingPeriodSchema = registry.register(
+  'SuggestedAccountingPeriod',
+  z.object({
+    startDate: z.string().nullable().openapi({ example: '2026-07-01' }),
+    endDate: z.string().nullable().openapi({ example: '2027-06-30' }),
+    status: z.enum(['NOT_ENOUGH_INFO', 'MISSING', 'OPEN', 'CLOSED', 'CONFLICT']),
+    existingPeriodId: z.string().nullable(),
+    conflictDetail: z.string().nullable(),
+  }),
+);
+
 export const accountingPeriodListSchema = registry.register(
   'AccountingPeriodList',
   z.object({ items: z.array(accountingPeriodSchema) }),

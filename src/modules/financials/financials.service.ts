@@ -1,9 +1,11 @@
-import type { FinancialFundType, FinancialSetupStatus, Prisma, PrismaClient } from '@prisma/client';
+import { Prisma, type FinancialFundType, type FinancialSetupStatus, type PrismaClient } from '@prisma/client';
 import { ConflictError, NotFoundError } from '../../errors/AppError.js';
 import { formatDateOnly, parseDateOnly } from '../../lib/dateOnly.js';
 import { withPublicReference } from '../../lib/public-reference.js';
 import { recordActivity } from '../activity/activity.js';
 import { invalidateFinancialApprovalForProperty } from '../onboarding/onboarding-financial-approval.js';
+import { AccountingPeriodsService } from './accounting-periods.service.js';
+import { FinancialProvisioningService } from './financial-provisioning.service.js';
 import type {
   AddFundInput,
   BulkSetLotOpeningPositionsInput,
@@ -117,7 +119,13 @@ function notConfiguredSummary(): FinancialSummary {
  * check (getReconciliation) — never automatic after data entry.
  */
 export class FinancialsService {
-  constructor(private readonly prisma: PrismaClient) {}
+  private readonly provisioning: FinancialProvisioningService;
+  private readonly periods: AccountingPeriodsService;
+
+  constructor(private readonly prisma: PrismaClient) {
+    this.provisioning = new FinancialProvisioningService(prisma);
+    this.periods = new AccountingPeriodsService(prisma);
+  }
 
   private async getOwnedProperty(organisationId: string, propertyId: string) {
     const property = await this.prisma.property.findFirst({
@@ -189,7 +197,7 @@ export class FinancialsService {
       select: { currencyCode: true },
     });
 
-    return this.prisma.$transaction(async (tx) => {
+    await this.prisma.$transaction(async (tx) => {
       const existing = await this.getConfiguration(tx, propertyId);
       if (existing) {
         this.assertMutable(existing);
@@ -197,33 +205,39 @@ export class FinancialsService {
           where: { id: existing.id },
           data: dateFieldsFromInput(input),
         });
-      } else {
-        await withPublicReference('FIN', (publicReference) =>
-          tx.financialConfiguration.create({
-            data: {
-              publicReference,
-              organisationId,
-              propertyId,
-              status: 'SETUP_IN_PROGRESS',
-              currencyCode: organisation.currencyCode,
-              ...dateFieldsFromInput(input),
-            },
-          }),
-        );
-
-        await recordActivity(tx, {
-          organisationId,
-          propertyId,
-          actorUserId,
-          eventType: 'FINANCIAL_SETUP_STARTED',
-          entityType: 'Property',
-          entityId: propertyId,
-          title: 'Financial management setup started',
-        });
+        return;
       }
+      await withPublicReference('FIN', (publicReference) =>
+        tx.financialConfiguration.create({
+          data: {
+            publicReference,
+            organisationId,
+            propertyId,
+            status: 'SETUP_IN_PROGRESS',
+            currencyCode: organisation.currencyCode,
+            ...dateFieldsFromInput(input),
+          },
+        }),
+      );
 
-      return this.buildSummary(tx, organisationId, propertyId);
+      await recordActivity(tx, {
+        organisationId,
+        propertyId,
+        actorUserId,
+        eventType: 'FINANCIAL_SETUP_STARTED',
+        entityType: 'Property',
+        entityId: propertyId,
+        title: 'Financial management setup started',
+      });
     });
+
+    // ADR-034 — runs after the transaction above commits (its own
+    // provisioning writes must see a FinancialConfiguration row that
+    // really exists); idempotent, so calling startSetup again while
+    // SETUP_IN_PROGRESS (e.g. onboarding resumed) never duplicates it.
+    await this.provisioning.ensureSharedChartOfAccounts(organisationId, actorUserId, propertyId);
+
+    return this.buildSummary(this.prisma, organisationId, propertyId);
   }
 
   /** Updating the financial year/cutover fields at any point while
@@ -238,18 +252,29 @@ export class FinancialsService {
   ): Promise<FinancialSummary> {
     await this.getOwnedProperty(organisationId, propertyId);
 
-    return this.prisma.$transaction(async (tx) => {
+    await this.prisma.$transaction(async (tx) => {
       const configuration = await this.getConfiguration(tx, propertyId);
       if (!configuration) {
         throw new ConflictError(
           'Start financial setup for this property before configuring its financial year',
         );
       }
+
+      const dateFields = dateFieldsFromInput(input);
+      const unchanged =
+        (dateFields.financialYearStartDate === undefined ||
+          sameDateOrNull(dateFields.financialYearStartDate, configuration.financialYearStartDate)) &&
+        (dateFields.financialYearEndDate === undefined ||
+          sameDateOrNull(dateFields.financialYearEndDate, configuration.financialYearEndDate)) &&
+        (dateFields.cutoverDate === undefined ||
+          sameDateOrNull(dateFields.cutoverDate, configuration.cutoverDate));
+      if (unchanged) return;
+
       this.assertMutable(configuration);
 
       await tx.financialConfiguration.update({
         where: { id: configuration.id },
-        data: dateFieldsFromInput(input),
+        data: dateFields,
       });
 
       await recordActivity(tx, {
@@ -263,9 +288,13 @@ export class FinancialsService {
       });
 
       await invalidateFinancialApprovalForProperty(tx, propertyId);
-
-      return this.buildSummary(tx, organisationId, propertyId);
     });
+
+    // ADR-034 — heals a property whose financial setup started before
+    // this capability existed, same reasoning as updateFund's own call.
+    await this.provisioning.ensureSharedChartOfAccounts(organisationId, actorUserId, propertyId);
+
+    return this.buildSummary(this.prisma, organisationId, propertyId);
   }
 
   /**
@@ -282,7 +311,7 @@ export class FinancialsService {
   ): Promise<FinancialSummary> {
     await this.getOwnedProperty(organisationId, propertyId);
 
-    return this.prisma.$transaction(async (tx) => {
+    const fund = await this.prisma.$transaction(async (tx) => {
       const configuration = await this.getConfiguration(tx, propertyId);
       if (!configuration) {
         throw new ConflictError('Start financial setup for this property before adding funds');
@@ -348,8 +377,17 @@ export class FinancialsService {
 
       await invalidateFinancialApprovalForProperty(tx, propertyId);
 
-      return this.buildSummary(tx, organisationId, propertyId);
+      return fund;
     });
+
+    // ADR-034 — after the transaction above commits (the fund must
+    // already be visible for the per-fund accounts/posting-profile rules
+    // created here to reference it); idempotent, keyed on the posting
+    // profile rule rather than the fund itself, so retrying addFund for
+    // an already-provisioned fund (onboarding resumed) is a no-op.
+    await this.provisioning.ensureFundAccounts(organisationId, actorUserId, propertyId, fund);
+
+    return this.buildSummary(this.prisma, organisationId, propertyId);
   }
 
   /** Editing an existing fund's name and/or (upserting) its opening
@@ -364,12 +402,11 @@ export class FinancialsService {
   ): Promise<FinancialSummary> {
     await this.getOwnedProperty(organisationId, propertyId);
 
-    return this.prisma.$transaction(async (tx) => {
+    const fund = await this.prisma.$transaction(async (tx) => {
       const configuration = await this.getConfiguration(tx, propertyId);
       if (!configuration) {
         throw new NotFoundError('Fund not found');
       }
-      this.assertMutable(configuration);
 
       const fund = await tx.financialFund.findFirst({
         where: {
@@ -383,6 +420,18 @@ export class FinancialsService {
       if (!fund) {
         throw new NotFoundError('Fund not found');
       }
+
+      const balanceUnchanged =
+        input.openingBalance === undefined ||
+        (fund.openingBalance !== null &&
+          new Prisma.Decimal(input.openingBalance.amount).equals(fund.openingBalance.amount) &&
+          sameDateOrNull(parseDateOnly(input.openingBalance.asOfDate), fund.openingBalance.asOfDate) &&
+          (input.openingBalance.referenceNote ?? null) === fund.openingBalance.referenceNote);
+      const nameUnchanged = input.name === undefined || input.name === fund.name;
+      if (nameUnchanged && balanceUnchanged) {
+        return fund;
+      }
+      this.assertMutable(configuration);
 
       if (input.name !== undefined) {
         await tx.financialFund.update({ where: { id: fund.id }, data: { name: input.name } });
@@ -428,8 +477,18 @@ export class FinancialsService {
 
       await invalidateFinancialApprovalForProperty(tx, propertyId);
 
-      return this.buildSummary(tx, organisationId, propertyId);
+      return fund;
     });
+
+    // ADR-034 — a property whose funds were created before this
+    // capability existed (e.g. a real scheme already mid-onboarding) is
+    // "healed" the next time any of its funds is edited, since
+    // Financial Setup's own Continue button already calls updateFund for
+    // every pre-existing fund on every visit. Idempotent, same as
+    // addFund's own call.
+    await this.provisioning.ensureFundAccounts(organisationId, actorUserId, propertyId, fund);
+
+    return this.buildSummary(this.prisma, organisationId, propertyId);
   }
 
   /**
@@ -455,6 +514,24 @@ export class FinancialsService {
         throw new ConflictError(
           'Start financial setup for this property before recording lot opening positions',
         );
+      }
+
+      const existingPositions = await tx.lotOpeningPosition.findMany({
+        where: { propertyId, spaceId: { in: input.positions.map((p) => p.spaceId) } },
+      });
+      const existingBySpaceId = new Map(existingPositions.map((p) => [p.spaceId, p]));
+      const unchanged = input.positions.every((entry) => {
+        const existing = existingBySpaceId.get(entry.spaceId);
+        if (!existing) return false;
+        return (
+          new Prisma.Decimal(entry.amountOwing).equals(existing.amountOwing) &&
+          new Prisma.Decimal(entry.creditBalance).equals(existing.creditBalance) &&
+          sameDateOrNull(parseDateOnly(entry.asOfDate), existing.asOfDate) &&
+          (entry.referenceNote ?? null) === existing.referenceNote
+        );
+      });
+      if (unchanged) {
+        return this.buildSummary(tx, organisationId, propertyId);
       }
       this.assertMutable(configuration);
 
@@ -591,6 +668,53 @@ export class FinancialsService {
       }
     }
 
+    // ADR-034 — activation posts its opening journal(s) at cutoverDate
+    // (and, for a mid-year migration, at financialYearStartDate too, the
+    // fund-opening-equity default) — neither can post without an OPEN
+    // accounting period covering it. Surfaced here, before activation,
+    // rather than left to the ledger's own lower-level rejection once
+    // the reviewer has already clicked Activate.
+    if (cutoverDate) {
+      const covering = await this.periods.findCoveringPeriod(this.prisma, propertyId, cutoverDate);
+      if (!covering) {
+        errors.push({
+          code: 'ACCOUNTING_PERIOD_MISSING',
+          message: `No open accounting period covers the cutover date (${formatDateOnly(cutoverDate)}) — confirm the suggested accounting period in Financial Setup before activating.`,
+          details: { date: formatDateOnly(cutoverDate) },
+        });
+      } else if (covering.status === 'CLOSED') {
+        errors.push({
+          code: 'ACCOUNTING_PERIOD_CLOSED',
+          message: `The accounting period covering the cutover date (${formatDateOnly(cutoverDate)}) is closed — reopen it before activating.`,
+          details: { date: formatDateOnly(cutoverDate) },
+        });
+      }
+    }
+    if (
+      financialYearStartDate &&
+      cutoverDate &&
+      financialYearStartDate.getTime() !== cutoverDate.getTime()
+    ) {
+      const covering = await this.periods.findCoveringPeriod(
+        this.prisma,
+        propertyId,
+        financialYearStartDate,
+      );
+      if (!covering) {
+        errors.push({
+          code: 'ACCOUNTING_PERIOD_MISSING',
+          message: `No open accounting period covers the financial year start date (${formatDateOnly(financialYearStartDate)}), used as the fund-opening-equity date for this mid-year migration — confirm the suggested accounting period in Financial Setup before activating.`,
+          details: { date: formatDateOnly(financialYearStartDate) },
+        });
+      } else if (covering.status === 'CLOSED') {
+        errors.push({
+          code: 'ACCOUNTING_PERIOD_CLOSED',
+          message: `The accounting period covering the financial year start date (${formatDateOnly(financialYearStartDate)}) is closed — reopen it before activating.`,
+          details: { date: formatDateOnly(financialYearStartDate) },
+        });
+      }
+    }
+
     const funds = await this.prisma.financialFund.findMany({
       where: { financialConfigurationId: configuration.id },
       include: { openingBalance: true },
@@ -615,12 +739,6 @@ export class FinancialsService {
         errors.push({
           code: 'FUND_CURRENCY_MISMATCH',
           message: `${fund.name}'s currency (${fund.currencyCode}) does not match this scheme's currency (${configuration.currencyCode}).`,
-        });
-      }
-      if (fund.openingBalance && Number(fund.openingBalance.amount) < 0) {
-        errors.push({
-          code: 'NEGATIVE_FUND_BALANCE',
-          message: `${fund.name}'s opening balance cannot be negative.`,
         });
       }
     }
@@ -816,4 +934,16 @@ function dateFieldsFromInput(input: {
     data.cutoverDate = input.cutoverDate ? parseDateOnly(input.cutoverDate) : null;
   }
   return data;
+}
+
+/** Design-gap fix (same class of bug as OnboardingSessionService's own
+ * getting-started gate): the onboarding wizard re-submits every step's
+ * fields on every visit, including a step whose underlying data is now
+ * historically fixed (FinancialConfiguration/FinancialFund/
+ * LotOpeningPosition all go immutable once ACTIVE). Re-submitting the
+ * exact values already on record must still be allowed through — only a
+ * genuine change is an edit assertMutable should block. */
+function sameDateOrNull(a: Date | null, b: Date | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.getTime() === b.getTime();
 }

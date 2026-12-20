@@ -127,6 +127,28 @@ export class PostingProfileService {
     });
   }
 
+  /**
+   * ADR-034 — create-if-missing variant of upsert() for automatic
+   * provisioning: a human's existing mapping for this (role, fund) is
+   * never touched, unlike upsert() which always replaces it. Used only by
+   * FinancialProvisioningService, so automatic chart-of-accounts/posting-
+   * profile provisioning can run again on every resumed onboarding step
+   * without ever clobbering a correction someone already made via the
+   * real upsert() endpoint.
+   */
+  async ensure(
+    organisationId: string,
+    actorUserId: string,
+    propertyId: string,
+    input: UpsertPostingProfileRuleInput,
+  ): Promise<void> {
+    const existing = await this.prisma.postingProfileRule.findFirst({
+      where: { propertyId, role: input.role, financialFundId: input.financialFundId ?? null },
+    });
+    if (existing) return;
+    await this.upsert(organisationId, actorUserId, propertyId, input);
+  }
+
   /** Resolves a role to an account id inside an existing transaction —
    * the one method LedgerPostingService/OpeningJournalService actually
    * call while posting. Prefers a fund-specific rule over a fund-agnostic

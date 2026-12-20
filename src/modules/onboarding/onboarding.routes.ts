@@ -6,6 +6,7 @@ import {
   activateOnboardingSession,
   approveOnboardingFinancialApproval,
   cancelOnboardingSession,
+  confirmOnboardingFinancialBudget,
   confirmOnboardingPeople,
   confirmOnboardingScheme,
   correctOnboardingExtractedField,
@@ -13,6 +14,7 @@ import {
   getOnboardingAcceptanceReport,
   getOnboardingDocumentExtraction,
   getOnboardingDocumentSourceUrl,
+  getOnboardingFinancialDraft,
   getOnboardingPeopleDraft,
   getOnboardingReconciliation,
   getOnboardingSchemeDraft,
@@ -92,6 +94,8 @@ onboardingRouter.get('/:id/scheme-draft', asyncHandler(getOnboardingSchemeDraft)
 onboardingRouter.post('/:id/confirm-scheme', asyncHandler(confirmOnboardingScheme));
 onboardingRouter.get('/:id/people-draft', asyncHandler(getOnboardingPeopleDraft));
 onboardingRouter.post('/:id/confirm-people', asyncHandler(confirmOnboardingPeople));
+onboardingRouter.get('/:id/financial-draft', asyncHandler(getOnboardingFinancialDraft));
+onboardingRouter.post('/:id/confirm-financial-budget', asyncHandler(confirmOnboardingFinancialBudget));
 
 onboardingRouter.post(
   '/:id/submit-financial-approval',

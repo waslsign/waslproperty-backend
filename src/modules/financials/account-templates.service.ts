@@ -4,6 +4,7 @@ import { withPublicReference } from '../../lib/public-reference.js';
 import { recordActivity } from '../activity/activity.js';
 import type { CreateAccountTemplateInput } from './accounts.schemas.js';
 import type { AccountView } from './accounts.service.js';
+import { DEFAULT_ACCOUNT_TEMPLATE_LINES, DEFAULT_ACCOUNT_TEMPLATE_NAME } from './default-account-template.js';
 
 export interface AccountTemplateLineView {
   code: string;
@@ -33,6 +34,47 @@ export interface AccountTemplateView {
  */
 export class AccountTemplateService {
   constructor(private readonly prisma: PrismaClient) {}
+
+  /**
+   * ADR-034 — "use the organisation's configured account template where
+   * available, otherwise provide a standard default." No organisation
+   * setting designates a template as "the" default (avoiding a schema
+   * change for this), so "configured" is read as: the organisation's own
+   * most recently created active template, if it has any at all. Only
+   * when it has none does this idempotently create the built-in
+   * DEFAULT_ACCOUNT_TEMPLATE_NAME once — a second concurrent caller
+   * racing the same gap is resolved by `create()`'s own unique-constraint
+   * ConflictError, re-read rather than treated as a failure.
+   */
+  async ensureDefaultForOrganisation(
+    organisationId: string,
+    actorUserId: string,
+  ): Promise<{ id: string }> {
+    const mostRecent = await this.prisma.accountTemplate.findFirst({
+      where: { organisationId, isActive: true },
+      orderBy: [{ createdAt: 'desc' }],
+      select: { id: true },
+    });
+    if (mostRecent) return mostRecent;
+
+    try {
+      const created = await this.create(organisationId, actorUserId, {
+        name: DEFAULT_ACCOUNT_TEMPLATE_NAME,
+        lines: DEFAULT_ACCOUNT_TEMPLATE_LINES,
+      });
+      return { id: created.id };
+    } catch (err) {
+      if (err instanceof ConflictError) {
+        const existing = await this.prisma.accountTemplate.findFirst({
+          where: { organisationId, name: DEFAULT_ACCOUNT_TEMPLATE_NAME, isActive: true },
+          orderBy: [{ version: 'desc' }],
+          select: { id: true },
+        });
+        if (existing) return existing;
+      }
+      throw err;
+    }
+  }
 
   async list(organisationId: string): Promise<AccountTemplateView[]> {
     const templates = await this.prisma.accountTemplate.findMany({

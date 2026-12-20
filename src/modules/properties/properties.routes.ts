@@ -45,7 +45,9 @@ import {
 import { provisionAccountsFromTemplate } from '../financials/account-templates.controller.js';
 import {
   closeAccountingPeriod,
+  confirmSuggestedAccountingPeriod,
   createAccountingPeriod,
+  getSuggestedAccountingPeriod,
   listAccountingPeriods,
   reopenAccountingPeriod,
 } from '../financials/accounting-periods.controller.js';
@@ -516,6 +518,24 @@ propertiesRouter.get(
   resolvePropertyReference('propertyId'),
   requireCapability('financials.view', fromParam('propertyId')),
   asyncHandler(listAccountingPeriods),
+);
+// ADR-034 — Financial Setup's own suggest/confirm flow for the one
+// accounting period the scheme's financial year needs. financials.manage
+// (not financials.approve, unlike every other period action below) —
+// this is a narrowly pre-validated, system-computed suggestion scoped to
+// exactly the financial year already entered in Financial Setup, not
+// freeform period/history management.
+propertiesRouter.get(
+  '/:propertyId/financials/periods/suggested',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.manage', fromParam('propertyId')),
+  asyncHandler(getSuggestedAccountingPeriod),
+);
+propertiesRouter.post(
+  '/:propertyId/financials/periods/suggested/confirm',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.manage', fromParam('propertyId')),
+  asyncHandler(confirmSuggestedAccountingPeriod),
 );
 propertiesRouter.post(
   '/:propertyId/financials/periods',

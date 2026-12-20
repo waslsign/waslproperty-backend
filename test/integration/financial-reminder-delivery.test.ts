@@ -181,6 +181,10 @@ async function createSchemeReadyForReminders(accessToken: string, organisationId
   const lots = summary.lots as Array<{ spaceId: string }>;
   const spaceId = lots[0]!.spaceId;
 
+  // ADR-034 — reconciliation requires an OPEN accounting period covering
+  // both the cutover date and the financial year start date before
+  // activation.
+  await createPeriod(accessToken, property.id, '2026-07-01', '2026-12-31');
   const activation = await activateFinancialSetup(accessToken, property.id);
   expect(activation.status).toBe(200);
   const funds = activation.body.funds as Array<{ id: string; fundType: string }>;
@@ -195,8 +199,6 @@ async function createSchemeReadyForReminders(accessToken: string, organisationId
   await upsertPostingProfile(accessToken, property.id, { role: 'LEVY_INCOME', financialFundId: administrationFundId, accountId: income.id });
   await upsertPostingProfile(accessToken, property.id, { role: 'FUND_CASH', financialFundId: administrationFundId, accountId: cash.id });
   await upsertPostingProfile(accessToken, property.id, { role: 'UNAPPLIED_CASH', accountId: unapplied.id });
-
-  await createPeriod(accessToken, property.id, '2026-07-01', '2026-12-31');
 
   const owner = await createPropertyRoleToken(accessToken, organisationId, property.id, 'OWNER', spaceId, 'owner.lot1@example.com');
 
@@ -448,6 +450,7 @@ describe('M16.8 Arrears Reminder Delivery & Scheduling', () => {
       await addFund(accessToken, property.id, 'ADMINISTRATION');
       await addFund(accessToken, property.id, 'CAPITAL_WORKS');
       void summary;
+      await createPeriod(accessToken, property.id, '2026-07-01', '2026-12-31');
       const activation = await activateFinancialSetup(accessToken, property.id);
       const fundId = (activation.body.funds as Array<{ id: string; fundType: string }>).find((f) => f.fundType === 'ADMINISTRATION')!.id;
       const receivable = await createAccount(accessToken, property.id, { code: '310000', name: 'Receivable', classification: 'ASSET' });
@@ -458,7 +461,6 @@ describe('M16.8 Arrears Reminder Delivery & Scheduling', () => {
       await upsertPostingProfile(accessToken, property.id, { role: 'LEVY_INCOME', financialFundId: fundId, accountId: income.id });
       await upsertPostingProfile(accessToken, property.id, { role: 'FUND_CASH', financialFundId: fundId, accountId: cash.id });
       await upsertPostingProfile(accessToken, property.id, { role: 'UNAPPLIED_CASH', accountId: unapplied.id });
-      await createPeriod(accessToken, property.id, '2026-07-01', '2026-12-31');
       // Deliberately NO owner membership created on this lot.
       await issueOverdueLevy(accessToken, property.id, fundId, income.id, 500, addDays(TODAY, -20));
       await updatePolicy(accessToken, property.id, { enabled: true, initialDelayDays: 0 });
@@ -519,6 +521,7 @@ describe('M16.8 Arrears Reminder Delivery & Scheduling', () => {
       await addFund(accessToken, property.id, 'ADMINISTRATION');
       await addFund(accessToken, property.id, 'CAPITAL_WORKS');
       void summary;
+      await createPeriod(accessToken, property.id, '2026-07-01', '2026-12-31');
       const activation = await activateFinancialSetup(accessToken, property.id);
       const fundId = (activation.body.funds as Array<{ id: string; fundType: string }>).find((f) => f.fundType === 'ADMINISTRATION')!.id;
       const receivable = await createAccount(accessToken, property.id, { code: '310000', name: 'Receivable', classification: 'ASSET' });
@@ -529,7 +532,6 @@ describe('M16.8 Arrears Reminder Delivery & Scheduling', () => {
       await upsertPostingProfile(accessToken, property.id, { role: 'LEVY_INCOME', financialFundId: fundId, accountId: income.id });
       await upsertPostingProfile(accessToken, property.id, { role: 'FUND_CASH', financialFundId: fundId, accountId: cash.id });
       await upsertPostingProfile(accessToken, property.id, { role: 'UNAPPLIED_CASH', accountId: unapplied.id });
-      await createPeriod(accessToken, property.id, '2026-07-01', '2026-12-31');
       await issueOverdueLevy(accessToken, property.id, fundId, income.id, 500, addDays(TODAY, -20));
       await updatePolicy(accessToken, property.id, { enabled: true, initialDelayDays: 0 });
       void organisationId;
@@ -992,6 +994,7 @@ describe('M16.8 Arrears Reminder Delivery & Scheduling', () => {
       await addFund(accessToken, property.id, 'ADMINISTRATION');
       await addFund(accessToken, property.id, 'CAPITAL_WORKS');
       void summary;
+      await createPeriod(accessToken, property.id, '2026-07-01', '2026-12-31');
       const activation = await activateFinancialSetup(accessToken, property.id);
       const fundId = (activation.body.funds as Array<{ id: string; fundType: string }>).find((f) => f.fundType === 'ADMINISTRATION')!.id;
       const receivable = await createAccount(accessToken, property.id, { code: '310000', name: 'Receivable', classification: 'ASSET' });
@@ -1002,7 +1005,6 @@ describe('M16.8 Arrears Reminder Delivery & Scheduling', () => {
       await upsertPostingProfile(accessToken, property.id, { role: 'LEVY_INCOME', financialFundId: fundId, accountId: income.id });
       await upsertPostingProfile(accessToken, property.id, { role: 'FUND_CASH', financialFundId: fundId, accountId: cash.id });
       await upsertPostingProfile(accessToken, property.id, { role: 'UNAPPLIED_CASH', accountId: unapplied.id });
-      await createPeriod(accessToken, property.id, '2026-07-01', '2026-12-31');
       await issueOverdueLevy(accessToken, property.id, fundId, income.id, 500, addDays(TODAY, -20));
       void organisationId;
 

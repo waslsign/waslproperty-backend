@@ -295,6 +295,10 @@ async function createSchemeReadyForReceipts(accessToken: string) {
   const lots = summary.lots as Array<{ spaceId: string }>;
   const spaceId = lots[0]!.spaceId;
 
+  // ADR-034 — reconciliation requires an OPEN accounting period covering
+  // both the cutover date and the financial year start date before
+  // activation.
+  await createPeriod(accessToken, property.id, '2026-07-01', '2026-12-31');
   const activation = await activateFinancialSetup(accessToken, property.id);
   expect(activation.status).toBe(200);
   const funds = activation.body.funds as Array<{ id: string; fundType: string }>;
@@ -316,8 +320,6 @@ async function createSchemeReadyForReceipts(accessToken: string) {
   await upsertPostingProfile(accessToken, property.id, { role: 'FUND_CASH', financialFundId: administrationFundId, accountId: cash.id });
   await upsertPostingProfile(accessToken, property.id, { role: 'FUND_CASH', financialFundId: capitalWorksFundId, accountId: cwCash.id });
   await upsertPostingProfile(accessToken, property.id, { role: 'UNAPPLIED_CASH', accountId: unapplied.id });
-
-  await createPeriod(accessToken, property.id, '2026-07-01', '2026-12-31');
 
   return { property, spaceId, administrationFundId, capitalWorksFundId, income, cwIncome, cash, cwCash, unapplied, receivable };
 }

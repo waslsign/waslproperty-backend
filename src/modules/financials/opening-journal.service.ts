@@ -170,18 +170,26 @@ export class OpeningJournalService {
         fundCashRoleFor(balance.financialFundId),
         equityRoleFor(balance.financialFundId),
       ]);
+      // ADR-033 — a fund's opening balance can be negative (genuinely
+      // overdrawn at cutover). The ledger itself only ever stores
+      // non-negative debit/credit magnitudes (journalLineInputSchema's own
+      // invariant), so a negative amount flips which side each account is
+      // posted to rather than ever posting a negative number into either
+      // column: an overdrawn fund credits cash and debits equity (reducing
+      // accumulated surplus), the mirror image of the normal case.
+      const magnitude = Math.abs(amount);
       fundLines.push({
         accountId: cashAccountId,
         financialFundId: balance.financialFundId,
-        debit: amount,
-        credit: 0,
+        debit: amount > 0 ? magnitude : 0,
+        credit: amount < 0 ? magnitude : 0,
         lineNarration: `Opening cash balance — ${balance.fund.name}`,
       });
       fundLines.push({
         accountId: equityAccountId,
         financialFundId: balance.financialFundId,
-        debit: 0,
-        credit: amount,
+        debit: amount < 0 ? magnitude : 0,
+        credit: amount > 0 ? magnitude : 0,
         lineNarration: `Opening cash balance — ${balance.fund.name}`,
       });
     }

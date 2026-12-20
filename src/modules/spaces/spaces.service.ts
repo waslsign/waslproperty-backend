@@ -324,7 +324,9 @@ export class SpacesService {
     }
 
     const occupancy: Occupancy =
-      keyPeople.tenants.length > 0 || keyPeople.residents.length > 0 ? 'OCCUPIED' : 'VACANT';
+      keyPeople.tenants.length > 0 || keyPeople.residents.length > 0 || keyPeople.owners.length > 0
+        ? 'OCCUPIED'
+        : 'VACANT';
 
     return { ...space, occupancy, ...keyPeople };
   }

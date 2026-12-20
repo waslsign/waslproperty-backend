@@ -213,6 +213,10 @@ async function createSchemeReadyForLevies(accessToken: string) {
   const lots = summary.lots as Array<{ spaceId: string }>;
   const spaceId = lots[0]!.spaceId;
 
+  // ADR-034 — reconciliation requires an OPEN accounting period covering
+  // both the cutover date and the financial year start date before
+  // activation.
+  const period = await createPeriod(accessToken, property.id, '2026-07-01', '2026-12-31');
   const activation = await activateFinancialSetup(accessToken, property.id);
   expect(activation.status).toBe(200);
   const funds = activation.body.funds as Array<{ id: string; fundType: string }>;
@@ -223,8 +227,6 @@ async function createSchemeReadyForLevies(accessToken: string) {
 
   await upsertPostingProfile(accessToken, property.id, { role: 'LOT_LEVY_RECEIVABLE', financialFundId: administrationFundId, accountId: receivable.id });
   await upsertPostingProfile(accessToken, property.id, { role: 'LEVY_INCOME', financialFundId: administrationFundId, accountId: income.id });
-
-  const period = await createPeriod(accessToken, property.id, '2026-07-01', '2026-12-31');
 
   return { property, spaceId, administrationFundId, income, receivable, period };
 }
@@ -591,6 +593,11 @@ describe('FIN-021 Financial Statements & Reporting (limited scope)', () => {
 
       const { accessToken } = await registerAuOrg();
       const scheme = await createSchemeReadyForLevies(accessToken);
+      // The shared fixed period (2026-07-01..2026-12-31) only covers the
+      // scheme's cutover/FY-start — it does not necessarily reach a date
+      // 30 real days from now, so open a second period for the rest of the
+      // financial year to let that later expense post.
+      await createPeriod(accessToken, scheme.property.id, '2027-01-01', '2027-06-30');
       await issueRegularLevy(accessToken, scheme.property.id, scheme.administrationFundId, scheme.income.id, 1000, offsetDate(-30));
       await postExpense(accessToken, scheme.property.id, scheme.administrationFundId, 300, offsetDate(30));
 

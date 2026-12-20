@@ -22,6 +22,11 @@ const EDITABLE_STATUSES = new Set(['DRAFT', 'PROCESSING_DOCUMENTS', 'REQUIRES_AT
  * submitForFinancialApproval's own doc comment) is a valid submit target. */
 const NOT_SUBMITTABLE_STATUSES = new Set(['CANCELLED', 'ACTIVATING', 'ACTIVE', 'ACTIVATION_FAILED']);
 
+function sameDateOrNull(a: Date | null, b: Date | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.getTime() === b.getTime();
+}
+
 export class OnboardingSessionService {
   private readonly financialsService: FinancialsService;
   private readonly strataService: StrataService;
@@ -159,7 +164,6 @@ export class OnboardingSessionService {
     input: UpdateOnboardingGettingStartedInput,
   ) {
     const session = await this.getOwned(organisationId, sessionId);
-    this.assertEditable(session);
 
     const assignedStrataManagerUserId = input.assignedStrataManagerUserId
       ? await this.resolveAssignedUserId(
@@ -175,6 +179,33 @@ export class OnboardingSessionService {
           input.assignedFinancialReviewerUserId,
         )
       : input.assignedFinancialReviewerUserId;
+
+    // Design gap fix: the wizard re-submits this same step's fields every
+    // time its own Continue button is clicked, including when a user is
+    // just navigating forward through an already-completed session (the
+    // wizard has no deep-link resume, so it always restarts at step 1).
+    // A session past EDITABLE_STATUSES (e.g. READY_TO_ACTIVATE) must
+    // still reject an actual change, but re-submitting the exact same
+    // values it already holds is navigation, not an edit, and must never
+    // be the one thing standing between a user and a later step.
+    const unchanged =
+      (input.stateJurisdiction === undefined || input.stateJurisdiction === session.stateJurisdiction) &&
+      (input.schemeType === undefined || input.schemeType === session.schemeType) &&
+      (input.previousManagementProvider === undefined ||
+        input.previousManagementProvider === session.previousManagementProvider) &&
+      (input.managementCommencementDate === undefined ||
+        sameDateOrNull(input.managementCommencementDate, session.managementCommencementDate)) &&
+      (input.financialMigrationCutoverDate === undefined ||
+        sameDateOrNull(input.financialMigrationCutoverDate, session.financialMigrationCutoverDate)) &&
+      (assignedStrataManagerUserId === undefined ||
+        assignedStrataManagerUserId === session.assignedStrataManagerUserId) &&
+      (assignedFinancialReviewerUserId === undefined ||
+        assignedFinancialReviewerUserId === session.assignedFinancialReviewerUserId);
+
+    if (unchanged) {
+      return session;
+    }
+    this.assertEditable(session);
 
     // Decision #4 (maker-checker): the assigned reviewer must not be the
     // same person as whoever will eventually submit for financial

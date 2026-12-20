@@ -157,6 +157,15 @@ function nativePdfText(pdfBytes: Buffer): { text: string; usable: boolean } {
   return { text, usable: text.trim().length >= NATIVE_TEXT_MIN_CHARS };
 }
 
+/** A strata/lot roll has no reliable text marker either (it's a table of
+ * owner/tenant records, not prose) — same structural approach as the
+ * lot-entitlement check below: a header row with an identifier-ish column
+ * (lot/unit) plus an owner- or tenant-roll-ish column (owner name/email,
+ * occupancy type, tenant name). Checked after the entitlement check so a
+ * genuine entitlement-only schedule (lot/unit + entitlement, no owner/
+ * tenant columns) is never miscategorised as a roll. */
+const STRATA_ROLL_COLUMN_MARKER = /owner\s*name|owner\s*email|occupancy\s*type|tenant\s*name/;
+
 /** A lot-entitlement CSV has no reliable text marker (it's just numbers) —
  * classify it by structure instead: a CSV whose header row contains both
  * an identifier-ish column (lot/unit) and an entitlement-ish column. */
@@ -171,7 +180,14 @@ function classifyCsv(fileName: string, csvText: string): ClassificationResult {
       evidence: `CSV header matches lot/unit + entitlement columns: "${header}"`,
     };
   }
-  return classifyByFilenameOnly(fileName, 'No recognised lot/entitlement CSV header found.');
+  if (hasLotOrUnit && STRATA_ROLL_COLUMN_MARKER.test(header)) {
+    return {
+      category: 'STRATA_ROLL_OR_LOT_ROLL',
+      confidence: 0.9,
+      evidence: `CSV header matches lot/unit + owner/tenant roll columns: "${header}"`,
+    };
+  }
+  return classifyByFilenameOnly(fileName, 'No recognised lot/entitlement or strata/lot roll CSV header found.');
 }
 
 /** Shared by both the native-text and OCR'd-text PDF paths — scores every
@@ -207,7 +223,14 @@ async function classifyXlsx(fileName: string, fileBytes: Buffer): Promise<Classi
       evidence: `XLSX header matches lot/unit + entitlement columns: "${headers.join(', ')}"`,
     };
   }
-  return classifyByFilenameOnly(fileName, 'No recognised lot/entitlement XLSX header found.');
+  if (hasLotOrUnit && headers.some((h) => STRATA_ROLL_COLUMN_MARKER.test(h))) {
+    return {
+      category: 'STRATA_ROLL_OR_LOT_ROLL',
+      confidence: 0.9,
+      evidence: `XLSX header matches lot/unit + owner/tenant roll columns: "${headers.join(', ')}"`,
+    };
+  }
+  return classifyByFilenameOnly(fileName, 'No recognised lot/entitlement or strata/lot roll XLSX header found.');
 }
 
 function classifyByFilenameOnly(fileName: string, extraNote: string): ClassificationResult {

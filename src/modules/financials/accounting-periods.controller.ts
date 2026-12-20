@@ -21,6 +21,25 @@ export async function listAccountingPeriods(req: Request, res: Response) {
   res.json({ items });
 }
 
+export async function getSuggestedAccountingPeriod(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const suggestion = await periodsService.suggestForFinancialYear(
+    auth.organisationId,
+    req.params.propertyId as string,
+  );
+  res.json(suggestion);
+}
+
+export async function confirmSuggestedAccountingPeriod(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const period = await periodsService.confirmSuggested(
+    auth.organisationId,
+    auth.userId,
+    req.params.propertyId as string,
+  );
+  res.status(201).json(period);
+}
+
 export async function createAccountingPeriod(req: Request, res: Response) {
   const auth = requireAuth(req);
   const input = createAccountingPeriodSchema.parse(req.body);

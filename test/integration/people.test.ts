@@ -314,7 +314,7 @@ describe('people / property memberships', () => {
   });
 
   describe('occupancy derivation', () => {
-    it('is VACANT with no active tenant/resident membership and OCCUPIED once one exists', async () => {
+    it('is VACANT with no active owner/tenant/resident membership and OCCUPIED once one exists, an owner living in their own lot included', async () => {
       const { accessToken } = await registerTestUser(app);
       const { propertyId, spaceId } = await setupPropertyAndSpace(accessToken);
 
@@ -323,7 +323,8 @@ describe('people / property memberships', () => {
         .set(authHeader(accessToken));
       expect(before.body.occupancy).toBe('VACANT');
 
-      // An OWNER membership alone should not flip occupancy.
+      // An OWNER membership alone flips occupancy too — an owner living in
+      // their own lot occupies it just as much as a tenant does.
       await request(app)
         .post(`/api/v1/properties/${propertyId}/memberships`)
         .set(authHeader(accessToken))
@@ -338,7 +339,7 @@ describe('people / property memberships', () => {
       const afterOwner = await request(app)
         .get(`/api/v1/spaces/${spaceId}`)
         .set(authHeader(accessToken));
-      expect(afterOwner.body.occupancy).toBe('VACANT');
+      expect(afterOwner.body.occupancy).toBe('OCCUPIED');
 
       await request(app)
         .post(`/api/v1/properties/${propertyId}/memberships`)

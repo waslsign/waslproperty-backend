@@ -616,6 +616,112 @@ export class PeopleService {
     });
   }
 
+  /** Tenant counterpart to upsertOwnerMembership — same find-or-create
+   * contact + upsert-by-(contactId, propertyId, spaceId, role) shape, but
+   * TENANT has no ownership share to validate; it has a lease end date
+   * instead, which a repeat call (e.g. the reviewer edits the lease end
+   * date and resubmits) patches in place rather than creating a second
+   * membership for the same tenant on the same lot. */
+  async upsertTenantMembership(
+    organisationId: string,
+    actorUserId: string,
+    propertyId: string,
+    input: {
+      email?: string | null;
+      firstName: string;
+      lastName: string;
+      phone?: string | null;
+      spaceId: string;
+      startDate?: Date | null;
+      endDate?: Date | null;
+    },
+  ) {
+    const property = await this.assertPropertyInOrg(organisationId, propertyId);
+    await this.assertSpaceInProperty(organisationId, propertyId, input.spaceId);
+
+    return this.prisma.$transaction(async (tx) => {
+      const contact = await this.findOrCreateContact(
+        tx,
+        organisationId,
+        input.email ?? null,
+        input.firstName,
+        input.lastName,
+      );
+      if (input.phone !== undefined && contact.phone !== input.phone) {
+        await tx.propertyContact.update({
+          where: { id: contact.id },
+          data: { phone: input.phone },
+        });
+      }
+
+      const existing = await tx.propertyMembership.findFirst({
+        where: {
+          contactId: contact.id,
+          propertyId,
+          spaceId: input.spaceId,
+          role: 'TENANT',
+          status: 'ACTIVE',
+        },
+      });
+
+      const newEndDate = input.endDate ?? null;
+
+      if (existing) {
+        const existingEndDate = existing.endDate ? existing.endDate.getTime() : null;
+        const newEndDateTime = newEndDate ? newEndDate.getTime() : null;
+        if (existingEndDate === newEndDateTime) {
+          return tx.propertyMembership.findUniqueOrThrow({
+            where: { id: existing.id },
+            include: membershipInclude,
+          });
+        }
+        const updated = await tx.propertyMembership.update({
+          where: { id: existing.id },
+          data: { endDate: newEndDate },
+          include: membershipInclude,
+        });
+        await recordActivity(tx, {
+          organisationId,
+          propertyId,
+          spaceId: input.spaceId,
+          actorUserId,
+          eventType: 'MEMBERSHIP_UPDATED',
+          entityType: 'PropertyMembership',
+          entityId: existing.id,
+          title: `${contact.firstName} ${contact.lastName}'s lease end date updated`,
+          metadata: { endDate: newEndDate },
+        });
+        return updated;
+      }
+
+      const membership = await tx.propertyMembership.create({
+        data: {
+          organisationId,
+          propertyId,
+          spaceId: input.spaceId,
+          contactId: contact.id,
+          role: 'TENANT',
+          status: 'ACTIVE',
+          startDate: input.startDate ?? new Date(),
+          endDate: newEndDate,
+        },
+        include: membershipInclude,
+      });
+      await recordActivity(tx, {
+        organisationId,
+        propertyId,
+        spaceId: input.spaceId,
+        actorUserId,
+        eventType: 'PERSON_ADDED',
+        entityType: 'PropertyMembership',
+        entityId: membership.id,
+        title: `${contact.firstName} ${contact.lastName} added as Tenant to ${property.name}`,
+        metadata: { role: 'TENANT', contactId: contact.id },
+      });
+      return membership;
+    });
+  }
+
   async listForProperty(organisationId: string, propertyId: string, query: PaginationQuery) {
     await this.assertPropertyInOrg(organisationId, propertyId);
     return this.paginateMemberships({ organisationId, propertyId }, query);

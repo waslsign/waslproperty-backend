@@ -99,6 +99,21 @@ async function activateFinancialSetup(accessToken: string, propertyId: string) {
     .set(authHeader(accessToken));
 }
 
+/** ADR-034 — reconciliation now requires an OPEN accounting period
+ * covering the cutover date (and, for a mid-year migration, the
+ * financial year start date too) before activation; see
+ * FinancialsService.getReconciliation's own ACCOUNTING_PERIOD_MISSING
+ * check. Never confirmed automatically by activation itself (reviewer-
+ * triggered, see AccountingPeriodsService.confirmSuggested's own doc
+ * comment) — a real reviewer confirms Financial Setup's suggested period
+ * explicitly, which is what this helper stands in for. */
+async function confirmSuggestedPeriod(accessToken: string, propertyId: string) {
+  const res = await request(app)
+    .post(`/api/v1/properties/${propertyId}/financials/periods/suggested/confirm`)
+    .set(authHeader(accessToken));
+  expect(res.status).toBe(201);
+}
+
 async function createAccount(accessToken: string, propertyId: string, body: Record<string, unknown>) {
   const res = await request(app)
     .post(`/api/v1/properties/${propertyId}/financials/accounts`)
@@ -106,15 +121,6 @@ async function createAccount(accessToken: string, propertyId: string, body: Reco
     .send(body);
   expect(res.status).toBe(201);
   return res.body as { id: string; code: string };
-}
-
-async function createPeriod(accessToken: string, propertyId: string, startDate: string, endDate: string) {
-  const res = await request(app)
-    .post(`/api/v1/properties/${propertyId}/financials/periods`)
-    .set(authHeader(accessToken))
-    .send({ startDate, endDate });
-  expect(res.status).toBe(201);
-  return res.body;
 }
 
 async function closePeriod(accessToken: string, propertyId: string, periodId: string) {
@@ -295,6 +301,7 @@ async function createSchemeReadyForLevies(accessToken: string) {
     property.id,
     lots.map((l) => ({ spaceId: l.spaceId, amountOwing: 0, creditBalance: 0, asOfDate: '2026-10-01' })),
   );
+  await confirmSuggestedPeriod(accessToken, property.id);
   const activation = await activateFinancialSetup(accessToken, property.id);
   expect(activation.status).toBe(200);
   const funds = activation.body.funds as Array<{ id: string; fundType: string }>;
@@ -326,8 +333,6 @@ async function createSchemeReadyForLevies(accessToken: string) {
     financialFundId: administrationFundId,
     accountId: income.id,
   });
-
-  await createPeriod(accessToken, property.id, '2026-07-01', '2026-12-31');
 
   return { property, lots, administrationFundId, capitalWorksFundId, cash, receivable, income };
 }
@@ -1018,11 +1023,20 @@ describe('M16.3 Levy Management & UOE Allocation', () => {
           asOfDate: '2026-10-01',
         })),
       );
+      await confirmSuggestedPeriod(accessToken, property.id);
       const activation = await activateFinancialSetup(accessToken, property.id);
+      expect(activation.status).toBe(200);
       const administrationFundId = activation.body.funds.find(
         (f: { fundType: string }) => f.fundType === 'ADMINISTRATION',
       ).id;
-      // No posting profile configured at all.
+      // ADR-034 auto-provisions a LEVY_INCOME posting-profile rule as soon
+      // as a fund is created — remove it directly to simulate a genuinely
+      // unconfigured posting profile (e.g. a custom template without this
+      // role, or a rule a human later deleted), which is what this test
+      // actually exercises.
+      await testPrisma.postingProfileRule.deleteMany({
+        where: { propertyId: property.id, role: 'LEVY_INCOME', financialFundId: administrationFundId },
+      });
       const budget = await createBudget(accessToken, property.id);
 
       const res = await createRegularSchedule(accessToken, property.id, {

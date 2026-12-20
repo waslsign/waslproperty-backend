@@ -361,7 +361,7 @@ describe('dashboard', () => {
   });
 
   describe('portfolio + breakdowns', () => {
-    it('derives space occupancy from active tenant/resident memberships (never Space.status) and groupBy breakdowns include zero-count values', async () => {
+    it('derives space occupancy from active owner/tenant/resident memberships (never Space.status) and groupBy breakdowns include zero-count values', async () => {
       const { accessToken } = await registerTestUser(app);
       const propertyRes = await request(app)
         .post('/api/v1/properties')
@@ -381,11 +381,12 @@ describe('dashboard', () => {
           role: 'TENANT',
           spaceId: occupiedSpace.body.id,
         });
-      const ownerOnlySpace = await request(app)
+      const ownerOccupiedSpace = await request(app)
         .post(`/api/v1/properties/${propertyRes.body.id}/spaces`)
         .set(authHeader(accessToken))
         .send({ name: 'Unit B', code: 'B', spaceType: 'APARTMENT' });
-      // An OWNER-only membership must NOT count as occupied — only TENANT/RESIDENT does.
+      // An OWNER-only membership counts as occupied too — an owner living
+      // in their own lot occupies it just as much as a tenant does.
       await request(app)
         .post(`/api/v1/properties/${propertyRes.body.id}/memberships`)
         .set(authHeader(accessToken))
@@ -394,8 +395,14 @@ describe('dashboard', () => {
           firstName: 'Oscar',
           lastName: 'Owner',
           role: 'OWNER',
-          spaceId: ownerOnlySpace.body.id,
+          spaceId: ownerOccupiedSpace.body.id,
         });
+      // A genuinely vacant space (no membership at all) so vacant/occupied
+      // still differ in this summary.
+      await request(app)
+        .post(`/api/v1/properties/${propertyRes.body.id}/spaces`)
+        .set(authHeader(accessToken))
+        .send({ name: 'Unit C', code: 'C', spaceType: 'APARTMENT' });
 
       await createRequest(accessToken, propertyRes.body.id, occupiedSpace.body.id, {
         category: 'PLUMBING',
@@ -410,10 +417,10 @@ describe('dashboard', () => {
       expect(res.status).toBe(200);
       expect(res.body.portfolio).toEqual({
         totalProperties: 1,
-        totalSpaces: 2,
-        occupiedSpaces: 1,
+        totalSpaces: 3,
+        occupiedSpaces: 2,
         vacantSpaces: 1,
-        occupancyRatePct: 50,
+        occupancyRatePct: 66.7,
       });
 
       expect(res.body.categoryBreakdown).toHaveLength(10);

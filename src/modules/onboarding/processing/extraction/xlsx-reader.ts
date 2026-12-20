@@ -34,7 +34,7 @@ export async function readXlsxAsRecords(
   fileBytes: Buffer,
 ): Promise<Array<{ sheetName: string; rows: Array<Record<string, string>> }>> {
   const workbook = await withTimeout(
-    () => XLSX.read(fileBytes, { type: 'buffer', cellFormula: false, cellHTML: false, cellText: true }),
+    () => XLSX.read(fileBytes, { type: 'buffer', cellFormula: false, cellHTML: false, cellText: true, cellDates: true }),
     env.ONBOARDING_XLSX_PARSE_TIMEOUT_MS,
     'XLSX parse',
   );
@@ -43,7 +43,12 @@ export async function readXlsxAsRecords(
     const sheet = workbook.Sheets[sheetName];
     if (!sheet) return { sheetName, rows: [] };
 
-    const matrix = XLSX.utils.sheet_to_json<string[]>(sheet, {
+    // cellDates + raw together (rather than relying on cellText's `.w`
+    // formatted string) means a genuinely date-typed cell comes back as a
+    // JS Date here, not the underlying day-count serial number (e.g.
+    // 46266) that `raw: true` alone would give — confirmed necessary
+    // against a real lease-start/lease-end date cell in a lot roll export.
+    const matrix = XLSX.utils.sheet_to_json<(string | number | Date)[]>(sheet, {
       header: 1,
       raw: true,
       defval: '',
@@ -55,11 +60,27 @@ export async function readXlsxAsRecords(
     }
     if (matrix.length === 0) return { sheetName, rows: [] };
 
-    const header = (matrix[0] ?? []).map((h) => String(h ?? '').trim().toLowerCase());
+    // SheetJS builds this Date using the cell's LOCAL calendar fields (the
+    // date a date-only cell actually names, with no time-of-day/timezone
+    // of its own) — formatting with .toISOString() would reinterpret those
+    // same fields as UTC and shift the result a day in either direction
+    // depending on the host's offset (confirmed: it shifted a real
+    // 2026-09-01 lease date to 2026-08-31 on this host's +10/+11 offset).
+    // Reading the Date back out via its local getters, not toISOString(),
+    // is what keeps the formatted string matching the cell's own date.
+    const cellToString = (cell: string | number | Date | undefined): string => {
+      if (!(cell instanceof Date)) return String(cell ?? '');
+      const year = cell.getFullYear();
+      const month = String(cell.getMonth() + 1).padStart(2, '0');
+      const day = String(cell.getDate()).padStart(2, '0');
+      return `${year}-${month}-${day}`;
+    };
+
+    const header = (matrix[0] ?? []).map((h) => cellToString(h).trim().toLowerCase());
     const rows = matrix.slice(1).map((row) => {
       const record: Record<string, string> = {};
       header.forEach((key, index) => {
-        record[key] = String(row[index] ?? '').trim();
+        record[key] = cellToString(row[index]).trim();
       });
       return record;
     });

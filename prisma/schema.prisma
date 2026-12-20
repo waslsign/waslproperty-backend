@@ -857,8 +857,10 @@ model FinancialOpeningBalance {
   organisationId  String
   propertyId      String
   financialFundId String   @unique
-  /// Must be >= 0 — validated at the Zod/service layer (no DB CHECK
-  /// constraint, matching the existing entitlementValue precedent).
+  /// Signed — a fund can genuinely be in deficit (overdrawn) at cutover
+  /// (ADR-033). OpeningJournalService.generate() posts the sign correctly
+  /// (crediting cash / debiting equity when negative) rather than ever
+  /// writing a negative debit/credit to the ledger itself.
   amount          Decimal  @db.Decimal(12, 2)
   asOfDate        DateTime @db.Date
   currencyCode    String
@@ -3644,6 +3646,11 @@ enum ActivityEventType {
   ONBOARDING_FINANCIAL_APPROVAL_INVALIDATED
   /// Phase 6 — OnboardingSessionService.activate.
   ONBOARDING_ACTIVATED
+  /// Post-activation — OnboardingPromotionService.confirmFinancialBudget
+  /// turning the read-only budgetLines/levyInstallments draft into a real
+  /// FinancialBudget (+ optional LevySchedule) once a human has confirmed
+  /// the fund/account mapping.
+  ONBOARDING_FINANCIAL_BUDGET_CONFIRMED
   /// M16.8+ — Accounts Payable Foundation.
   SUPPLIER_CREATED
   SUPPLIER_UPDATED

@@ -259,6 +259,10 @@ async function createSchemeReadyForLevies(
     await setLotPositions(accessToken, property.id, [{ spaceId, ...openingPosition }]);
   }
 
+  // ADR-034 — reconciliation requires an OPEN accounting period covering
+  // both the cutover date and the financial year start date before
+  // activation.
+  await createPeriod(accessToken, property.id, '2026-07-01', '2026-12-31');
   const activation = await activateFinancialSetup(accessToken, property.id);
   expect(activation.status).toBe(200);
   const funds = activation.body.funds as Array<{ id: string; fundType: string }>;
@@ -274,8 +278,6 @@ async function createSchemeReadyForLevies(
   await upsertPostingProfile(accessToken, property.id, { role: 'LEVY_INCOME', financialFundId: administrationFundId, accountId: income.id });
   await upsertPostingProfile(accessToken, property.id, { role: 'LOT_LEVY_RECEIVABLE', financialFundId: capitalWorksFundId, accountId: cwReceivable.id });
   await upsertPostingProfile(accessToken, property.id, { role: 'LEVY_INCOME', financialFundId: capitalWorksFundId, accountId: cwIncome.id });
-
-  await createPeriod(accessToken, property.id, '2026-07-01', '2026-12-31');
 
   return { property, spaceId, administrationFundId, capitalWorksFundId, income, cwIncome };
 }

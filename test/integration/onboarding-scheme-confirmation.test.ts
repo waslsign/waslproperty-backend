@@ -364,6 +364,62 @@ describe('OnboardingPromotionService — People & Ownership', () => {
     expect(stillActiveOwners).toHaveLength(2);
   });
 
+  it('splits a joint owner cell\'s per-person email/phone in parallel with the name split, but keeps a single shared value applied to every person', async () => {
+    const owner = await registerAuOrg();
+    const session = await createSession(owner.accessToken);
+    const { property } = await confirmSimpleScheme(owner.accessToken, session.id);
+    const spaces = await testPrisma.space.findMany({ where: { propertyId: property.id } });
+    const lot1 = spaces.find((s) => s.lotNumber === '1')!;
+    const lot2 = spaces.find((s) => s.lotNumber === '2')!;
+
+    await seedDocument(owner.organisationId, owner.userId, session.id, 'STRATA_ROLL_OR_LOT_ROLL', [
+      // Lot 1: the roll names one email/phone per joint owner, joined the
+      // same way as their names — must be split 1:1, not duplicated.
+      { fieldPath: 'lots[0].lotNumber', value: '1' },
+      { fieldPath: 'lots[0].ownerName', value: 'Chandrphu Place & Rubina Shetty' },
+      { fieldPath: 'lots[0].contactEmail', value: 'chandrubharathy@live.com;rubina.selvan19@example.com' },
+      { fieldPath: 'lots[0].contactPhone', value: '0466988256, 0493311110' },
+      // Lot 2: a single shared email/phone with no delimiter (e.g. a
+      // couple who both use one address) — still applied to both.
+      { fieldPath: 'lots[1].lotNumber', value: '2' },
+      { fieldPath: 'lots[1].ownerName', value: 'Ning Li & Dong Lee' },
+      { fieldPath: 'lots[1].contactEmail', value: 'ningt@example.com' },
+      { fieldPath: 'lots[1].contactPhone', value: '430461105' },
+    ]);
+
+    const draftRes = await request(app)
+      .get(`/api/v1/onboarding-sessions/${session.id}/people-draft`)
+      .set(authHeader(owner.accessToken));
+    expect(draftRes.status).toBe(200);
+
+    const lot1Owners = draftRes.body.owners.filter((o: { spaceId: string }) => o.spaceId === lot1.id);
+    expect(lot1Owners).toHaveLength(2);
+    const chandrphu = lot1Owners.find((o: { firstName: string }) => o.firstName === 'Chandrphu');
+    const rubina = lot1Owners.find((o: { firstName: string }) => o.firstName === 'Rubina');
+    expect(chandrphu).toMatchObject({ email: 'chandrubharathy@live.com', phone: '0466988256' });
+    expect(rubina).toMatchObject({ email: 'rubina.selvan19@example.com', phone: '0493311110' });
+
+    const lot2Owners = draftRes.body.owners.filter((o: { spaceId: string }) => o.spaceId === lot2.id);
+    expect(lot2Owners).toHaveLength(2);
+    expect(lot2Owners.every((o: { email: string }) => o.email === 'ningt@example.com')).toBe(true);
+    expect(lot2Owners.every((o: { phone: string }) => o.phone === '430461105')).toBe(true);
+
+    // Submitting the per-person-split draft as-is must pass email
+    // validation (this is the real failure this fix resolves — before
+    // it, both joint owners on a lot like Lot 1 got the whole joined
+    // string, which isn't a valid single email address).
+    const confirmRes = await request(app)
+      .post(`/api/v1/onboarding-sessions/${session.id}/confirm-people`)
+      .set(authHeader(owner.accessToken))
+      .send({
+        owners: [
+          { firstName: 'Chandrphu', lastName: 'Place', email: chandrphu.email, phone: chandrphu.phone, spaceId: lot1.id, ownershipSharePercent: 50 },
+          { firstName: 'Rubina', lastName: 'Shetty', email: rubina.email, phone: rubina.phone, spaceId: lot1.id, ownershipSharePercent: 50 },
+        ],
+      });
+    expect(confirmRes.status).toBe(200);
+  });
+
   it('rejects known ownership shares that already exceed 100%, even while another owner on the same lot has no share recorded', async () => {
     const owner = await registerAuOrg();
     const session = await createSession(owner.accessToken);
@@ -432,6 +488,189 @@ describe('OnboardingPromotionService — People & Ownership', () => {
       activeOwners.filter((m) => m.contact.firstName === 'Jane').map((m) => m.contactId),
     );
     expect(janeContacts.size).toBe(1);
+  });
+
+  it('surfaces a tenant named on the Strata/Lot Roll as a read-only suggestion, and never fabricates one for a lot the roll names no tenant for', async () => {
+    const owner = await registerAuOrg();
+    const session = await createSession(owner.accessToken);
+    const { property } = await confirmSimpleScheme(owner.accessToken, session.id);
+    const spaces = await testPrisma.space.findMany({ where: { propertyId: property.id } });
+    const lot1 = spaces.find((s) => s.lotNumber === '1')!;
+    const lot2 = spaces.find((s) => s.lotNumber === '2')!;
+
+    await seedDocument(owner.organisationId, owner.userId, session.id, 'STRATA_ROLL_OR_LOT_ROLL', [
+      { fieldPath: 'lots[0].lotNumber', value: '1' },
+      { fieldPath: 'lots[0].ownerName', value: 'Alice Owner' },
+      { fieldPath: 'lots[0].occupancyType', value: 'Leased' },
+      { fieldPath: 'lots[0].tenantName', value: 'Steven Walker' },
+      { fieldPath: 'lots[0].tenantContactEmail', value: 'steven@example.com' },
+      { fieldPath: 'lots[0].tenantContactPhone', value: '0412345678' },
+      { fieldPath: 'lots[0].leaseStartDate', value: '2026-09-01' },
+      { fieldPath: 'lots[0].leaseEndDate', value: '2027-08-31' },
+      { fieldPath: 'lots[1].lotNumber', value: '2' },
+      { fieldPath: 'lots[1].ownerName', value: 'Carol NoEmail' },
+      { fieldPath: 'lots[1].occupancyType', value: 'Owner Occupied' },
+    ]);
+
+    const draftRes = await request(app)
+      .get(`/api/v1/onboarding-sessions/${session.id}/people-draft`)
+      .set(authHeader(owner.accessToken));
+    expect(draftRes.status).toBe(200);
+    expect(draftRes.body.tenants).toHaveLength(1);
+    expect(draftRes.body.tenants[0]).toMatchObject({
+      firstName: 'Steven',
+      lastName: 'Walker',
+      spaceId: lot1.id,
+      email: 'steven@example.com',
+      phone: '0412345678',
+      leaseStartDate: '2026-09-01',
+      leaseEndDate: '2027-08-31',
+    });
+    // Lot 2 is Owner Occupied with no tenant columns filled in at all —
+    // occupancyType alone must never be read as implying a tenant exists.
+    expect(draftRes.body.tenants.some((t: { spaceId: string }) => t.spaceId === lot2.id)).toBe(false);
+  });
+
+  it('creates a TENANT membership independently of owners, ends a tenant removed from a later resubmission, and leaves existing tenants untouched when a later confirmation omits tenants entirely', async () => {
+    const owner = await registerAuOrg();
+    const session = await createSession(owner.accessToken);
+    const { property } = await confirmSimpleScheme(owner.accessToken, session.id);
+    const lot1 = await testPrisma.space.findFirstOrThrow({ where: { propertyId: property.id, lotNumber: '1' } });
+
+    const confirmRes = await request(app)
+      .post(`/api/v1/onboarding-sessions/${session.id}/confirm-people`)
+      .set(authHeader(owner.accessToken))
+      .send({
+        owners: [{ firstName: 'Alice', lastName: 'Owner', email: 'alice@example.com', spaceId: lot1.id }],
+        tenants: [
+          { firstName: 'Steven', lastName: 'Walker', email: 'steven@example.com', spaceId: lot1.id },
+          { firstName: 'Priya', lastName: 'Nair', spaceId: lot1.id },
+        ],
+      });
+    expect(confirmRes.status).toBe(200);
+
+    const activeTenants = await testPrisma.propertyMembership.findMany({
+      where: { propertyId: property.id, role: 'TENANT', status: 'ACTIVE' },
+      include: { contact: true },
+    });
+    expect(activeTenants).toHaveLength(2);
+    expect(activeTenants.every((t) => t.ownershipSharePercent === null)).toBe(true);
+
+    // Resubmit without Priya (she moved out) — ended, never hard-deleted,
+    // same discipline as owners.
+    const secondConfirm = await request(app)
+      .post(`/api/v1/onboarding-sessions/${session.id}/confirm-people`)
+      .set(authHeader(owner.accessToken))
+      .send({
+        owners: [{ firstName: 'Alice', lastName: 'Owner', email: 'alice@example.com', spaceId: lot1.id }],
+        tenants: [{ firstName: 'Steven', lastName: 'Walker', email: 'steven@example.com', spaceId: lot1.id }],
+      });
+    expect(secondConfirm.status).toBe(200);
+
+    const priyaMembership = await testPrisma.propertyMembership.findFirst({
+      where: { propertyId: property.id, role: 'TENANT', contact: { firstName: 'Priya' } },
+    });
+    expect(priyaMembership?.status).toBe('ENDED');
+
+    // A later confirmation that omits `tenants` entirely (e.g. a plain
+    // owners-only resubmission) must leave Steven's still-active tenancy
+    // alone — omitted is "this step didn't touch tenants", not "end them".
+    const ownersOnlyConfirm = await request(app)
+      .post(`/api/v1/onboarding-sessions/${session.id}/confirm-people`)
+      .set(authHeader(owner.accessToken))
+      .send({ owners: [{ firstName: 'Alice', lastName: 'Owner', email: 'alice@example.com', spaceId: lot1.id }] });
+    expect(ownersOnlyConfirm.status).toBe(200);
+
+    const stevenMembership = await testPrisma.propertyMembership.findFirst({
+      where: { propertyId: property.id, role: 'TENANT', contact: { firstName: 'Steven' } },
+    });
+    expect(stevenMembership?.status).toBe('ACTIVE');
+  });
+});
+
+describe('OnboardingPromotionService — Financial Draft', () => {
+  async function confirmSimpleScheme(accessToken: string, sessionId: string) {
+    const res = await request(app)
+      .post(`/api/v1/onboarding-sessions/${sessionId}/confirm-scheme`)
+      .set(authHeader(accessToken))
+      .send({
+        name: 'Test Scheme',
+        code: `TEST-${Math.random().toString(36).slice(2)}`,
+        addressLine1: '1 Test St',
+        city: 'Sydney',
+        country: 'Australia',
+        propertyType: 'RESIDENTIAL',
+        lots: [
+          { kind: 'new', name: 'Lot 1', code: 'LOT-1', spaceType: 'APARTMENT', lotNumber: '1', unitsOfEntitlement: 500 },
+        ],
+      });
+    expect(res.status).toBe(200);
+    return res.body as { property: { id: string }; session: { id: string } };
+  }
+
+  it("surfaces the approved Budget & Levy Schedule's budget lines and levy instalments as read-only suggestions, never merging rows from different lines together", async () => {
+    const owner = await registerAuOrg();
+    const session = await createSession(owner.accessToken);
+    await confirmSimpleScheme(owner.accessToken, session.id);
+
+    await seedDocument(owner.organisationId, owner.userId, session.id, 'APPROVED_BUDGET_OR_LEVY_SCHEDULE', [
+      { fieldPath: 'financialYearStart', value: '2026-07-01' },
+      { fieldPath: 'financialYearEnd', value: '2027-06-30' },
+      { fieldPath: 'budgetLines[0].fundName', value: 'Administration Fund' },
+      { fieldPath: 'budgetLines[0].category', value: 'Insurance' },
+      { fieldPath: 'budgetLines[0].plannedAmount', value: 12000 },
+      { fieldPath: 'budgetLines[1].fundName', value: 'Capital Works Fund' },
+      { fieldPath: 'budgetLines[1].category', value: 'Lift maintenance' },
+      { fieldPath: 'budgetLines[1].plannedAmount', value: 8000 },
+      { fieldPath: 'levyInstallments[0].dueDate', value: '2026-07-01' },
+      { fieldPath: 'levyInstallments[0].amount', value: 5000 },
+      { fieldPath: 'levyInstallments[0].fundName', value: 'Administration Fund' },
+      { fieldPath: 'levyInstallments[1].dueDate', value: '2026-10-01' },
+      { fieldPath: 'levyInstallments[1].amount', value: 5000 },
+      { fieldPath: 'levyInstallments[1].fundName', value: 'Administration Fund' },
+    ]);
+
+    const res = await request(app)
+      .get(`/api/v1/onboarding-sessions/${session.id}/financial-draft`)
+      .set(authHeader(owner.accessToken));
+
+    expect(res.status).toBe(200);
+    expect(res.body.financialYearStartDate).toMatchObject({ suggested: '2026-07-01', conflict: false });
+    expect(res.body.financialYearEndDate).toMatchObject({ suggested: '2027-06-30', conflict: false });
+
+    expect(res.body.budgetLines).toHaveLength(2);
+    expect(res.body.budgetLines).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ fundName: 'Administration Fund', category: 'Insurance', plannedAmount: 12000 }),
+        expect.objectContaining({
+          fundName: 'Capital Works Fund',
+          category: 'Lift maintenance',
+          plannedAmount: 8000,
+        }),
+      ]),
+    );
+
+    expect(res.body.levyInstallments).toHaveLength(2);
+    expect(res.body.levyInstallments).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ dueDate: '2026-07-01', amount: 5000, fundName: 'Administration Fund' }),
+        expect.objectContaining({ dueDate: '2026-10-01', amount: 5000, fundName: 'Administration Fund' }),
+      ]),
+    );
+  });
+
+  it('never invents a budget line from a row missing its category, and leaves both arrays empty when no such document was uploaded', async () => {
+    const owner = await registerAuOrg();
+    const session = await createSession(owner.accessToken);
+    await confirmSimpleScheme(owner.accessToken, session.id);
+
+    const res = await request(app)
+      .get(`/api/v1/onboarding-sessions/${session.id}/financial-draft`)
+      .set(authHeader(owner.accessToken));
+
+    expect(res.status).toBe(200);
+    expect(res.body.budgetLines).toEqual([]);
+    expect(res.body.levyInstallments).toEqual([]);
   });
 });
 

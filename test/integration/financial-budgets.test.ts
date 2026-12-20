@@ -114,6 +114,15 @@ async function activateFinancialSetup(accessToken: string, propertyId: string) {
     .set(authHeader(accessToken));
 }
 
+async function createPeriod(accessToken: string, propertyId: string, startDate: string, endDate: string) {
+  const res = await request(app)
+    .post(`/api/v1/properties/${propertyId}/financials/periods`)
+    .set(authHeader(accessToken))
+    .send({ startDate, endDate });
+  expect(res.status).toBe(201);
+  return res.body as { id: string; status: string };
+}
+
 /** Drives a property all the way through strata + financial onboarding to
  * ACTIVE financial management — the precondition every budget test needs,
  * since a budget can only be created once financial setup is ACTIVE. */
@@ -136,6 +145,10 @@ async function createActiveFinancialProperty(accessToken: string) {
       asOfDate: '2026-10-01',
     })),
   );
+  // ADR-034 — reconciliation requires an OPEN accounting period covering
+  // both the cutover date and the financial year start date before
+  // activation.
+  await createPeriod(accessToken, property.id, '2026-07-01', '2026-12-31');
   const activation = await activateFinancialSetup(accessToken, property.id);
   expect(activation.status).toBe(200);
   const funds = activation.body.funds as Array<{ id: string; fundType: string }>;
