@@ -511,11 +511,220 @@ describe('maintenance requests', () => {
       expect(byPriority.body.total).toBe(1);
       expect(byPriority.body.items[0].title).toBe('Leaky tap');
 
+      const byPriorityCsv = await request(app)
+        .get('/api/v1/maintenance-requests?priority=LOW,HIGH')
+        .set(authHeader(ownerToken));
+      expect(byPriorityCsv.body.total).toBe(2);
+
       const bySpace = await request(app)
         .get(`/api/v1/maintenance-requests?spaceId=${spaceId}`)
         .set(authHeader(ownerToken));
       expect(bySpace.body.total).toBe(1);
       expect(bySpace.body.items[0].title).toBe('Bedroom AC leaking');
+    });
+  });
+
+  describe('assignment (M1)', () => {
+    /** Creates a PROPERTY_MANAGER persona with an active membership on the
+     * given property, returning a ready-to-use access token and userId. */
+    async function setupPropertyManager(
+      ownerToken: string,
+      organisationId: string,
+      propertyId: string,
+    ) {
+      const manager = await createPlainUser();
+      const addRes = await request(app)
+        .post(`/api/v1/properties/${propertyId}/memberships`)
+        .set(authHeader(ownerToken))
+        .send({
+          email: manager.email,
+          firstName: 'Priya',
+          lastName: 'Manager',
+          role: 'PROPERTY_MANAGER',
+        });
+      const contactId = addRes.body.contactId as string;
+      const accessToken = residentAccessToken(manager.userId, organisationId, contactId);
+      return { userId: manager.userId, accessToken };
+    }
+
+    it('lets staff assign a request to a property manager with access, and notifies them', async () => {
+      const { accessToken: ownerToken, organisationId } = await registerTestUser(app);
+      const { propertyId } = await setupPropertyAndSpace(ownerToken);
+      const manager = await setupPropertyManager(ownerToken, organisationId, propertyId);
+
+      const createRes = await request(app)
+        .post('/api/v1/maintenance-requests')
+        .set(authHeader(ownerToken))
+        .send({ propertyId, ...validRequestPayload });
+
+      const res = await request(app)
+        .patch(`/api/v1/maintenance-requests/${createRes.body.id}/assign`)
+        .set(authHeader(ownerToken))
+        .send({ assignedToUserId: manager.userId });
+
+      expect(res.status).toBe(200);
+      expect(res.body.assignedTo.id).toBe(manager.userId);
+
+      const activity = await request(app)
+        .get(`/api/v1/properties/${propertyId}/activity`)
+        .set(authHeader(ownerToken));
+      expect(
+        activity.body.items.some(
+          (item: { eventType: string }) => item.eventType === 'MAINTENANCE_REQUEST_ASSIGNED',
+        ),
+      ).toBe(true);
+    });
+
+    it('rejects assigning to a user with no access to the property', async () => {
+      const { accessToken: ownerToken } = await registerTestUser(app);
+      const { propertyId } = await setupPropertyAndSpace(ownerToken);
+      const outsider = await createPlainUser();
+
+      const createRes = await request(app)
+        .post('/api/v1/maintenance-requests')
+        .set(authHeader(ownerToken))
+        .send({ propertyId, ...validRequestPayload });
+
+      const res = await request(app)
+        .patch(`/api/v1/maintenance-requests/${createRes.body.id}/assign`)
+        .set(authHeader(ownerToken))
+        .send({ assignedToUserId: outsider.userId });
+
+      expect(res.status).toBe(422);
+    });
+
+    it('rejects assigning to a user from a different organisation', async () => {
+      const { accessToken: ownerToken } = await registerTestUser(app);
+      const { propertyId } = await setupPropertyAndSpace(ownerToken);
+      const { userId: otherOrgUserId } = await registerTestUser(app, {
+        organisationName: 'A Different Org',
+      });
+
+      const createRes = await request(app)
+        .post('/api/v1/maintenance-requests')
+        .set(authHeader(ownerToken))
+        .send({ propertyId, ...validRequestPayload });
+
+      const res = await request(app)
+        .patch(`/api/v1/maintenance-requests/${createRes.body.id}/assign`)
+        .set(authHeader(ownerToken))
+        .send({ assignedToUserId: otherOrgUserId });
+
+      expect(res.status).toBe(422);
+    });
+
+    it('rejects a resident attempting to assign a request', async () => {
+      const { accessToken: ownerToken, organisationId } = await registerTestUser(app);
+      const { propertyId, spaceId } = await setupPropertyAndSpace(ownerToken);
+      const resident = await setupResidentOnSpace(ownerToken, organisationId, propertyId, spaceId);
+      const manager = await setupPropertyManager(ownerToken, organisationId, propertyId);
+
+      const createRes = await request(app)
+        .post('/api/v1/maintenance-requests')
+        .set(authHeader(resident.accessToken))
+        .send({ propertyId, spaceId, ...validRequestPayload });
+
+      const res = await request(app)
+        .patch(`/api/v1/maintenance-requests/${createRes.body.id}/assign`)
+        .set(authHeader(resident.accessToken))
+        .send({ assignedToUserId: manager.userId });
+
+      expect(res.status).toBe(403);
+    });
+
+    it('unassigns a request by passing assignedToUserId: null', async () => {
+      const { accessToken: ownerToken, organisationId } = await registerTestUser(app);
+      const { propertyId } = await setupPropertyAndSpace(ownerToken);
+      const manager = await setupPropertyManager(ownerToken, organisationId, propertyId);
+
+      const createRes = await request(app)
+        .post('/api/v1/maintenance-requests')
+        .set(authHeader(ownerToken))
+        .send({ propertyId, ...validRequestPayload, assignedToUserId: manager.userId });
+      expect(createRes.body.assignedTo.id).toBe(manager.userId);
+
+      const res = await request(app)
+        .patch(`/api/v1/maintenance-requests/${createRes.body.id}/assign`)
+        .set(authHeader(ownerToken))
+        .send({ assignedToUserId: null });
+
+      expect(res.status).toBe(200);
+      expect(res.body.assignedTo).toBeNull();
+    });
+
+    it('lets a staff creator log a job on behalf of a named reporter with separate contact details', async () => {
+      const { accessToken: ownerToken } = await registerTestUser(app);
+      const { propertyId } = await setupPropertyAndSpace(ownerToken);
+
+      const res = await request(app)
+        .post('/api/v1/maintenance-requests')
+        .set(authHeader(ownerToken))
+        .send({
+          propertyId,
+          ...validRequestPayload,
+          reportedOnBehalfOfName: 'Omar Owner',
+          reportedOnBehalfOfContact: 'omar@example.com',
+        });
+
+      expect(res.status).toBe(201);
+      expect(res.body.reportedOnBehalfOfName).toBe('Omar Owner');
+      expect(res.body.reportedOnBehalfOfContact).toBe('omar@example.com');
+      // The logging staff member's own identity is untouched.
+      expect(res.body.reportedBy).not.toBeNull();
+    });
+
+    it('ignores staff-only fields when a resident creates their own request', async () => {
+      const { accessToken: ownerToken, organisationId } = await registerTestUser(app);
+      const { propertyId, spaceId } = await setupPropertyAndSpace(ownerToken);
+      const resident = await setupResidentOnSpace(ownerToken, organisationId, propertyId, spaceId);
+      const manager = await setupPropertyManager(ownerToken, organisationId, propertyId);
+
+      const res = await request(app)
+        .post('/api/v1/maintenance-requests')
+        .set(authHeader(resident.accessToken))
+        .send({
+          propertyId,
+          spaceId,
+          ...validRequestPayload,
+          assignedToUserId: manager.userId,
+          reportedOnBehalfOfName: 'Someone Else',
+        });
+
+      expect(res.status).toBe(201);
+      expect(res.body.assignedTo).toBeNull();
+      expect(res.body.reportedOnBehalfOfName).toBeNull();
+    });
+
+    it('rejects assigning or editing a CLOSED request (REQ-11-04)', async () => {
+      const { accessToken: ownerToken, organisationId } = await registerTestUser(app);
+      const { propertyId } = await setupPropertyAndSpace(ownerToken);
+      const manager = await setupPropertyManager(ownerToken, organisationId, propertyId);
+
+      const createRes = await request(app)
+        .post('/api/v1/maintenance-requests')
+        .set(authHeader(ownerToken))
+        .send({ propertyId, ...validRequestPayload });
+      const id = createRes.body.id as string;
+
+      for (const status of ['UNDER_REVIEW', 'IN_PROGRESS', 'RESOLVED', 'CLOSED']) {
+        const transition = await request(app)
+          .patch(`/api/v1/maintenance-requests/${id}/status`)
+          .set(authHeader(ownerToken))
+          .send({ status });
+        expect(transition.status).toBe(200);
+      }
+
+      const assignRes = await request(app)
+        .patch(`/api/v1/maintenance-requests/${id}/assign`)
+        .set(authHeader(ownerToken))
+        .send({ assignedToUserId: manager.userId });
+      expect(assignRes.status).toBe(409);
+
+      const updateRes = await request(app)
+        .patch(`/api/v1/maintenance-requests/${id}`)
+        .set(authHeader(ownerToken))
+        .send({ title: 'Edited after close' });
+      expect(updateRes.status).toBe(409);
     });
   });
 });

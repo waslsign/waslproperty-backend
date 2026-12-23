@@ -9,8 +9,20 @@ export const createMaintenanceRequestSchema = z.object({
   description: z.string().trim().min(1).max(4000),
   category: z.nativeEnum(MaintenanceCategory),
   priority: z.nativeEnum(MaintenancePriority),
+  // Staff-only fields (silently ignored for a resident caller — see
+  // MaintenanceService.create): internal job creation, M1.
+  assignedToUserId: z.string().trim().min(1).optional(),
+  /// Set when a staff member is logging the job on behalf of an owner,
+  /// tenant, or external party rather than reporting it themselves.
+  reportedOnBehalfOfName: z.string().trim().min(1).max(160).optional(),
+  reportedOnBehalfOfContact: z.string().trim().min(1).max(160).optional(),
 });
 export type CreateMaintenanceRequestInput = z.infer<typeof createMaintenanceRequestSchema>;
+
+export const assignMaintenanceRequestSchema = z.object({
+  assignedToUserId: z.string().trim().min(1).nullable(),
+});
+export type AssignMaintenanceRequestInput = z.infer<typeof assignMaintenanceRequestSchema>;
 
 export const updateMaintenanceRequestSchema = z.object({
   title: z.string().trim().min(1).max(160).optional(),
@@ -32,7 +44,7 @@ export const maintenanceRequestQuerySchema = z.object({
   propertyId: z.string().trim().min(1).optional(),
   spaceId: z.string().trim().min(1).optional(),
   status: csvEnum(MaintenanceRequestStatus).optional(),
-  priority: z.nativeEnum(MaintenancePriority).optional(),
+  priority: csvEnum(MaintenancePriority).optional(),
   category: z.nativeEnum(MaintenanceCategory).optional(),
 });
 export type MaintenanceRequestQuery = z.infer<typeof maintenanceRequestQuerySchema>;

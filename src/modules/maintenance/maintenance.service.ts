@@ -1,6 +1,6 @@
 import type { MaintenanceRequestStatus, Prisma, PrismaClient } from '@prisma/client';
 import { recordActivity } from '../activity/activity.js';
-import { ConflictError, ForbiddenError, NotFoundError } from '../../errors/AppError.js';
+import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '../../errors/AppError.js';
 import type { PaginatedResult } from '../../lib/pagination.js';
 import { withPublicReference } from '../../lib/public-reference.js';
 import type { AuthContext } from '../../middlewares/auth.middleware.js';
@@ -8,15 +8,41 @@ import { notifyOrgStaff, notifyUser } from '../notifications/notifications.js';
 import { residentWorkOrderStatusLabel } from '../work-orders/work-orders.service.js';
 import { AuthorizationService } from '../authorization/authorization.service.js';
 import type {
+  AssignMaintenanceRequestInput,
   CreateMaintenanceRequestInput,
   MaintenanceRequestQuery,
   UpdateMaintenanceRequestInput,
 } from './maintenance.schemas.js';
 
 const requestInclude = {
-  property: { select: { id: true, publicReference: true, name: true, code: true } },
-  space: { select: { id: true, publicReference: true, name: true, code: true } },
+  property: {
+    select: {
+      id: true,
+      publicReference: true,
+      name: true,
+      code: true,
+      // M1 — scheme/strata identification for the job location display
+      // (Ticket 1d); null on every non-strata property, unchanged.
+      isStrataManaged: true,
+      strataPlanNumber: true,
+      strataSchemeName: true,
+    },
+  },
+  space: {
+    select: {
+      id: true,
+      publicReference: true,
+      name: true,
+      code: true,
+      // M1 — distinguishes a lot-specific job from a common-property one
+      // (Ticket 1d); both null/UNCLASSIFIED on a non-strata property.
+      isStrataLot: true,
+      lotNumber: true,
+      strataClassification: true,
+    },
+  },
   reportedBy: { select: { id: true, firstName: true, lastName: true, email: true } },
+  assignedTo: { select: { id: true, firstName: true, lastName: true, email: true } },
 } satisfies Prisma.MaintenanceRequestInclude;
 
 /**
@@ -103,6 +129,40 @@ export class MaintenanceService {
     }
   }
 
+  /** Builds the synthetic AuthContext `can()` expects for a user who is not
+   * the current caller (e.g. a prospective assignee) — resolves their own
+   * org-level role (if any) and property-contact id the same way
+   * `authenticate` would for their own session. */
+  private async resolveAuthContextFor(organisationId: string, userId: string): Promise<AuthContext> {
+    const [orgMembership, contact] = await Promise.all([
+      this.prisma.organisationMembership.findFirst({
+        where: { organisationId, userId, status: 'ACTIVE' },
+      }),
+      this.prisma.propertyContact.findFirst({ where: { organisationId, userId } }),
+    ]);
+    return {
+      userId,
+      organisationId,
+      orgRole: orgMembership?.role ?? null,
+      propertyContactId: contact?.id ?? null,
+    };
+  }
+
+  /** M1 (Ticket 1a) — a job may only be assigned to someone who belongs to
+   * this organisation AND already has at least maintenance.view access to
+   * the job's property; assigning to an outsider, or to an in-org user
+   * with no access to this property, is rejected here. */
+  private async assertAssigneeEligible(organisationId: string, assigneeUserId: string, propertyId: string) {
+    const assigneeAuth = await this.resolveAuthContextFor(organisationId, assigneeUserId);
+    if (!assigneeAuth.orgRole && !assigneeAuth.propertyContactId) {
+      throw new ValidationError('The assignee does not belong to this organisation');
+    }
+    const eligible = await this.authz.can(assigneeAuth, 'maintenance.view', propertyId);
+    if (!eligible) {
+      throw new ValidationError('The assignee does not have access to this property');
+    }
+  }
+
   async create(organisationId: string, auth: AuthContext, input: CreateMaintenanceRequestInput) {
     const property = await this.assertPropertyInOrg(organisationId, input.propertyId);
 
@@ -110,8 +170,17 @@ export class MaintenanceService {
       await this.assertSpaceInProperty(organisationId, input.propertyId, input.spaceId);
     }
 
-    const isResident = !auth.orgRole;
-    if (isResident) {
+    // Exact prior behaviour for any orgRole-bearing session (OWNER/ADMIN/
+    // MEMBER) — never narrowed. Additionally (M1 Ticket 1): a property-
+    // scoped user who holds maintenance.manage on this specific property
+    // (e.g. PROPERTY_MANAGER/FACILITY_MANAGER) is now also treated as a
+    // staff creator, not funnelled through the resident-contact check.
+    const isOrgRoleStaff = Boolean(auth.orgRole);
+    const canManageAsPropertyStaff =
+      !isOrgRoleStaff && (await this.authz.can(auth, 'maintenance.manage', input.propertyId));
+    const isStaffCreator = isOrgRoleStaff || canManageAsPropertyStaff;
+
+    if (!isStaffCreator) {
       await this.assertResidentCanReport(
         organisationId,
         auth.userId,
@@ -119,6 +188,17 @@ export class MaintenanceService {
         input.spaceId,
       );
     }
+
+    // Staff-only fields (Tickets 1/1a/1c) — silently dropped for a resident
+    // caller regardless of what the request body contains.
+    if (isStaffCreator && input.assignedToUserId) {
+      await this.assertAssigneeEligible(organisationId, input.assignedToUserId, input.propertyId);
+    }
+    const assignedToUserId = isStaffCreator ? (input.assignedToUserId ?? null) : null;
+    const reportedOnBehalfOfName = isStaffCreator ? (input.reportedOnBehalfOfName ?? null) : null;
+    const reportedOnBehalfOfContact = isStaffCreator
+      ? (input.reportedOnBehalfOfContact ?? null)
+      : null;
 
     return this.prisma.$transaction(async (tx) => {
       const request = await withPublicReference('MR', (publicReference) =>
@@ -129,6 +209,9 @@ export class MaintenanceService {
             propertyId: input.propertyId,
             spaceId: input.spaceId ?? null,
             reportedByUserId: auth.userId,
+            assignedToUserId,
+            reportedOnBehalfOfName,
+            reportedOnBehalfOfContact,
             title: input.title,
             description: input.description,
             category: input.category,
@@ -164,7 +247,97 @@ export class MaintenanceService {
         { excludeUserId: auth.userId },
       );
 
+      if (assignedToUserId && assignedToUserId !== auth.userId) {
+        await recordActivity(tx, {
+          organisationId,
+          propertyId: input.propertyId,
+          spaceId: input.spaceId ?? null,
+          actorUserId: auth.userId,
+          eventType: 'MAINTENANCE_REQUEST_ASSIGNED',
+          entityType: 'MaintenanceRequest',
+          entityId: request.id,
+          title: `Maintenance request assigned to ${request.assignedTo?.firstName ?? 'a team member'}`,
+          description: request.title,
+        });
+        await notifyUser(tx, {
+          organisationId,
+          userId: assignedToUserId,
+          title: `You were assigned to '${request.title}'`,
+          entityType: 'MaintenanceRequest',
+          entityId: request.id,
+        });
+      }
+
       return request;
+    });
+  }
+
+  /** M1 (Tickets 1/1a/1b) — dedicated assignment endpoint, separate from
+   * the generic update() below: assignment has its own eligibility check,
+   * notification, and activity-log entry (assignment history), and a
+   * request can be unassigned by passing assignedToUserId: null. */
+  /** REQ-11-04 — once a request is CLOSED or CANCELLED, VALID_TRANSITIONS
+   * already blocks any further status move; this blocks every other kind
+   * of mutation (field edits, reassignment) a closed/terminal record could
+   * otherwise still have applied to it. */
+  private assertNotClosed(request: { status: MaintenanceRequestStatus }) {
+    if (request.status === 'CLOSED' || request.status === 'CANCELLED') {
+      throw new ConflictError(
+        `This request is ${formatStatusLabel(request.status)} and can no longer be modified`,
+      );
+    }
+  }
+
+  async assign(
+    organisationId: string,
+    auth: AuthContext,
+    requestId: string,
+    input: AssignMaintenanceRequestInput,
+  ) {
+    const request = await this.prisma.maintenanceRequest.findFirst({
+      where: { id: requestId, organisationId },
+    });
+    if (!request) {
+      throw new NotFoundError('Maintenance request not found');
+    }
+    this.assertNotClosed(request);
+
+    if (input.assignedToUserId) {
+      await this.assertAssigneeEligible(organisationId, input.assignedToUserId, request.propertyId);
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.maintenanceRequest.update({
+        where: { id: requestId },
+        data: { assignedToUserId: input.assignedToUserId },
+        include: requestInclude,
+      });
+
+      await recordActivity(tx, {
+        organisationId,
+        propertyId: request.propertyId,
+        spaceId: request.spaceId,
+        actorUserId: auth.userId,
+        eventType: 'MAINTENANCE_REQUEST_ASSIGNED',
+        entityType: 'MaintenanceRequest',
+        entityId: request.id,
+        title: input.assignedToUserId
+          ? `Maintenance request assigned to ${updated.assignedTo?.firstName ?? 'a team member'}`
+          : 'Maintenance request unassigned',
+        description: request.title,
+      });
+
+      if (input.assignedToUserId && input.assignedToUserId !== auth.userId) {
+        await notifyUser(tx, {
+          organisationId,
+          userId: input.assignedToUserId,
+          title: `You were assigned to '${request.title}'`,
+          entityType: 'MaintenanceRequest',
+          entityId: request.id,
+        });
+      }
+
+      return updated;
     });
   }
 
@@ -212,7 +385,7 @@ export class MaintenanceService {
 
     if (query.spaceId) where.spaceId = query.spaceId;
     if (query.status) where.status = { in: query.status };
-    if (query.priority) where.priority = query.priority;
+    if (query.priority) where.priority = { in: query.priority };
     if (query.category) where.category = query.category;
     if (query.search) {
       where.OR = [
@@ -343,6 +516,7 @@ export class MaintenanceService {
     if (!request) {
       throw new NotFoundError('Maintenance request not found');
     }
+    this.assertNotClosed(request);
 
     return this.prisma.$transaction(async (tx) => {
       const updated = await tx.maintenanceRequest.update({

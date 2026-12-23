@@ -33,6 +33,6 @@ export const workOrderQuerySchema = z.object({
   search: z.string().trim().min(1).optional(),
   propertyId: z.string().trim().min(1).optional(),
   status: csvEnum(WorkOrderStatus).optional(),
-  priority: z.nativeEnum(MaintenancePriority).optional(),
+  priority: csvEnum(MaintenancePriority).optional(),
 });
 export type WorkOrderQuery = z.infer<typeof workOrderQuerySchema>;

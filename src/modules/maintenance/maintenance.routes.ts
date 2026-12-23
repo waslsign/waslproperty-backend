@@ -10,6 +10,7 @@ import {
   registerMaintenanceAttachments,
 } from './attachments.controller.js';
 import {
+  assignMaintenanceRequest,
   createMaintenanceRequest,
   getMaintenanceRequest,
   listMaintenanceRequests,
@@ -42,6 +43,12 @@ maintenanceRouter.patch(
   resolveMaintenanceRequestReference('id'),
   requireCapability('maintenance.manage', fromMaintenanceRequestParam('id')),
   asyncHandler(updateMaintenanceRequest),
+);
+maintenanceRouter.patch(
+  '/:id/assign',
+  resolveMaintenanceRequestReference('id'),
+  requireCapability('maintenance.manage', fromMaintenanceRequestParam('id')),
+  asyncHandler(assignMaintenanceRequest),
 );
 
 maintenanceRouter.post(

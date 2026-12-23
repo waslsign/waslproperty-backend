@@ -3,6 +3,7 @@ import { UnauthorizedError } from '../../errors/AppError.js';
 import { getPrismaClient } from '../../lib/prisma.js';
 import { MaintenanceService } from './maintenance.service.js';
 import {
+  assignMaintenanceRequestSchema,
   createMaintenanceRequestSchema,
   maintenanceRequestQuerySchema,
   updateMaintenanceRequestSchema,
@@ -48,6 +49,18 @@ export async function updateMaintenanceRequestStatus(req: Request, res: Response
     auth.userId,
     req.params.id as string,
     input.status,
+  );
+  res.json(request);
+}
+
+export async function assignMaintenanceRequest(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const input = assignMaintenanceRequestSchema.parse(req.body);
+  const request = await maintenanceService.assign(
+    auth.organisationId,
+    auth,
+    req.params.id as string,
+    input,
   );
   res.json(request);
 }

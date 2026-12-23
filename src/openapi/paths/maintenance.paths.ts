@@ -4,6 +4,7 @@ import {
   registerAttachmentsSchema,
 } from '../../modules/maintenance/attachments.schemas.js';
 import {
+  assignMaintenanceRequestSchema,
   createMaintenanceRequestSchema,
   maintenanceRequestQuerySchema,
   updateMaintenanceRequestSchema,
@@ -104,7 +105,9 @@ registry.registerPath({
   operationId: 'updateMaintenanceRequest',
   tags: [TAG],
   summary: 'Updates a maintenance request’s details.',
-  description: 'Requires `maintenance.manage` on this request’s property.',
+  description:
+    'Requires `maintenance.manage` on this request’s property. Rejected once the request is ' +
+    'CLOSED or CANCELLED (REQ-11-04).',
   security: SECURITY_CUSTOMER,
   request: {
     params: requestIdParam,
@@ -115,6 +118,32 @@ registry.registerPath({
     401: commonErrors[401],
     403: commonErrors[403],
     404: commonErrors[404],
+    409: commonErrors[409],
+    422: commonErrors[422],
+  },
+});
+
+registry.registerPath({
+  method: 'patch',
+  path: '/maintenance-requests/{id}/assign',
+  operationId: 'assignMaintenanceRequest',
+  tags: [TAG],
+  summary: 'Assigns, reassigns, or unassigns a maintenance request to/from a staff member.',
+  description:
+    'Requires `maintenance.manage` on this request’s property. The assignee (if not null) must ' +
+    'belong to this organisation and already hold at least `maintenance.view` on this property. ' +
+    'Rejected once the request is CLOSED or CANCELLED (REQ-11-04).',
+  security: SECURITY_CUSTOMER,
+  request: {
+    params: requestIdParam,
+    body: { content: { 'application/json': { schema: assignMaintenanceRequestSchema } } },
+  },
+  responses: {
+    200: jsonContent(maintenanceRequestSchema, 'Updated.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
     422: commonErrors[422],
   },
 });

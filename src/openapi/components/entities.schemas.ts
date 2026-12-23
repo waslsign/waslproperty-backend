@@ -1118,8 +1118,17 @@ export const maintenanceRequestSchema = registry.register(
     publicReference: z.string().openapi({ example: 'MR-P8X3DF' }),
     propertyId: z.string(),
     spaceId: z.string().nullable(),
+    assignedToUserId: z.string().nullable().openapi({
+      description: 'M1 — the staff member currently responsible for this job, if assigned.',
+    }),
     title: z.string().openapi({ example: 'Leaking kitchen tap' }),
     description: z.string(),
+    reportedOnBehalfOfName: z.string().nullable().openapi({
+      description:
+        'M1 — set only when a staff member logged this job on behalf of an owner, tenant, or ' +
+        'external party rather than reporting it themselves.',
+    }),
+    reportedOnBehalfOfContact: z.string().nullable(),
     category: z.string().openapi({ example: 'PLUMBING' }),
     priority: z.enum(['LOW', 'MEDIUM', 'HIGH', 'URGENT']),
     status: z

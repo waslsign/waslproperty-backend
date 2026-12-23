@@ -154,7 +154,8 @@ model User {
   sessions                              Session[]
   propertyContacts                      PropertyContact[]
   activityEvents                        ActivityEvent[]
-  maintenanceRequests                   MaintenanceRequest[]
+  maintenanceRequests                   MaintenanceRequest[]              @relation("MaintenanceRequestReportedBy")
+  maintenanceRequestAssignments         MaintenanceRequest[]              @relation("MaintenanceRequestAssignedTo")
   maintenanceRequestAttachments         MaintenanceRequestAttachment[]
   sentContactInvites                    ContactInvite[]
   createdWorkOrders                     WorkOrder[]                       @relation("WorkOrderCreatedBy")
@@ -3428,6 +3429,7 @@ enum ActivityEventType {
   MAINTENANCE_REQUEST_STATUS_CHANGED
   MAINTENANCE_REQUEST_UPDATED
   MAINTENANCE_REQUEST_ATTACHMENTS_ADDED
+  MAINTENANCE_REQUEST_ASSIGNED
   WORK_ORDER_CREATED
   WORK_ORDER_STATUS_CHANGED
   CONTRACTOR_ASSIGNED
@@ -3716,9 +3718,21 @@ model MaintenanceRequest {
   propertyId       String
   spaceId          String?
   reportedByUserId String?
+  /// M1 (client maintenance-workflow milestone) — the staff member currently
+  /// responsible for the job. Null until first assigned; reassignment just
+  /// overwrites this (history lives in ActivityEvent, not here).
+  assignedToUserId String?
 
   title       String
   description String
+
+  /// M1 — set only when a staff member logs a job on behalf of someone else
+  /// (an owner, tenant, or external reporter) and captures that person's own
+  /// contact details, distinct from the logging staff user's own identity in
+  /// reportedByUserId. Null for the ordinary case (reporter == logged-in
+  /// user), which continues to derive contact info from that user's profile.
+  reportedOnBehalfOfName    String?
+  reportedOnBehalfOfContact String?
 
   category MaintenanceCategory
   priority MaintenancePriority
@@ -3741,7 +3755,8 @@ model MaintenanceRequest {
   organisation Organisation @relation(fields: [organisationId], references: [id])
   property     Property     @relation(fields: [propertyId], references: [id])
   space        Space?       @relation(fields: [spaceId], references: [id])
-  reportedBy   User?        @relation(fields: [reportedByUserId], references: [id])
+  reportedBy   User?        @relation("MaintenanceRequestReportedBy", fields: [reportedByUserId], references: [id])
+  assignedTo   User?        @relation("MaintenanceRequestAssignedTo", fields: [assignedToUserId], references: [id])
 
   attachments MaintenanceRequestAttachment[]
   workOrders  WorkOrder[]
@@ -3751,6 +3766,7 @@ model MaintenanceRequest {
   @@index([propertyId])
   @@index([spaceId])
   @@index([reportedByUserId])
+  @@index([assignedToUserId])
   @@map("maintenance_requests")
 }
 

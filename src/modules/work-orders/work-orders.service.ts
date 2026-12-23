@@ -218,7 +218,7 @@ export class WorkOrdersService {
     };
     if (query.propertyId) where.propertyId = query.propertyId;
     if (query.status) where.status = { in: query.status };
-    if (query.priority) where.priority = query.priority;
+    if (query.priority) where.priority = { in: query.priority };
     if (query.search) {
       where.OR = [
         { title: { contains: query.search, mode: 'insensitive' } },

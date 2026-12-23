@@ -337,6 +337,47 @@ describe('work orders', () => {
     );
   });
 
+  it('filters by a comma-separated list of priorities', async () => {
+    const { accessToken } = await registerTestUser(app);
+    const { propertyId, maintenanceRequestId: reqA } =
+      await setupPropertySpaceAndRequest(accessToken);
+    const high = await request(app).post('/api/v1/work-orders').set(authHeader(accessToken)).send({
+      maintenanceRequestId: reqA,
+      title: 'Repair AC',
+      description: 'Fix it.',
+      priority: 'HIGH',
+    });
+
+    const spaceRes = await request(app)
+      .post(`/api/v1/properties/${propertyId}/spaces`)
+      .set(authHeader(accessToken))
+      .send({ name: 'Apartment 2001', code: '2001', spaceType: 'APARTMENT' });
+    const reqBRes = await request(app)
+      .post('/api/v1/maintenance-requests')
+      .set(authHeader(accessToken))
+      .send({ ...validRequestPayload, propertyId, spaceId: spaceRes.body.id });
+    const low = await request(app).post('/api/v1/work-orders').set(authHeader(accessToken)).send({
+      maintenanceRequestId: reqBRes.body.id,
+      title: 'Repair heater',
+      description: 'Fix it.',
+      priority: 'LOW',
+    });
+
+    const singlePriority = await request(app)
+      .get('/api/v1/work-orders?priority=HIGH')
+      .set(authHeader(accessToken));
+    expect(singlePriority.status).toBe(200);
+    expect(singlePriority.body.items.map((w: { id: string }) => w.id)).toEqual([high.body.id]);
+
+    const multiPriority = await request(app)
+      .get('/api/v1/work-orders?priority=LOW,HIGH')
+      .set(authHeader(accessToken));
+    expect(multiPriority.status).toBe(200);
+    expect(multiPriority.body.items.map((w: { id: string }) => w.id).sort()).toEqual(
+      [high.body.id, low.body.id].sort(),
+    );
+  });
+
   it('denies resident access entirely', async () => {
     const { accessToken: ownerToken, organisationId } = await registerTestUser(app);
     const { propertyId, spaceId, maintenanceRequestId } =

@@ -1,0 +1,2 @@
+-- AlterEnum
+ALTER TYPE "ActivityEventType" ADD VALUE 'MAINTENANCE_REQUEST_ASSIGNED';
