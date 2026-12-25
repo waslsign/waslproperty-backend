@@ -263,6 +263,41 @@ another — the same convention as every other module in this codebase.
   gates M16.8's dispatch/retry/resolve-quarantine actions, the same tier as reconciliation
   completion)
 
+## Purchase commitments (maintenance-financial integration)
+
+Built in the separate Maintenance Workflow track's **M2** (not this program's own M16.x
+sequence — see `maintenance-m2-completion-report.md` and the traceability matrix's FIN-015/017
+rows), but documented here since it reuses this module's own patterns directly rather than
+inventing new ones, exactly as that track's own instructions required.
+
+`PurchaseCommitment` is an encumbrance-only side table bridging `MaintenanceRequest`/`WorkOrder` to
+a property's existing `FinancialFund`/`FinancialBudgetLine` — it never produces a `JournalEntry`.
+`Available Budget = plannedAmount - Actual(posted GL, via the same `JournalLine` aggregation
+`FinancialReportsService` already used, now shared via `journal-aggregation.ts`) - Outstanding
+(open commitments)`, computed read-time, matching ADR-018 D4's recommended formula — this is the
+first shipped consumer of that recommendation. A new `FinancialConfiguration.budgetControlMode`
+(`WARN`/`RESTRICT`, default `RESTRICT`) governs whether an over-budget commitment is blocked
+outright or let through with a warning; `RESTRICT` additionally requires the same
+`financials.approve` + mandatory-reason override pattern this module already uses elsewhere
+(ADR-020 §"Audit history and authorization"). Complete audit history and approved adjustments
+share one append-only `PurchaseCommitmentEvent` table rather than a second mechanism alongside
+`ActivityEvent`.
+
+Reused directly, not reimplemented: the `financial_configurations` row lock (ADR-021), the
+`(scope, sourceType, sourceId, sourceEventVersion)` idempotency key (ADR-021 — scoped to one
+commitment here rather than one property, since that's the natural idempotency boundary for a
+future consume/release producer), and `Decimal(14,2)` ledger-adjacent money (ADR-020). Maintenance-
+side financial allocation fields on `MaintenanceRequest` are gated by `financials.view`/
+`financials.manage` independently of `maintenance.view`/`maintenance.manage` — the same
+capability-independence this section's own "Financial permissions and audit controls" topic
+already establishes for every other financials-adjacent feature.
+
+- Code: `src/modules/financials/purchase-commitment.service.ts`, `budget-availability.service.ts`,
+  `journal-aggregation.ts`; `src/modules/maintenance/maintenance.service.ts`
+  (`allocateFinancials`/`getBudgetAvailability`)
+- **ADR-018** D4 (the formula); **ADR-020**/**ADR-021** (lock, idempotency, capability pattern,
+  all reused unmodified)
+
 ---
 
 ## Cross-cutting decisions that apply to every topic above
@@ -281,9 +316,14 @@ another — the same convention as every other module in this codebase.
 ADR-018 records five accounting-policy recommendations (D4 budget remaining/actual/committed
 formula, D5 advance-payment posting, D6 GST, D8 opening-receivable fund split, D9 year-end close
 semantics) that are **working assumptions**, not confirmed client/accountant decisions. D5 and D8
-are now load-bearing in shipped code (M16.2.2); D4, D6, and D9 remain unimplemented and gate work
-that hasn't started yet. See ADR-018 directly for the recommendation and what confirmation is
-still needed for each — not duplicated here.
+are load-bearing in shipped code (M16.2.2); D4 is now also load-bearing, shipped in the
+Maintenance Workflow track's M2 as `BudgetAvailabilityService` (see "Purchase commitments" above)
+— still a working assumption on two specific points ADR-018 itself flags as unresolved (whether a
+partially-fulfilled commitment reduces `Committed` on partial invoice vs. full reconciliation, and
+accrual-vs-cash wording for "Actual"), both called out in the M2 completion report for client/
+accountant confirmation. D6 and D9 remain unimplemented and gate work that hasn't started yet. See
+ADR-018 directly for the recommendation and what confirmation is still needed for each — not
+duplicated here.
 
 ---
 

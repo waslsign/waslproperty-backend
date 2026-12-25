@@ -26,6 +26,12 @@ budget-vs-actual accounting practice and with the one client screenshot showing 
 **Needs validation:** whether a part-fulfilled PO's remaining commitment reduces `Committed`
 immediately on partial invoice or only on full reconciliation.
 
+**Implemented (Maintenance Workflow track M2, see "M2 implementation addendum" below):** the
+working default chosen for the open validation question above is **incremental** — each call to
+`PurchaseCommitmentService.consumeCommitment` reduces that commitment's own outstanding balance
+(and therefore `Committed`) immediately, not only once the whole PO is fully reconciled. Flagged
+for the same accountant/client confirmation this ADR already calls for.
+
 ## D5 — Advance owner payments and credit balances
 
 **Recommendation:** An unallocated/advance receipt is credited to a **liability** account
@@ -107,8 +113,32 @@ the recorded `Decimal` snapshot value, with no tolerance band at all. This match
 engine itself already validates balance (`totalDebit.equals(totalCredit)`), and is strictly more
 correct with no loss of legitimate functionality.
 
+## M2 implementation addendum (Maintenance Workflow track, 23 December 2026)
+
+D4 is now implemented — the first shipped consumer of this ADR's recommendation — as
+`BudgetAvailabilityService.computeForBudgetLine` in the separate Maintenance Workflow track's M2
+(`maintenance-m2-completion-report.md`), not this program's own M16.x sequence. `Actual` is the net
+posted-GL movement on the budget line's own `expenseAccountId` for its budget's financial-year
+window (an APPROVED-but-unpaid `SupplierInvoice` already counts, since `SupplierInvoicesService.
+approve()` posts at approval, not payment — no new GST-basis logic was needed: GST already posts
+to a separate `GST_RECEIVABLE` account, so it was already excluded from this comparison for free).
+`Committed` is the sum of every OPEN `PurchaseCommitment` row's own outstanding balance for that
+line. Two points this ADR flagged as open are resolved with a working default, not a client-
+confirmed decision — both carried into the M2 completion report's own "remaining confirmations"
+section:
+
+- Partial-fulfilment timing (this section's own "Needs validation" line above): **incremental**,
+  resolved at the `PurchaseCommitmentService.consumeCommitment` call level — see the note added to
+  the D4 recommendation above.
+- "Actual Recognised Expenses" wording: resolved as **accrual** (invoice-approved, not
+  payment-made) — matching this ADR's own existing D4 recommendation and WaslProp's already-shipped
+  `SupplierInvoicesService.approve()`-posts-at-approval convention, not a new decision.
+
+`PurchaseCommitment` itself ships as designed here: encumbrance-only, never posted to the GL.
+
 ## Status and next step
 
-This ADR is a **documented recommendation**, not an implementation. M16.2.2 (General Ledger)
-should treat D4/D5/D8/D9 as its working assumptions and flag D6 (GST) for mandatory accountant
-sign-off before any scheme is allowed to register for GST in WaslProp.
+This ADR is a **documented recommendation**, not an implementation, for D5/D6/D8/D9 — D4 is now
+partially implemented (see the addendum immediately above). M16.2.2 (General Ledger) should treat
+D5/D8/D9 as its working assumptions and flag D6 (GST) for mandatory accountant sign-off before any
+scheme is allowed to register for GST in WaslProp.

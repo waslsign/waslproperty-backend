@@ -33,7 +33,7 @@ export async function listWorkOrders(req: Request, res: Response) {
 
 export async function getWorkOrder(req: Request, res: Response) {
   const auth = requireAuth(req);
-  const workOrder = await workOrdersService.getById(auth.organisationId, req.params.id as string);
+  const workOrder = await workOrdersService.getById(auth.organisationId, auth, req.params.id as string);
   res.json(workOrder);
 }
 
@@ -41,6 +41,7 @@ export async function getWorkOrderByMaintenanceRequest(req: Request, res: Respon
   const auth = requireAuth(req);
   const workOrder = await workOrdersService.findByMaintenanceRequestId(
     auth.organisationId,
+    auth,
     req.params.maintenanceRequestId as string,
   );
   res.json(workOrder);

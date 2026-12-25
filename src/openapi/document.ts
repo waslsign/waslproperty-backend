@@ -30,6 +30,7 @@ import './paths/maintenance.paths.js';
 import './paths/contractors.paths.js';
 import './paths/quotes.paths.js';
 import './paths/work-orders.paths.js';
+import './paths/purchase-commitments.paths.js';
 import './paths/communications.paths.js';
 import './paths/saved-audiences.paths.js';
 import './paths/notifications.paths.js';

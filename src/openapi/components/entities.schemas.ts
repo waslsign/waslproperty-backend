@@ -1143,8 +1143,88 @@ export const maintenanceRequestSchema = registry.register(
     reportedAt: z.string().datetime(),
     resolvedAt: z.string().datetime().nullable(),
     closedAt: z.string().datetime().nullable(),
+    financialFundId: z.string().nullable().openapi({
+      description:
+        'M2 — null unless financially allocated. Stripped (always null) for a caller without ' +
+        '`financials.view` on this property, even one who can otherwise see this request.',
+    }),
+    expenseAccountId: z.string().nullable(),
+    financialBudgetLineId: z.string().nullable().openapi({
+      description: 'Null when allocated to a bare fund/account with no approved budget yet.',
+    }),
+    estimatedExpenditure: z.string().nullable().openapi({ example: '450.00' }),
     ...timestamps,
   }),
+);
+
+export const purchaseCommitmentEventSchema = registry.register(
+  'PurchaseCommitmentEvent',
+  z.object({
+    id: z.string(),
+    eventType: z.enum(['CREATED', 'ADJUSTED', 'CONSUMED', 'RELEASED', 'CANCELLED', 'OVERRIDE_APPLIED']),
+    amount: z.string().openapi({ description: 'Signed delta — see the model’s own doc comment.' }),
+    reason: z.string().nullable(),
+    performedByUserId: z.string().nullable(),
+    createdAt: z.string().datetime(),
+  }),
+);
+
+export const purchaseCommitmentSchema = registry.register(
+  'PurchaseCommitment',
+  z.object({
+    id: z.string(),
+    publicReference: z.string().openapi({ example: 'PCOM-K7M4Q2' }),
+    propertyId: z.string(),
+    workOrderId: z.string(),
+    financialFundId: z.string(),
+    financialBudgetLineId: z.string().nullable(),
+    originalCommittedAmount: z.string(),
+    committedAmount: z.string(),
+    consumedAmount: z.string(),
+    releasedAmount: z.string(),
+    outstandingAmount: z.string().openapi({
+      description: 'committedAmount - consumedAmount - releasedAmount. Never stored; computed.',
+    }),
+    status: z.enum(['OPEN', 'CLOSED', 'CANCELLED']),
+    currencyCode: z.string(),
+    overBudgetWarning: z.boolean().openapi({
+      description: 'True only on the response to the action that caused it — never persisted.',
+    }),
+    createdAt: z.string().datetime(),
+    updatedAt: z.string().datetime(),
+    events: z.array(purchaseCommitmentEventSchema).optional(),
+  }),
+);
+
+export const budgetAvailabilitySchema = registry.register(
+  'BudgetAvailability',
+  z.union([
+    z.object({ noAllocation: z.literal(true) }).openapi({
+      description: 'No financialBudgetLineId has been allocated to this request yet.',
+    }),
+    z.object({ noApprovedBudget: z.literal(true) }).openapi({
+      description: 'A budget line was never chosen, or the property has no approved budget — ' +
+        'never a misleading $0 available.',
+    }),
+    z.object({
+      financialBudgetLineId: z.string(),
+      financialFundId: z.string(),
+      accountId: z.string().nullable(),
+      plannedAmount: z.string(),
+      actual: z.string().openapi({
+        description:
+          'Net posted GL movement on this line’s own account for its budget’s financial year ' +
+          '(accrual basis — an approved-but-unpaid SupplierInvoice counts; a later payment never ' +
+          'double-counts).',
+      }),
+      outstandingCommitments: z.string(),
+      available: z.string().openapi({
+        description:
+          'plannedAmount - actual - outstandingCommitments. An AVAILABLE BUDGET figure, never ' +
+          'available cash.',
+      }),
+    }),
+  ]),
 );
 
 export const contractorSchema = registry.register(

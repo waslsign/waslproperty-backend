@@ -66,6 +66,14 @@ export async function resetDb() {
     testPrisma.aiConversation.deleteMany(),
     testPrisma.activityEvent.deleteMany(),
     testPrisma.waslSignWebhookEvent.deleteMany(),
+    // M2 — purchase_commitment_events references purchase_commitments;
+    // purchase_commitments references work_orders/financial_funds/
+    // financial_budget_lines/financial_configurations — both must go
+    // before workOrder.deleteMany() below and before
+    // financialBudgetLine/financialFund/financialConfiguration further
+    // down.
+    testPrisma.purchaseCommitmentEvent.deleteMany(),
+    testPrisma.purchaseCommitment.deleteMany(),
     testPrisma.notification.deleteMany(),
     testPrisma.communicationDelivery.deleteMany(),
     testPrisma.communicationRecipient.deleteMany(),

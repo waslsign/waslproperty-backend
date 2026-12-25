@@ -20,7 +20,24 @@ import type {
 const workOrderInclude = {
   property: { select: { id: true, publicReference: true, name: true, code: true } },
   space: { select: { id: true, publicReference: true, name: true, code: true } },
-  maintenanceRequest: { select: { id: true, publicReference: true, title: true, category: true } },
+  // M2 — financialFundId/financialBudgetLineId/estimatedExpenditure carry
+  // forward from the originating MaintenanceRequest's own allocation
+  // (client's M2 §2 decision: allocation lives at job level, a Work Order
+  // reads it rather than duplicating columns). Stripped for a viewer
+  // without financials.view by stripFinancialAllocation below — the same
+  // independence maintenance.service.ts already applies to the request
+  // itself.
+  maintenanceRequest: {
+    select: {
+      id: true,
+      publicReference: true,
+      title: true,
+      category: true,
+      financialFundId: true,
+      financialBudgetLineId: true,
+      estimatedExpenditure: true,
+    },
+  },
   contractor: { select: { id: true, name: true, companyName: true, status: true } },
   createdBy: { select: { id: true, firstName: true, lastName: true } },
   quotes: {
@@ -60,6 +77,24 @@ export const residentWorkOrderStatusLabel: Record<WorkOrderStatus, string | null
   COMPLETED: 'Completed',
   CANCELLED: null,
 };
+
+/** M2 — a WorkOrder's nested maintenanceRequest.financial* fields are never
+ * visible to a caller without financials.view on this property, independent
+ * of whatever grants them work_orders.view (client's M2 §8). */
+function stripFinancialAllocation<
+  T extends { maintenanceRequest: { financialFundId: string | null; financialBudgetLineId: string | null; estimatedExpenditure: unknown } | null },
+>(workOrder: T): T {
+  if (!workOrder.maintenanceRequest) return workOrder;
+  return {
+    ...workOrder,
+    maintenanceRequest: {
+      ...workOrder.maintenanceRequest,
+      financialFundId: null,
+      financialBudgetLineId: null,
+      estimatedExpenditure: null,
+    },
+  };
+}
 
 function formatStatusLabel(status: string): string {
   return status
@@ -237,18 +272,33 @@ export class WorkOrdersService {
       this.prisma.workOrder.count({ where }),
     ]);
 
-    return { items, page: query.page, pageSize: query.pageSize, total };
+    // M2 — same financials.view independence as getById, applied per row
+    // since a portfolio manager's financials.view grant can differ
+    // property to property.
+    const financialsAccessible = await this.authz.getAccessiblePropertyIds(auth, 'financials.view');
+    const visibleItems = items.map((item) =>
+      financialsAccessible === 'ALL' || financialsAccessible.includes(item.propertyId)
+        ? item
+        : stripFinancialAllocation(item),
+    );
+
+    return { items: visibleItems, page: query.page, pageSize: query.pageSize, total };
   }
 
-  async getById(organisationId: string, workOrderId: string) {
-    return this.getOwned(organisationId, workOrderId);
+  async getById(organisationId: string, auth: AuthContext, workOrderId: string) {
+    const workOrder = await this.getOwned(organisationId, workOrderId);
+    const canViewFinancials = await this.authz.can(auth, 'financials.view', workOrder.propertyId);
+    return canViewFinancials ? workOrder : stripFinancialAllocation(workOrder);
   }
 
-  async findByMaintenanceRequestId(organisationId: string, maintenanceRequestId: string) {
-    return this.prisma.workOrder.findFirst({
+  async findByMaintenanceRequestId(organisationId: string, auth: AuthContext, maintenanceRequestId: string) {
+    const workOrder = await this.prisma.workOrder.findFirst({
       where: { organisationId, maintenanceRequestId, status: { not: 'CANCELLED' } },
       include: workOrderInclude,
     });
+    if (!workOrder) return workOrder;
+    const canViewFinancials = await this.authz.can(auth, 'financials.view', workOrder.propertyId);
+    return canViewFinancials ? workOrder : stripFinancialAllocation(workOrder);
   }
 
   async updateStatus(

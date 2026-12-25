@@ -10,9 +10,11 @@ import {
   registerMaintenanceAttachments,
 } from './attachments.controller.js';
 import {
+  allocateMaintenanceRequestFinancials,
   assignMaintenanceRequest,
   createMaintenanceRequest,
   getMaintenanceRequest,
+  getMaintenanceRequestBudgetAvailability,
   listMaintenanceRequests,
   updateMaintenanceRequest,
   updateMaintenanceRequestStatus,
@@ -49,6 +51,21 @@ maintenanceRouter.patch(
   resolveMaintenanceRequestReference('id'),
   requireCapability('maintenance.manage', fromMaintenanceRequestParam('id')),
   asyncHandler(assignMaintenanceRequest),
+);
+// M2 (maintenance-financial integration) — financials.manage/financials.
+// view, deliberately never maintenance.manage/maintenance.view (client's
+// M2 §8: the two are never implied by each other).
+maintenanceRouter.patch(
+  '/:id/financial-allocation',
+  resolveMaintenanceRequestReference('id'),
+  requireCapability('financials.manage', fromMaintenanceRequestParam('id')),
+  asyncHandler(allocateMaintenanceRequestFinancials),
+);
+maintenanceRouter.get(
+  '/:id/budget-availability',
+  resolveMaintenanceRequestReference('id'),
+  requireCapability('financials.view', fromMaintenanceRequestParam('id')),
+  asyncHandler(getMaintenanceRequestBudgetAvailability),
 );
 
 maintenanceRouter.post(

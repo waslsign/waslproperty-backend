@@ -180,7 +180,8 @@ integrated into the Arrears Dashboard and Lot Detail navigation.
 | Live bank feeds (Open Banking-style) | ❌ Not implemented — explicitly out of scope for M16.7 |
 | Automated accounts-payable from bank matching | ❌ Not implemented — rejected outright (ADR-028 D9) |
 | Cross-fund payment allocation | ❌ Not implemented — rejected outright, not built |
-| Purchase commitments / Accounts Payable | ❌ Not implemented (planned M16.8+) |
+| Purchase commitments (encumbrance model/service) | ✅ Implemented — Maintenance Workflow track M2, not this program's M16.x (see `maintenance-m2-completion-report.md`); automatic creation at work-order issuance is that track's M6/M7 |
+| Accounts Payable (supplier invoices/payments) | ✅ Implemented — foundation shipped (see FIN-016); aging/full workflow still expanding |
 | GST/BAS | ❌ Not implemented — mandatory accountant sign-off outstanding (ADR-018 D6) |
 | Owner statements (PDF), year-end close/rollover | ❌ Not implemented (planned M16.8+) |
 | External payment/accounting adapters, AI assistance | ❌ Not implemented (planned M16.8+) |
@@ -325,7 +326,7 @@ silent gap.
 | **Lot Statement PDF export is deferred.** | The statement is print-friendly (`window.print()`), but WaslProp has no existing, reusable server-side PDF-generation pattern this milestone could safely extend — documented as a follow-up rather than a faked button. | M16.4 implementation report |
 | **Browser UI click-through QA is outstanding for M16.3–M16.6 and M16.8.** | No browser-automation tool was available in this environment for that frontend work. Every M16.3–M16.6 and M16.8 screen was instead verified by (a) inspecting the generated Stitch HTML/screenshot before implementing, (b) the React Testing Library suite, and (c) for M16.8, live HTTP calls against the running dev server — never a live browser session. **M16.7 is the exception:** a live Playwright session against the Harbour View Strata demo property verified the full bank-account-registration → statement-import → match-confirmation → reconciliation-completion flow end to end in a real browser. | each milestone's implementation report |
 | **GST/BAS is not implemented.** | Mandatory accountant sign-off on registration threshold, BAS cycle, and per-scheme applicability is outstanding — confirmed no WaslProp scheme is currently GST-registered. | ADR-018 (D6) |
-| **Purchase commitments / Accounts Payable do not exist.** | Planned M16.9+; work orders and quotes currently carry no fund/account/financial link. | roadmap §4 |
+| **Purchase commitments now exist as a model/service; automatic creation does not yet.** | Shipped in the Maintenance Workflow track's M2 (not this program's own roadmap) — `PurchaseCommitment` and its full create/adjust/consume/release/cancel service, manually invoked from a Work Order. Automatically creating one at work-order issuance, and wiring consume/release into invoice closeout and variations, is that track's M6/M7. | `maintenance-m2-completion-report.md` |
 | **Owner statements (formal), year-end close/rollover do not exist.** | Planned M16.9 (Financial Statements & Reporting, the final planned MVP feature milestone); "Finalise Book" semantics are an open question pending client confirmation of what the reference product currently does. | ADR-018 (D9) |
 
 ---

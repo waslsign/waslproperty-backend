@@ -13,6 +13,7 @@ import { organisationsRouter } from '../../modules/organisations/organisations.r
 import { peopleRouter } from '../../modules/people/people.routes.js';
 import { propertiesRouter } from '../../modules/properties/properties.routes.js';
 import { propertyDocumentsRouter } from '../../modules/property-documents/property-documents.routes.js';
+import { purchaseCommitmentsRouter } from '../../modules/financials/purchase-commitments.routes.js';
 import { quoteRoundsRouter } from '../../modules/quotes/quote-rounds.routes.js';
 import { quotesRouter } from '../../modules/quotes/quotes.routes.js';
 import { rfqPublicRouter } from '../../modules/quotes/rfq-public.routes.js';
@@ -48,3 +49,4 @@ apiV1Router.use('/backoffice', backofficeRouter);
 apiV1Router.use('/ai', aiRouter);
 apiV1Router.use('/property-documents', propertyDocumentsRouter);
 apiV1Router.use('/onboarding-sessions', onboardingRouter);
+apiV1Router.use('/purchase-commitments', purchaseCommitmentsRouter);

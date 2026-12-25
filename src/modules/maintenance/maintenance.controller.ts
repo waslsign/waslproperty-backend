@@ -3,6 +3,7 @@ import { UnauthorizedError } from '../../errors/AppError.js';
 import { getPrismaClient } from '../../lib/prisma.js';
 import { MaintenanceService } from './maintenance.service.js';
 import {
+  allocateMaintenanceRequestFinancialsSchema,
   assignMaintenanceRequestSchema,
   createMaintenanceRequestSchema,
   maintenanceRequestQuerySchema,
@@ -75,4 +76,25 @@ export async function updateMaintenanceRequest(req: Request, res: Response) {
     input,
   );
   res.json(request);
+}
+
+export async function allocateMaintenanceRequestFinancials(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const input = allocateMaintenanceRequestFinancialsSchema.parse(req.body);
+  const request = await maintenanceService.allocateFinancials(
+    auth.organisationId,
+    auth.userId,
+    req.params.id as string,
+    input,
+  );
+  res.json(request);
+}
+
+export async function getMaintenanceRequestBudgetAvailability(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const availability = await maintenanceService.getBudgetAvailability(
+    auth.organisationId,
+    req.params.id as string,
+  );
+  res.json(availability ?? { noAllocation: true });
 }

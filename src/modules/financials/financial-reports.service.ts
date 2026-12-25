@@ -4,6 +4,7 @@ import { ConflictError, NotFoundError } from '../../errors/AppError.js';
 import { parseDateOnly } from '../../lib/dateOnly.js';
 import { AccountingPeriodsService } from './accounting-periods.service.js';
 import { LedgerPostingService } from './ledger-posting.service.js';
+import { aggregateJournalLinesInRange } from './journal-aggregation.js';
 
 /**
  * FIN-021 (limited scope) — Financial Statements & Reporting. See
@@ -149,7 +150,10 @@ export class FinancialReportsService {
    * JournalEntry.effectiveDate to a [start, end] window rather than a
    * single as-of cutoff — trialBalance's cumulative-since-inception
    * semantics are correct for a Balance Sheet, never correct for an
-   * Income & Expense Statement, which must be period-bound. */
+   * Income & Expense Statement, which must be period-bound. Delegates to
+   * the shared journal-aggregation.ts primitive (M2) so
+   * BudgetAvailabilityService reuses this exact query rather than a second
+   * implementation. */
   private async aggregateJournalLinesInRange(
     organisationId: string,
     propertyId: string,
@@ -157,33 +161,7 @@ export class FinancialReportsService {
     endDate: Date,
     financialFundId: string | undefined,
   ) {
-    const lines = await this.prisma.journalLine.findMany({
-      where: {
-        organisationId,
-        propertyId,
-        financialFundId,
-        journalEntry: { effectiveDate: { gte: startDate, lte: endDate } },
-      },
-      include: { account: { select: { code: true, name: true, classification: true } } },
-    });
-
-    const byAccount = new Map<
-      string,
-      { code: string; name: string; classification: string; debit: Prisma.Decimal; credit: Prisma.Decimal }
-    >();
-    for (const line of lines) {
-      const bucket = byAccount.get(line.accountId) ?? {
-        code: line.account.code,
-        name: line.account.name,
-        classification: line.account.classification,
-        debit: new Prisma.Decimal(0),
-        credit: new Prisma.Decimal(0),
-      };
-      bucket.debit = bucket.debit.plus(line.debit);
-      bucket.credit = bucket.credit.plus(line.credit);
-      byAccount.set(line.accountId, bucket);
-    }
-    return byAccount;
+    return aggregateJournalLinesInRange(this.prisma, organisationId, propertyId, startDate, endDate, financialFundId);
   }
 
   private accountNet(classification: string, debit: Prisma.Decimal, credit: Prisma.Decimal): Prisma.Decimal {

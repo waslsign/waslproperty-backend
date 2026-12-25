@@ -1,4 +1,5 @@
-import type { MaintenanceRequestStatus, Prisma, PrismaClient } from '@prisma/client';
+import type { MaintenanceRequestStatus, PrismaClient } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { recordActivity } from '../activity/activity.js';
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '../../errors/AppError.js';
 import type { PaginatedResult } from '../../lib/pagination.js';
@@ -7,7 +8,9 @@ import type { AuthContext } from '../../middlewares/auth.middleware.js';
 import { notifyOrgStaff, notifyUser } from '../notifications/notifications.js';
 import { residentWorkOrderStatusLabel } from '../work-orders/work-orders.service.js';
 import { AuthorizationService } from '../authorization/authorization.service.js';
+import { BudgetAvailabilityService, type BudgetAvailabilityResult } from '../financials/budget-availability.service.js';
 import type {
+  AllocateMaintenanceRequestFinancialsInput,
   AssignMaintenanceRequestInput,
   CreateMaintenanceRequestInput,
   MaintenanceRequestQuery,
@@ -43,7 +46,42 @@ const requestInclude = {
   },
   reportedBy: { select: { id: true, firstName: true, lastName: true, email: true } },
   assignedTo: { select: { id: true, firstName: true, lastName: true, email: true } },
+  // M2 (maintenance-financial integration) — stripped from the response
+  // for a resident/non-operational viewer by stripFinancialAllocation
+  // below, same discipline as residentWorkOrderStatus already applies to
+  // WorkOrder fields on this model.
+  financialFund: { select: { id: true, publicReference: true, name: true } },
+  expenseAccount: { select: { id: true, publicReference: true, code: true, name: true } },
+  financialBudgetLine: { select: { id: true, publicReference: true, category: true } },
 } satisfies Prisma.MaintenanceRequestInclude;
+
+/** See requestInclude's own doc comment on financialFund/expenseAccount/
+ * financialBudgetLine — a resident must never see their own request's
+ * financial allocation, same boundary as WorkOrder cost/contractor data
+ * (client's M2 §8: maintenance.manage/view never implies financial
+ * access). */
+function stripFinancialAllocation<T extends Record<string, unknown>>(request: T): T {
+  return {
+    ...request,
+    financialFundId: null,
+    expenseAccountId: null,
+    financialBudgetLineId: null,
+    estimatedExpenditure: null,
+    financialFund: null,
+    expenseAccount: null,
+    financialBudgetLine: null,
+  };
+}
+
+/** Prisma.Decimal's own JSON serialization is a bare toString() (e.g.
+ * "350"), inconsistent with every other money value this API returns
+ * (see budgets.service.ts's own view builder) — format explicitly here,
+ * at every response site, rather than leaving it to the default. */
+function formatEstimatedExpenditure<T extends { estimatedExpenditure: Prisma.Decimal | null }>(
+  request: T,
+): T & { estimatedExpenditure: string | null } {
+  return { ...request, estimatedExpenditure: request.estimatedExpenditure ? request.estimatedExpenditure.toFixed(2) : null };
+}
 
 /**
  * Explicit transition table rather than a generic workflow engine — the
@@ -268,7 +306,7 @@ export class MaintenanceService {
         });
       }
 
-      return request;
+      return formatEstimatedExpenditure(request);
     });
   }
 
@@ -337,7 +375,7 @@ export class MaintenanceService {
         });
       }
 
-      return updated;
+      return formatEstimatedExpenditure(updated);
     });
   }
 
@@ -405,7 +443,19 @@ export class MaintenanceService {
       this.prisma.maintenanceRequest.count({ where }),
     ]);
 
-    return { items, page: query.page, pageSize: query.pageSize, total };
+    // M2 — same financials.view boundary as getById, applied per row
+    // since a portfolio manager's financials.view grant can differ
+    // property to property (never assume maintenance.view implies it).
+    const financialsAccessible = await this.authz.getAccessiblePropertyIds(auth, 'financials.view');
+    const visibleItems = items.map((item) =>
+      formatEstimatedExpenditure(
+        financialsAccessible === 'ALL' || financialsAccessible.includes(item.propertyId)
+          ? item
+          : stripFinancialAllocation(item),
+      ),
+    );
+
+    return { items: visibleItems, page: query.page, pageSize: query.pageSize, total };
   }
 
   async getById(organisationId: string, auth: AuthContext, requestId: string) {
@@ -429,6 +479,14 @@ export class MaintenanceService {
       throw new NotFoundError('Maintenance request not found');
     }
 
+    // M2 — independent of maintenance.view/isOrgStaff: a caller who can
+    // see this request at all never thereby sees its financial allocation
+    // too (client's M2 §8 — maintenance access never implies financial
+    // access). Checked explicitly rather than folded into isOrgStaff/
+    // hasOperationalAccess above, since those answer "can you see this
+    // request", not "can you see this organisation's finances".
+    const canViewFinancials = await this.authz.can(auth, 'financials.view', request.propertyId);
+
     // A resident (own report, no operational capability on this property)
     // gets only a plain-language progress label — never the WorkOrder
     // object itself (no cost, contractor, or workflow fields). Org staff
@@ -439,12 +497,12 @@ export class MaintenanceService {
         select: { status: true },
       });
       return {
-        ...request,
+        ...formatEstimatedExpenditure(canViewFinancials ? request : stripFinancialAllocation(request)),
         residentWorkOrderStatus: workOrder ? residentWorkOrderStatusLabel[workOrder.status] : null,
       };
     }
 
-    return request;
+    return formatEstimatedExpenditure(canViewFinancials ? request : stripFinancialAllocation(request));
   }
 
   async updateStatus(
@@ -500,7 +558,7 @@ export class MaintenanceService {
         });
       }
 
-      return updated;
+      return formatEstimatedExpenditure(updated);
     });
   }
 
@@ -537,7 +595,121 @@ export class MaintenanceService {
         description: `Updated: ${Object.keys(input).join(', ')}`,
       });
 
-      return updated;
+      return formatEstimatedExpenditure(updated);
     });
+  }
+
+  /** M2 (maintenance-financial integration). The route already requires
+   * financials.manage on this property (see maintenance.routes.ts) —
+   * maintenance.manage alone never reaches here, matching the client's M2
+   * §8 instruction. Every field is independently nullable so a manager can
+   * clear one piece of the allocation (e.g. an account picked in error)
+   * without resubmitting the whole thing. Allowed before, during, or after
+   * quoting (client's M2 §2 — "Allow financial allocation before
+   * quotations are requested" only means it's never blocked that early,
+   * not that it's blocked later). */
+  async allocateFinancials(
+    organisationId: string,
+    actorUserId: string,
+    requestId: string,
+    input: AllocateMaintenanceRequestFinancialsInput,
+  ) {
+    const request = await this.prisma.maintenanceRequest.findFirst({
+      where: { id: requestId, organisationId },
+    });
+    if (!request) {
+      throw new NotFoundError('Maintenance request not found');
+    }
+    this.assertNotClosed(request);
+
+    const nextFundId =
+      input.financialFundId === undefined ? request.financialFundId : input.financialFundId;
+    const nextAccountId =
+      input.expenseAccountId === undefined ? request.expenseAccountId : input.expenseAccountId;
+    const nextBudgetLineId =
+      input.financialBudgetLineId === undefined
+        ? request.financialBudgetLineId
+        : input.financialBudgetLineId;
+
+    return this.prisma.$transaction(async (tx) => {
+      let financialFundId = nextFundId;
+
+      if (nextBudgetLineId) {
+        const line = await tx.financialBudgetLine.findFirst({
+          where: { id: nextBudgetLineId, organisationId, propertyId: request.propertyId },
+        });
+        if (!line) throw new NotFoundError('Budget line not found');
+        if (nextFundId && nextFundId !== line.financialFundId) {
+          throw new ValidationError('The given fund does not match the selected budget line’s own fund.');
+        }
+        financialFundId = line.financialFundId;
+      } else if (nextFundId) {
+        const fund = await tx.financialFund.findFirst({
+          where: { id: nextFundId, organisationId, propertyId: request.propertyId },
+        });
+        if (!fund) throw new NotFoundError('Fund not found');
+      }
+
+      if (nextAccountId) {
+        const account = await tx.accountingAccount.findFirst({
+          where: { id: nextAccountId, organisationId, propertyId: request.propertyId },
+        });
+        if (!account) throw new NotFoundError('Expense account not found');
+        if (account.classification !== 'EXPENSE') {
+          throw new ValidationError(`${account.code} — ${account.name} is not an EXPENSE-classified account.`);
+        }
+        if (!account.isActive) {
+          throw new ConflictError(`Account ${account.code} — ${account.name} is deactivated.`);
+        }
+      }
+
+      const updated = await tx.maintenanceRequest.update({
+        where: { id: requestId },
+        data: {
+          financialFundId,
+          expenseAccountId: nextAccountId,
+          financialBudgetLineId: nextBudgetLineId,
+          estimatedExpenditure:
+            input.estimatedExpenditure === undefined
+              ? undefined
+              : input.estimatedExpenditure === null
+                ? null
+                : new Prisma.Decimal(input.estimatedExpenditure),
+        },
+        include: requestInclude,
+      });
+
+      await recordActivity(tx, {
+        organisationId,
+        propertyId: request.propertyId,
+        spaceId: request.spaceId,
+        actorUserId,
+        eventType: 'MAINTENANCE_REQUEST_FINANCIAL_ALLOCATION_UPDATED',
+        entityType: 'MaintenanceRequest',
+        entityId: request.id,
+        title: `Financial allocation updated: ${updated.title}`,
+      });
+
+      return formatEstimatedExpenditure(updated);
+    });
+  }
+
+  /** M2 — null only when this request has no financialBudgetLineId set
+   * yet (no allocation, or allocated to a bare fund/account with no
+   * approved budget) — the caller must show that explicitly, never a
+   * misleading $0 available (see BudgetAvailabilityService's own doc
+   * comment). */
+  async getBudgetAvailability(organisationId: string, requestId: string): Promise<BudgetAvailabilityResult | null> {
+    const request = await this.prisma.maintenanceRequest.findFirst({
+      where: { id: requestId, organisationId },
+    });
+    if (!request) {
+      throw new NotFoundError('Maintenance request not found');
+    }
+    if (!request.financialBudgetLineId) {
+      return null;
+    }
+    const availability = new BudgetAvailabilityService(this.prisma);
+    return availability.computeForBudgetLine(organisationId, request.propertyId, request.financialBudgetLineId);
   }
 }

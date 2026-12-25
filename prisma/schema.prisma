@@ -96,6 +96,9 @@ model Organisation {
   supplierPaymentAllocations       SupplierPaymentAllocation[]
   supplierOpeningPositions         SupplierOpeningPosition[]
   migratedPeriodSummaryLines       MigratedPeriodSummaryLine[]
+  /// M2 (maintenance-financial integration) — see PurchaseCommitment's own
+  /// doc comment.
+  purchaseCommitments              PurchaseCommitment[]
   activityEvents                   ActivityEvent[]
   maintenanceRequests              MaintenanceRequest[]
   maintenanceRequestAttachments    MaintenanceRequestAttachment[]
@@ -154,6 +157,10 @@ model User {
   sessions                              Session[]
   propertyContacts                      PropertyContact[]
   activityEvents                        ActivityEvent[]
+  /// M2 (maintenance-financial integration) — every PurchaseCommitmentEvent
+  /// this user personally performed (create/adjust/consume/release/cancel/
+  /// override) — see that model's doc comment.
+  purchaseCommitmentEventsPerformed     PurchaseCommitmentEvent[]
   maintenanceRequests                   MaintenanceRequest[]              @relation("MaintenanceRequestReportedBy")
   maintenanceRequestAssignments         MaintenanceRequest[]              @relation("MaintenanceRequestAssignedTo")
   maintenanceRequestAttachments         MaintenanceRequestAttachment[]
@@ -473,6 +480,9 @@ model Property {
   maintenanceRequests             MaintenanceRequest[]
   workOrders                      WorkOrder[]
   quoteRounds                     QuoteRound[]
+  /// M2 (maintenance-financial integration) — see PurchaseCommitment's own
+  /// doc comment.
+  purchaseCommitments             PurchaseCommitment[]
   /// Reverse of PropertyDocument.createdPropertyId — set only for a
   /// property created via the M15 AI-assisted strata onboarding flow.
   /// Null for every property created the ordinary manual way.
@@ -705,6 +715,13 @@ enum FinancialSetupStatus {
   ACTIVE
 }
 
+/// M2 (maintenance-financial integration) — see
+/// FinancialConfiguration.budgetControlMode's doc comment.
+enum BudgetControlMode {
+  WARN
+  RESTRICT
+}
+
 /// Administration and Capital Works are the Australian strata defaults
 /// (required by reconciliation before activation — see
 /// financials.service.ts); OTHER covers any additional reserve/
@@ -756,33 +773,45 @@ model FinancialConfiguration {
   activatedAt       DateTime?
   activatedByUserId String?
 
+  /// M2 (maintenance-financial integration) — WARN lets a creation/
+  /// adjustment that would push a PurchaseCommitment's budget line over its
+  /// available budget through anyway (with a warning surfaced to the
+  /// caller); RESTRICT (the recommended default — "do not silently allow
+  /// an over-budget commitment") blocks it unless the caller holds
+  /// financials.approve and supplies a mandatory override reason. See
+  /// PurchaseCommitmentService.createCommitment.
+  budgetControlMode BudgetControlMode @default(RESTRICT)
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  organisation             Organisation              @relation(fields: [organisationId], references: [id])
-  property                 Property                  @relation(fields: [propertyId], references: [id])
-  activatedByUser          User?                     @relation("FinancialConfigurationActivatedBy", fields: [activatedByUserId], references: [id])
-  funds                    FinancialFund[]
-  lotPositions             LotOpeningPosition[]
-  budgets                  FinancialBudget[]
+  organisation               Organisation                @relation(fields: [organisationId], references: [id])
+  property                   Property                    @relation(fields: [propertyId], references: [id])
+  activatedByUser            User?                       @relation("FinancialConfigurationActivatedBy", fields: [activatedByUserId], references: [id])
+  funds                      FinancialFund[]
+  /// M2 (maintenance-financial integration) — see PurchaseCommitment's own
+  /// doc comment.
+  purchaseCommitments        PurchaseCommitment[]
+  lotPositions               LotOpeningPosition[]
+  budgets                    FinancialBudget[]
   /// M16.2.1 — this scheme's chart of accounts, one row per provisioned or
   /// manually-added account; see AccountingAccount's doc comment.
-  accounts                 AccountingAccount[]
+  accounts                   AccountingAccount[]
   /// M16.2.2 — General Ledger & Posting Engine.
-  accountingPeriods        AccountingPeriod[]
-  postingProfileRules      PostingProfileRule[]
-  journalEntries           JournalEntry[]
+  accountingPeriods          AccountingPeriod[]
+  postingProfileRules        PostingProfileRule[]
+  journalEntries             JournalEntry[]
   /// M16.3 — Levy Management & UOE Allocation.
-  levySchedules            LevySchedule[]
+  levySchedules              LevySchedule[]
   /// M16.5 — Receipts & Payment Allocation.
-  receipts                 Receipt[]
+  receipts                   Receipt[]
   /// M16.7 — Banking & Manual Bank Reconciliation.
-  bankAccounts             BankAccount[]
+  bankAccounts               BankAccount[]
   /// M16.8+ — Accounts Payable Foundation.
-  suppliers                Supplier[]
-  supplierInvoices         SupplierInvoice[]
-  supplierPayments         SupplierPayment[]
-  supplierOpeningPositions SupplierOpeningPosition[]
+  suppliers                  Supplier[]
+  supplierInvoices           SupplierInvoice[]
+  supplierPayments           SupplierPayment[]
+  supplierOpeningPositions   SupplierOpeningPosition[]
   migratedPeriodSummaryLines MigratedPeriodSummaryLine[]
 
   @@index([organisationId])
@@ -814,33 +843,37 @@ model FinancialFund {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  financialConfiguration   FinancialConfiguration    @relation(fields: [financialConfigurationId], references: [id])
-  openingBalance           FinancialOpeningBalance?
+  financialConfiguration        FinancialConfiguration      @relation(fields: [financialConfigurationId], references: [id])
+  openingBalance                FinancialOpeningBalance?
   /// M16.2 — this fund's planned-amount lines across every budget/version
   /// ever written against it; never itself a balance (see this section's
   /// doc comment — still no mutable running total anywhere).
-  budgetLines              FinancialBudgetLine[]
+  budgetLines                   FinancialBudgetLine[]
   /// M16.2.1 — accounts restricted to this fund only (AccountingAccount.
   /// restrictedToFundId) — see that field's doc comment on why most
   /// accounts leave this null (fund is carried on the ledger line, not the
   /// account) and only a minority (e.g. a fund's own cash account) pin to
   /// one fund.
-  restrictedAccounts       AccountingAccount[]
+  restrictedAccounts            AccountingAccount[]
   /// M16.2.2 — General Ledger & Posting Engine.
-  postingProfileRules      PostingProfileRule[]
-  journalLines             JournalLine[]
+  postingProfileRules           PostingProfileRule[]
+  journalLines                  JournalLine[]
   /// M16.3 — Levy Management & UOE Allocation.
-  levySchedules            LevySchedule[]
-  lotLevyCharges           LotLevyCharge[]
+  levySchedules                 LevySchedule[]
+  lotLevyCharges                LotLevyCharge[]
   /// M16.5 — Receipts & Payment Allocation.
-  receipts                 Receipt[]
+  receipts                      Receipt[]
   /// M16.7 — Banking & Manual Bank Reconciliation.
-  bankAccounts             BankAccount[]
+  bankAccounts                  BankAccount[]
   /// M16.8+ — Accounts Payable Foundation.
-  supplierInvoices         SupplierInvoice[]
-  supplierPayments         SupplierPayment[]
-  supplierOpeningPositions SupplierOpeningPosition[]
-  migratedPeriodSummaryLines MigratedPeriodSummaryLine[]
+  supplierInvoices              SupplierInvoice[]
+  supplierPayments              SupplierPayment[]
+  supplierOpeningPositions      SupplierOpeningPosition[]
+  migratedPeriodSummaryLines    MigratedPeriodSummaryLine[]
+  /// M2 (maintenance-financial integration) — see MaintenanceRequest's own
+  /// financial-allocation fields and PurchaseCommitment's doc comment.
+  maintenanceRequestAllocations MaintenanceRequest[]
+  purchaseCommitments           PurchaseCommitment[]
 
   @@index([financialConfigurationId])
   @@index([propertyId])
@@ -1142,9 +1175,13 @@ model FinancialBudgetLine {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  budget  FinancialBudget    @relation(fields: [budgetId], references: [id])
-  fund    FinancialFund      @relation(fields: [financialFundId], references: [id])
-  account AccountingAccount? @relation(fields: [accountId], references: [id])
+  budget                        FinancialBudget      @relation(fields: [budgetId], references: [id])
+  fund                          FinancialFund        @relation(fields: [financialFundId], references: [id])
+  account                       AccountingAccount?   @relation(fields: [accountId], references: [id])
+  /// M2 (maintenance-financial integration) — see MaintenanceRequest's own
+  /// financial-allocation fields and PurchaseCommitment's doc comment.
+  maintenanceRequestAllocations MaintenanceRequest[]
+  purchaseCommitments           PurchaseCommitment[]
 
   @@index([budgetId])
   @@index([financialFundId])
@@ -1239,29 +1276,32 @@ model AccountingAccount {
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
 
-  organisation                             Organisation              @relation(fields: [organisationId], references: [id])
-  property                                 Property                  @relation(fields: [propertyId], references: [id])
-  financialConfiguration                   FinancialConfiguration    @relation(fields: [financialConfigurationId], references: [id])
-  parentAccount                            AccountingAccount?        @relation("AccountingAccountParent", fields: [parentAccountId], references: [id])
-  childAccounts                            AccountingAccount[]       @relation("AccountingAccountParent")
-  restrictedToFund                         FinancialFund?            @relation(fields: [restrictedToFundId], references: [id])
-  sourceImportBatch                        AccountImportBatch?       @relation(fields: [sourceImportBatchId], references: [id])
-  createdByUser                            User?                     @relation("AccountingAccountCreatedBy", fields: [createdByUserId], references: [id])
-  budgetLines                              FinancialBudgetLine[]
+  organisation                               Organisation                @relation(fields: [organisationId], references: [id])
+  property                                   Property                    @relation(fields: [propertyId], references: [id])
+  financialConfiguration                     FinancialConfiguration      @relation(fields: [financialConfigurationId], references: [id])
+  parentAccount                              AccountingAccount?          @relation("AccountingAccountParent", fields: [parentAccountId], references: [id])
+  childAccounts                              AccountingAccount[]         @relation("AccountingAccountParent")
+  restrictedToFund                           FinancialFund?              @relation(fields: [restrictedToFundId], references: [id])
+  sourceImportBatch                          AccountImportBatch?         @relation(fields: [sourceImportBatchId], references: [id])
+  createdByUser                              User?                       @relation("AccountingAccountCreatedBy", fields: [createdByUserId], references: [id])
+  budgetLines                                FinancialBudgetLine[]
   /// M16.2.2 — General Ledger & Posting Engine.
-  postingProfileRules                      PostingProfileRule[]
-  journalLines                             JournalLine[]
+  postingProfileRules                        PostingProfileRule[]
+  journalLines                               JournalLine[]
   /// M16.5 — every Receipt whose cash landed in this account.
-  receiptsAsDestination                    Receipt[]
+  receiptsAsDestination                      Receipt[]
   /// M16.7 — every BankAccount whose statement reconciles against this
   /// account.
-  bankAccounts                             BankAccount[]
+  bankAccounts                               BankAccount[]
   /// M16.8+ — Accounts Payable Foundation.
-  suppliersAsDefaultExpenseAccount         Supplier[]                @relation("SupplierDefaultExpenseAccount")
-  supplierInvoicesAsExpenseAccount         SupplierInvoice[]         @relation("SupplierInvoiceExpenseAccount")
-  supplierPaymentsAsSourceCashAccount      SupplierPayment[]         @relation("SupplierPaymentSourceCashAccount")
-  supplierOpeningPositionsAsExpenseAccount SupplierOpeningPosition[] @relation("SupplierOpeningPositionExpenseAccount")
+  suppliersAsDefaultExpenseAccount           Supplier[]                  @relation("SupplierDefaultExpenseAccount")
+  supplierInvoicesAsExpenseAccount           SupplierInvoice[]           @relation("SupplierInvoiceExpenseAccount")
+  supplierPaymentsAsSourceCashAccount        SupplierPayment[]           @relation("SupplierPaymentSourceCashAccount")
+  supplierOpeningPositionsAsExpenseAccount   SupplierOpeningPosition[]   @relation("SupplierOpeningPositionExpenseAccount")
   migratedPeriodSummaryLinesAsExpenseAccount MigratedPeriodSummaryLine[] @relation("MigratedPeriodSummaryLineExpenseAccount")
+  /// M2 (maintenance-financial integration) — see MaintenanceRequest's own
+  /// financial-allocation fields.
+  maintenanceRequestAllocations              MaintenanceRequest[]
 
   /// Code uniqueness is per property, not global — the same code (e.g.
   /// "150200") may legitimately exist on two different schemes.
@@ -2400,9 +2440,9 @@ enum MigratedPeriodSummaryLineType {
 }
 
 model MigratedPeriodSummaryLine {
-  id                       String   @id @default(cuid())
+  id                       String                        @id @default(cuid())
   /// See Property.publicReference's doc comment — same system, "MPSL" prefix.
-  publicReference          String   @unique
+  publicReference          String                        @unique
   organisationId           String
   propertyId               String
   financialConfigurationId String
@@ -2412,7 +2452,7 @@ model MigratedPeriodSummaryLine {
   /// as SupplierInvoice.expenseAccountId); never set for LEVY_INCOME, which
   /// resolves PostingRole.LEVY_INCOME instead.
   expenseAccountId         String?
-  amount                   Decimal  @db.Decimal(12, 2)
+  amount                   Decimal                       @db.Decimal(12, 2)
   referenceNote            String?
   createdByUserId          String?
 
@@ -3668,6 +3708,15 @@ enum ActivityEventType {
   MIGRATED_PERIOD_SUMMARY_RECORDED
   FINANCIAL_MIGRATED_PERIOD_SUMMARY_POSTED
   SUPPLIER_MIGRATED_INVOICES_BULK_RECORDED
+  /// M2 — maintenance-financial integration. One coarse event per save
+  /// (never per field), matching the existing APPROVAL_POLICY_UPDATED/
+  /// STRATA_PLAN_CONFIGURED precedent.
+  MAINTENANCE_REQUEST_FINANCIAL_ALLOCATION_UPDATED
+  PURCHASE_COMMITMENT_CREATED
+  PURCHASE_COMMITMENT_ADJUSTED
+  PURCHASE_COMMITMENT_CONSUMED
+  PURCHASE_COMMITMENT_RELEASED
+  PURCHASE_COMMITMENT_CANCELLED
 }
 
 // --- Resident invitations (Slice 2 / M6.5) ---
@@ -3745,6 +3794,28 @@ model MaintenanceRequest {
   /// behaviour exactly (create a Work Order, assign a contractor directly).
   procurementPath ProcurementPath?
 
+  /// M2 (maintenance-financial integration) — all nullable: a property
+  /// with financial management disabled, or one with no approved budget
+  /// yet, simply never sets these (see the maintenance-workflow gap
+  /// analysis §6 decision 5 — "allocate before quoting", carried forward
+  /// unchanged into the resulting Work Order by reading this request via
+  /// WorkOrder.maintenanceRequestId, never duplicated onto WorkOrder
+  /// itself). Set only via MaintenanceService.allocateFinancials, which
+  /// independently requires financials.manage on this property —
+  /// maintenance.manage alone never grants financial-allocation access
+  /// (see capabilities.ts's own doc comment on why the two are never
+  /// implied by each other).
+  financialFundId       String?
+  /// EXPENSE classification enforced at the service layer, same discipline
+  /// as SupplierInvoice.expenseAccountId.
+  expenseAccountId      String?
+  /// Null when no approved FinancialBudget exists yet for this property —
+  /// MaintenanceService.allocateFinancials still accepts fund/account/
+  /// estimate in that case (see BudgetAvailabilityService's explicit
+  /// `noApprovedBudget` response shape, never a misleading zero).
+  financialBudgetLineId String?
+  estimatedExpenditure  Decimal? @db.Decimal(14, 2)
+
   reportedAt DateTime  @default(now())
   resolvedAt DateTime?
   closedAt   DateTime?
@@ -3752,11 +3823,14 @@ model MaintenanceRequest {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  organisation Organisation @relation(fields: [organisationId], references: [id])
-  property     Property     @relation(fields: [propertyId], references: [id])
-  space        Space?       @relation(fields: [spaceId], references: [id])
-  reportedBy   User?        @relation("MaintenanceRequestReportedBy", fields: [reportedByUserId], references: [id])
-  assignedTo   User?        @relation("MaintenanceRequestAssignedTo", fields: [assignedToUserId], references: [id])
+  organisation        Organisation         @relation(fields: [organisationId], references: [id])
+  property            Property             @relation(fields: [propertyId], references: [id])
+  space               Space?               @relation(fields: [spaceId], references: [id])
+  reportedBy          User?                @relation("MaintenanceRequestReportedBy", fields: [reportedByUserId], references: [id])
+  assignedTo          User?                @relation("MaintenanceRequestAssignedTo", fields: [assignedToUserId], references: [id])
+  financialFund       FinancialFund?       @relation(fields: [financialFundId], references: [id])
+  expenseAccount      AccountingAccount?   @relation(fields: [expenseAccountId], references: [id])
+  financialBudgetLine FinancialBudgetLine? @relation(fields: [financialBudgetLineId], references: [id])
 
   attachments MaintenanceRequestAttachment[]
   workOrders  WorkOrder[]
@@ -3889,8 +3963,11 @@ model WorkOrder {
   selectedQuote      ContractorQuote?    @relation("WorkOrderSelectedQuote", fields: [selectedQuoteId], references: [id])
   quoteRound         QuoteRound?         @relation(fields: [quoteRoundId], references: [id])
 
-  quotes     ContractorQuote[]
-  variations WorkOrderVariation[]
+  quotes             ContractorQuote[]
+  variations         WorkOrderVariation[]
+  /// M2 (maintenance-financial integration) — at most one; see
+  /// PurchaseCommitment.workOrderId's own uniqueness.
+  purchaseCommitment PurchaseCommitment?
 
   @@index([organisationId])
   @@index([propertyId])
@@ -4652,6 +4729,181 @@ model WorkOrderVariationAttachment {
   @@index([organisationId])
   @@index([workOrderVariationId])
   @@map("work_order_variation_attachments")
+}
+
+// --- Maintenance-Financial Integration: Purchase Commitments (M2) ---
+//
+// Bridges the Maintenance/Work Order domain (above) with the existing
+// financial module (FinancialConfiguration/FinancialFund/FinancialBudget/
+// AccountingAccount/JournalEntry — see that section's own doc comment) per
+// the client-approved maintenance-workflow gap analysis §6 and ADR-018 D4.
+// Three decisions are load-bearing here, each mirroring an existing
+// invariant elsewhere in this schema for the same reasons:
+//
+// 1. PurchaseCommitment is an ENCUMBRANCE-ONLY side table. It never
+//    produces a JournalEntry, directly or indirectly — a committed
+//    purchase is not yet a recognised expense (see SupplierInvoice, which
+//    posts the real Dr expense / Cr ACCOUNTS_PAYABLE journal at approval).
+//    Enforced by construction: no code path in PurchaseCommitmentService
+//    ever calls LedgerPostingService.
+//
+// 2. No stored running balance. `Available Budget = plannedAmount -
+//    Actual(from JournalLine) - Outstanding(from open PurchaseCommitment
+//    rows)` is always computed fresh at read time (see
+//    BudgetAvailabilityService) — same discipline as every other total in
+//    this schema (FinancialBudget/FinancialBudgetLine never cache a
+//    totalAmount; JournalEntry/JournalLine never cache an account
+//    balance). `committedAmount`/`consumedAmount`/`releasedAmount` below
+//    are themselves the stored facts (like a small ledger of their own);
+//    `outstanding` is always `committedAmount - consumedAmount -
+//    releasedAmount`, computed in the service layer, never a persisted
+//    column.
+//
+// 3. One commitment per originating Work Order (`workOrderId` unique) —
+//    the concrete trigger the client's own M2 instruction points to ("do
+//    not create a commitment merely because a request or draft quotation
+//    exists"). Automatic creation at Work Order issuance/variation/
+//    invoice-closeout time is M6/M7 scope; M2 ships the model and a fully
+//    transactional service, exercised only via explicit manager action
+//    (create/adjust/release/cancel) for now — see
+//    PurchaseCommitmentService's own doc comment.
+//
+// Row-lock/idempotency precedent reused, not reinvented: `createCommitment`
+// locks the same `financial_configurations` row every other financial
+// write already does (`SELECT ... FOR UPDATE`, see
+// LedgerPostingService.postInTransaction); `consumeCommitment`/
+// `releaseCommitment` reuse JournalEntry's own exactly-once
+// sourceType/sourceId/sourceEventVersion idempotency key, scoped to one
+// commitment instead of one property (see PurchaseCommitmentEvent's
+// @@unique below), so a later milestone (M6/M7) can call them from a
+// retried/duplicated webhook or job without double-consuming.
+
+enum PurchaseCommitmentStatus {
+  OPEN
+  /// Outstanding (committedAmount - consumedAmount - releasedAmount)
+  /// reached zero through consumption and/or release of the unused
+  /// remainder — a normal, successful close, never itself a cancellation.
+  CLOSED
+  /// Explicitly cancelled by an authorised user (financials.approve) —
+  /// distinct from CLOSED so "this job's spend was abandoned" is never
+  /// conflated with "this job's spend completed as planned".
+  CANCELLED
+}
+
+enum PurchaseCommitmentEventType {
+  CREATED
+  /// An approved change to committedAmount — mandatory reason, financials.
+  /// approve only (see PurchaseCommitmentService.adjustCommitment).
+  ADJUSTED
+  CONSUMED
+  RELEASED
+  CANCELLED
+  /// Logged alongside CREATED/ADJUSTED when budgetControlMode = RESTRICT
+  /// and the amount exceeded available budget but an authorised override
+  /// (financials.approve + mandatory reason) let it through anyway.
+  OVERRIDE_APPLIED
+}
+
+/// See this section's doc comment for the three load-bearing decisions
+/// PurchaseCommitmentService exists to uphold.
+model PurchaseCommitment {
+  id                       String  @id @default(cuid())
+  /// See Property.publicReference's doc comment — same system, "PCOM" prefix.
+  publicReference          String  @unique
+  organisationId           String
+  propertyId               String
+  financialConfigurationId String
+  financialFundId          String
+  /// Null only when this commitment's property had no approved budget at
+  /// creation time — BudgetAvailabilityService then has nothing to compare
+  /// against, and callers must see that explicitly (never a misleading
+  /// zero available), same as MaintenanceRequest.financialBudgetLineId.
+  financialBudgetLineId    String?
+  /// The one concrete trigger for this commitment's existence — see this
+  /// section's doc comment, point 3. Unique: at most one commitment per
+  /// Work Order, ever (a cancelled commitment is not deleted, so a
+  /// genuinely new commitment for the same Work Order is never possible —
+  /// by design; raise the amount via adjustCommitment instead).
+  workOrderId              String  @unique
+
+  /// Immutable snapshot of the amount committed at creation — never
+  /// touched by a later adjustment (see `committedAmount` below).
+  originalCommittedAmount Decimal                  @db.Decimal(14, 2)
+  /// Current committed amount: originalCommittedAmount + SUM of every
+  /// ADJUSTED event's signed amount for this commitment. Mutated only by
+  /// PurchaseCommitmentService.adjustCommitment, inside the same
+  /// transaction that writes the ADJUSTED event.
+  committedAmount         Decimal                  @db.Decimal(14, 2)
+  consumedAmount          Decimal                  @default(0) @db.Decimal(14, 2)
+  /// Covers both a partial release of unused headroom and the remaining
+  /// outstanding amount released on cancellation — see
+  /// PurchaseCommitmentEventType.RELEASED/CANCELLED.
+  releasedAmount          Decimal                  @default(0) @db.Decimal(14, 2)
+  status                  PurchaseCommitmentStatus @default(OPEN)
+  currencyCode            String
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  organisation           Organisation              @relation(fields: [organisationId], references: [id])
+  property               Property                  @relation(fields: [propertyId], references: [id])
+  financialConfiguration FinancialConfiguration    @relation(fields: [financialConfigurationId], references: [id])
+  fund                   FinancialFund             @relation(fields: [financialFundId], references: [id])
+  budgetLine             FinancialBudgetLine?      @relation(fields: [financialBudgetLineId], references: [id])
+  workOrder              WorkOrder                 @relation(fields: [workOrderId], references: [id])
+  events                 PurchaseCommitmentEvent[]
+
+  @@index([organisationId])
+  @@index([propertyId])
+  @@index([financialFundId])
+  @@index([financialBudgetLineId])
+  @@map("purchase_commitments")
+}
+
+/// Complete audit history for one PurchaseCommitment, AND the mechanism for
+/// "approved commitment adjustments" (ADJUSTED rows) — one append-only
+/// table serves both requirements rather than a second, parallel
+/// mechanism, consistent with this codebase's existing ActivityEvent
+/// convention elsewhere (every PurchaseCommitment mutation also writes one
+/// coarse ActivityEvent for the property-wide activity feed; this table is
+/// the structured, amount-bearing ledger of exactly what changed and why).
+/// `amount` is a signed delta (e.g. CONSUMED/RELEASED are negative moves
+/// against the outstanding balance; ADJUSTED can be either sign).
+model PurchaseCommitmentEvent {
+  id                   String                      @id @default(cuid())
+  purchaseCommitmentId String
+  /// Redundant scoping columns, same convention as JournalLine's own
+  /// organisationId/propertyId — lets this table be queried/indexed
+  /// without always joining back through PurchaseCommitment.
+  organisationId       String
+  propertyId           String
+  eventType            PurchaseCommitmentEventType
+  amount               Decimal                     @db.Decimal(14, 2)
+  /// Mandatory (validated at the service layer) for ADJUSTED/CANCELLED/
+  /// OVERRIDE_APPLIED; optional for CREATED/CONSUMED/RELEASED.
+  reason               String?
+  performedByUserId    String?
+
+  /// Exactly-once idempotency key for a future producer (M6/M7 wiring a
+  /// supplier-invoice consumption/release event) — mirrors JournalEntry's
+  /// own sourceType/sourceId/sourceEventVersion exactly, scoped to this one
+  /// commitment instead of the whole property. A manually-triggered event
+  /// (every M2 write) uses sourceType = 'MANUAL' with a freshly generated
+  /// sourceId, same convention as JournalEntry's own manual-journal case.
+  sourceType         String
+  sourceId           String
+  sourceEventVersion Int    @default(1)
+
+  createdAt DateTime @default(now())
+
+  purchaseCommitment PurchaseCommitment @relation(fields: [purchaseCommitmentId], references: [id])
+  performedByUser    User?              @relation(fields: [performedByUserId], references: [id])
+
+  @@unique([purchaseCommitmentId, sourceType, sourceId, sourceEventVersion])
+  @@index([purchaseCommitmentId])
+  @@index([organisationId])
+  @@index([propertyId])
+  @@map("purchase_commitment_events")
 }
 
 // --- Communications & Notifications (M10) ---

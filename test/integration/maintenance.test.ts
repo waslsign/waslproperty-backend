@@ -727,4 +727,369 @@ describe('maintenance requests', () => {
       expect(updateRes.status).toBe(409);
     });
   });
+
+  describe('financial allocation (M2)', () => {
+    async function registerAuOrg() {
+      const session = await registerTestUser(app, { organisationName: 'Darling Harbour Strata' });
+      const patchRes = await request(app)
+        .patch('/api/v1/organisations/me')
+        .set(authHeader(session.accessToken))
+        .send({ countryCode: 'AU' });
+      expect(patchRes.status).toBe(200);
+      return session;
+    }
+
+    /** A single-lot strata property with financial management ACTIVE, one
+     * EXPENSE account, and an APPROVED+ACTIVE budget line on it — the
+     * precondition for exercising allocateFinancials/getBudgetAvailability
+     * for real (mirrors purchase-commitments.test.ts's own scheme setup). */
+    async function createSchemeWithApprovedBudgetLine(accessToken: string) {
+      const propertyRes = await request(app)
+        .post('/api/v1/properties')
+        .set(authHeader(accessToken))
+        .send({
+          name: 'Darling Harbour Towers',
+          code: `STRATA-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          addressLine1: '88 Harbour Street',
+          city: 'Sydney',
+          state: 'NSW',
+          country: 'Australia',
+          propertyType: 'RESIDENTIAL',
+        });
+      expect(propertyRes.status).toBe(201);
+      const propertyId = propertyRes.body.id as string;
+
+      expect(
+        (
+          await request(app)
+            .post(`/api/v1/properties/${propertyId}/strata/enable`)
+            .set(authHeader(accessToken))
+            .send({ strataPlanNumber: 'SP90001' })
+        ).status,
+      ).toBe(200);
+
+      const lotsRes = await request(app)
+        .put(`/api/v1/properties/${propertyId}/strata/lots`)
+        .set(authHeader(accessToken))
+        .send({ lots: [{ kind: 'new', name: 'Lot 1', code: 'L1', unitsOfEntitlement: 100 }] });
+      expect(lotsRes.status).toBe(200);
+      const lots = lotsRes.body.lots as Array<{ spaceId: string }>;
+
+      expect(
+        (await request(app).post(`/api/v1/properties/${propertyId}/strata/complete`).set(authHeader(accessToken)))
+          .status,
+      ).toBe(200);
+
+      expect(
+        (
+          await request(app)
+            .post(`/api/v1/properties/${propertyId}/financials`)
+            .set(authHeader(accessToken))
+            .send({ financialYearStartDate: '2026-07-01', financialYearEndDate: '2027-06-30', cutoverDate: '2026-10-01' })
+        ).status,
+      ).toBe(200);
+
+      const fundRes = await request(app)
+        .post(`/api/v1/properties/${propertyId}/financials/funds`)
+        .set(authHeader(accessToken))
+        .send({ fundType: 'ADMINISTRATION' });
+      expect(fundRes.status).toBe(200);
+      const capitalWorksRes = await request(app)
+        .post(`/api/v1/properties/${propertyId}/financials/funds`)
+        .set(authHeader(accessToken))
+        .send({ fundType: 'CAPITAL_WORKS' });
+      expect(capitalWorksRes.status).toBe(200);
+      const administrationFundId = (capitalWorksRes.body.funds as Array<{ id: string; fundType: string }>).find(
+        (f) => f.fundType === 'ADMINISTRATION',
+      )!.id;
+
+      expect(
+        (
+          await request(app)
+            .put(`/api/v1/properties/${propertyId}/financials/lot-positions`)
+            .set(authHeader(accessToken))
+            .send({ positions: [{ spaceId: lots[0]!.spaceId, amountOwing: 0, creditBalance: 0, asOfDate: '2026-10-01' }] })
+        ).status,
+      ).toBe(200);
+
+      const expenseRes = await request(app)
+        .post(`/api/v1/properties/${propertyId}/financials/accounts`)
+        .set(authHeader(accessToken))
+        .send({ code: '500000', name: 'Repairs & Maintenance', classification: 'EXPENSE' });
+      expect(expenseRes.status).toBe(201);
+      const expense = expenseRes.body as { id: string };
+
+      const incomeRes = await request(app)
+        .post(`/api/v1/properties/${propertyId}/financials/accounts`)
+        .set(authHeader(accessToken))
+        .send({ code: '400000', name: 'Levy Income', classification: 'INCOME' });
+      expect(incomeRes.status).toBe(201);
+      const income = incomeRes.body as { id: string };
+
+      const inactiveExpenseRes = await request(app)
+        .post(`/api/v1/properties/${propertyId}/financials/accounts`)
+        .set(authHeader(accessToken))
+        .send({ code: '500100', name: 'Decommissioned Repairs Account', classification: 'EXPENSE' });
+      expect(inactiveExpenseRes.status).toBe(201);
+      const inactiveExpense = inactiveExpenseRes.body as { id: string };
+      expect(
+        (
+          await request(app)
+            .post(`/api/v1/properties/${propertyId}/financials/accounts/${inactiveExpense.id}/deactivate`)
+            .set(authHeader(accessToken))
+        ).status,
+      ).toBe(200);
+
+      expect(
+        (
+          await request(app)
+            .post(`/api/v1/properties/${propertyId}/financials/periods`)
+            .set(authHeader(accessToken))
+            .send({ startDate: '2026-07-01', endDate: '2026-12-31' })
+        ).status,
+      ).toBe(201);
+
+      expect(
+        (await request(app).post(`/api/v1/properties/${propertyId}/financials/activate`).set(authHeader(accessToken)))
+          .status,
+      ).toBe(200);
+
+      const budgetRes = await request(app)
+        .post(`/api/v1/properties/${propertyId}/financials/budgets`)
+        .set(authHeader(accessToken))
+        .send({ financialYearStartDate: '2026-07-01', financialYearEndDate: '2027-06-30' });
+      expect(budgetRes.status).toBe(201);
+      const budgetId = budgetRes.body.id as string;
+
+      const lineRes = await request(app)
+        .post(`/api/v1/properties/${propertyId}/financials/budgets/${budgetId}/lines`)
+        .set(authHeader(accessToken))
+        .send({ financialFundId: administrationFundId, accountId: expense.id, category: 'Repairs', plannedAmount: 1000 });
+      expect(lineRes.status).toBe(201);
+      const lineId = (lineRes.body.lines as Array<{ id: string; accountId: string | null }>).find(
+        (l) => l.accountId === expense.id,
+      )!.id;
+
+      expect(
+        (await request(app).post(`/api/v1/properties/${propertyId}/financials/budgets/${budgetId}/approve`).set(authHeader(accessToken)))
+          .status,
+      ).toBe(200);
+      expect(
+        (await request(app).post(`/api/v1/properties/${propertyId}/financials/budgets/${budgetId}/activate`).set(authHeader(accessToken)))
+          .status,
+      ).toBe(200);
+
+      const capitalWorksFundId = (capitalWorksRes.body.funds as Array<{ id: string; fundType: string }>).find(
+        (f) => f.fundType === 'CAPITAL_WORKS',
+      )!.id;
+
+      return { propertyId, administrationFundId, capitalWorksFundId, expense, income, inactiveExpense, lineId };
+    }
+
+    async function createPropertyRoleToken(
+      ownerAccessToken: string,
+      organisationId: string,
+      propertyId: string,
+      role: string,
+    ) {
+      const user = await createPlainUser();
+      await request(app)
+        .post(`/api/v1/properties/${propertyId}/memberships`)
+        .set(authHeader(ownerAccessToken))
+        .send({ email: user.email, firstName: 'P', lastName: 'M', role });
+      const contact = await testPrisma.propertyContact.findFirstOrThrow({
+        where: { organisationId, email: user.email },
+      });
+      return residentAccessToken(user.userId, organisationId, contact.id);
+    }
+
+    async function createRequest(accessToken: string, propertyId: string) {
+      const res = await request(app)
+        .post('/api/v1/maintenance-requests')
+        .set(authHeader(accessToken))
+        .send({ propertyId, ...validRequestPayload });
+      expect(res.status).toBe(201);
+      return res.body.id as string;
+    }
+
+    async function allocate(accessToken: string, requestId: string, body: Record<string, unknown>) {
+      return request(app)
+        .patch(`/api/v1/maintenance-requests/${requestId}/financial-allocation`)
+        .set(authHeader(accessToken))
+        .send(body);
+    }
+
+    async function getAvailability(accessToken: string, requestId: string) {
+      return request(app)
+        .get(`/api/v1/maintenance-requests/${requestId}/budget-availability`)
+        .set(authHeader(accessToken));
+    }
+
+    it('allocates a request to a fund/account/budget line and reports availability', async () => {
+      const { accessToken, organisationId } = await registerAuOrg();
+      const scheme = await createSchemeWithApprovedBudgetLine(accessToken);
+      const requestId = await createRequest(accessToken, scheme.propertyId);
+
+      const res = await allocate(accessToken, requestId, {
+        financialBudgetLineId: scheme.lineId,
+        expenseAccountId: scheme.expense.id,
+        estimatedExpenditure: '350.00',
+      });
+      expect(res.status).toBe(200);
+      expect(res.body.financialBudgetLine.id).toBe(scheme.lineId);
+      expect(res.body.financialFund.id).toBe(scheme.administrationFundId);
+      expect(res.body.expenseAccount.id).toBe(scheme.expense.id);
+      expect(res.body.estimatedExpenditure).toBe('350.00');
+
+      const availability = await getAvailability(accessToken, requestId);
+      expect(availability.status).toBe(200);
+      expect(availability.body.available).toBe('1000.00');
+      void organisationId;
+    });
+
+    it('rejects a budget line / account from a different property (cross-property isolation)', async () => {
+      const { accessToken } = await registerAuOrg();
+      const schemeA = await createSchemeWithApprovedBudgetLine(accessToken);
+      const schemeB = await createSchemeWithApprovedBudgetLine(accessToken);
+      const requestId = await createRequest(accessToken, schemeA.propertyId);
+
+      const crossBudgetLine = await allocate(accessToken, requestId, { financialBudgetLineId: schemeB.lineId });
+      expect(crossBudgetLine.status).toBe(404);
+
+      const crossAccount = await allocate(accessToken, requestId, { expenseAccountId: schemeB.expense.id });
+      expect(crossAccount.status).toBe(404);
+
+      const crossFund = await allocate(accessToken, requestId, { financialFundId: schemeB.administrationFundId });
+      expect(crossFund.status).toBe(404);
+    });
+
+    it('rejects a non-EXPENSE account and a deactivated EXPENSE account', async () => {
+      const { accessToken } = await registerAuOrg();
+      const scheme = await createSchemeWithApprovedBudgetLine(accessToken);
+      const requestId = await createRequest(accessToken, scheme.propertyId);
+
+      const nonExpense = await allocate(accessToken, requestId, { expenseAccountId: scheme.income.id });
+      expect(nonExpense.status).toBe(422);
+
+      const deactivated = await allocate(accessToken, requestId, { expenseAccountId: scheme.inactiveExpense.id });
+      expect(deactivated.status).toBe(409);
+    });
+
+    it('rejects a fund that does not match the selected budget line’s own fund', async () => {
+      const { accessToken } = await registerAuOrg();
+      const scheme = await createSchemeWithApprovedBudgetLine(accessToken);
+      const requestId = await createRequest(accessToken, scheme.propertyId);
+
+      // scheme.capitalWorksFundId is a different fund on the same
+      // property, unrelated to scheme.lineId (which belongs to the
+      // administration fund).
+      const res = await allocate(accessToken, requestId, {
+        financialBudgetLineId: scheme.lineId,
+        financialFundId: scheme.capitalWorksFundId,
+      });
+      expect(res.status).toBe(422);
+    });
+
+    it('rejects allocating or reading a CLOSED request’s financials', async () => {
+      const { accessToken } = await registerAuOrg();
+      const scheme = await createSchemeWithApprovedBudgetLine(accessToken);
+      const requestId = await createRequest(accessToken, scheme.propertyId);
+
+      for (const status of ['UNDER_REVIEW', 'IN_PROGRESS', 'RESOLVED', 'CLOSED']) {
+        const transition = await request(app)
+          .patch(`/api/v1/maintenance-requests/${requestId}/status`)
+          .set(authHeader(accessToken))
+          .send({ status });
+        expect(transition.status).toBe(200);
+      }
+
+      const res = await allocate(accessToken, requestId, { financialBudgetLineId: scheme.lineId });
+      expect(res.status).toBe(409);
+    });
+
+    it('never exposes financial allocation to a caller with maintenance.manage but no financials.view — in getById and list alike', async () => {
+      const { accessToken: ownerToken, organisationId } = await registerAuOrg();
+      const scheme = await createSchemeWithApprovedBudgetLine(ownerToken);
+      const requestId = await createRequest(ownerToken, scheme.propertyId);
+      await allocate(ownerToken, requestId, {
+        financialBudgetLineId: scheme.lineId,
+        expenseAccountId: scheme.expense.id,
+        estimatedExpenditure: '200.00',
+      });
+
+      const facilityManagerToken = await createPropertyRoleToken(ownerToken, organisationId, scheme.propertyId, 'FACILITY_MANAGER');
+
+      const getRes = await request(app)
+        .get(`/api/v1/maintenance-requests/${requestId}`)
+        .set(authHeader(facilityManagerToken));
+      expect(getRes.status).toBe(200);
+      expect(getRes.body.financialBudgetLine).toBeNull();
+      expect(getRes.body.expenseAccount).toBeNull();
+      expect(getRes.body.estimatedExpenditure).toBeNull();
+
+      const listRes = await request(app)
+        .get('/api/v1/maintenance-requests')
+        .set(authHeader(facilityManagerToken));
+      expect(listRes.status).toBe(200);
+      const item = listRes.body.items.find((i: { id: string }) => i.id === requestId);
+      expect(item.financialBudgetLine).toBeNull();
+      expect(item.estimatedExpenditure).toBeNull();
+
+      const availabilityRes = await getAvailability(facilityManagerToken, requestId);
+      expect(availabilityRes.status).toBe(403);
+    });
+
+    it('exposes financial allocation to a financials.view holder even without maintenance.manage (a committee member)', async () => {
+      const { accessToken: ownerToken, organisationId } = await registerAuOrg();
+      const scheme = await createSchemeWithApprovedBudgetLine(ownerToken);
+      const requestId = await createRequest(ownerToken, scheme.propertyId);
+      await allocate(ownerToken, requestId, {
+        financialBudgetLineId: scheme.lineId,
+        expenseAccountId: scheme.expense.id,
+        estimatedExpenditure: '200.00',
+      });
+
+      const committeeToken = await createPropertyRoleToken(ownerToken, organisationId, scheme.propertyId, 'COMMITTEE_MEMBER');
+
+      const getRes = await request(app)
+        .get(`/api/v1/maintenance-requests/${requestId}`)
+        .set(authHeader(committeeToken));
+      expect(getRes.status).toBe(200);
+      expect(getRes.body.financialBudgetLine.id).toBe(scheme.lineId);
+      expect(getRes.body.estimatedExpenditure).toBe('200.00');
+
+      const availabilityRes = await getAvailability(committeeToken, requestId);
+      expect(availabilityRes.status).toBe(200);
+    });
+
+    it('leaves a financial-management-disabled property’s maintenance workflow completely unchanged', async () => {
+      const { accessToken: ownerToken } = await registerTestUser(app);
+      const { propertyId } = await setupPropertyAndSpace(ownerToken);
+
+      const createRes = await request(app)
+        .post('/api/v1/maintenance-requests')
+        .set(authHeader(ownerToken))
+        .send({ propertyId, ...validRequestPayload });
+      expect(createRes.status).toBe(201);
+      expect(createRes.body.financialBudgetLine).toBeNull();
+      const requestId = createRes.body.id as string;
+
+      const statusRes = await request(app)
+        .patch(`/api/v1/maintenance-requests/${requestId}/status`)
+        .set(authHeader(ownerToken))
+        .send({ status: 'UNDER_REVIEW' });
+      expect(statusRes.status).toBe(200);
+
+      // No fund/account/budget line exists on this property at all — an
+      // allocation attempt fails cleanly (404 on the given id), never a
+      // crash, and availability is explicitly "no allocation", never a
+      // misleading $0.
+      const allocRes = await allocate(ownerToken, requestId, { financialFundId: 'nonexistent-fund-id' });
+      expect(allocRes.status).toBe(404);
+
+      const availabilityRes = await getAvailability(ownerToken, requestId);
+      expect(availabilityRes.status).toBe(200);
+      expect(availabilityRes.body.noAllocation).toBe(true);
+    });
+  });
 });

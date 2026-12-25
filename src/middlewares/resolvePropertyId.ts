@@ -119,6 +119,36 @@ export function fromMembershipParam(paramName: string) {
   };
 }
 
+/** Resolves via WorkOrder.propertyId — for a route addressed by a
+ * body-supplied workOrderId (e.g. POST /purchase-commitments, which
+ * creates against a work order named in the request body rather than a
+ * route param). */
+export function fromWorkOrderBodyParam(fieldName: string) {
+  return async (req: Request) => {
+    if (!req.auth) return undefined;
+    const workOrderId = req.body?.[fieldName] as string | undefined;
+    if (!workOrderId) return undefined;
+    const workOrder = await prisma.workOrder.findFirst({
+      where: { id: workOrderId, organisationId: req.auth.organisationId },
+      select: { propertyId: true },
+    });
+    return workOrder?.propertyId;
+  };
+}
+
+/** Resolves via PurchaseCommitment -> WorkOrder.propertyId — for routes
+ * addressed by commitmentId. */
+export function fromPurchaseCommitmentParam(paramName: string) {
+  return async (req: Request) => {
+    if (!req.auth) return undefined;
+    const commitment = await prisma.purchaseCommitment.findFirst({
+      where: { id: req.params[paramName], organisationId: req.auth.organisationId },
+      select: { propertyId: true },
+    });
+    return commitment?.propertyId;
+  };
+}
+
 /** Resolves via PropertyContact's most relevant ACTIVE membership property
  * — for contact-addressed invite routes (a contact can have several
  * memberships; any one of them being manageable is sufficient, since the

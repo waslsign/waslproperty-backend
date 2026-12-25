@@ -24,6 +24,26 @@ export const assignMaintenanceRequestSchema = z.object({
 });
 export type AssignMaintenanceRequestInput = z.infer<typeof assignMaintenanceRequestSchema>;
 
+// M2 (maintenance-financial integration) — see MaintenanceService.
+// allocateFinancials: every field nullable so a manager can clear an
+// allocation (e.g. after picking the wrong fund) by sending null, same
+// convention as assignMaintenanceRequestSchema's own nullable
+// assignedToUserId.
+export const allocateMaintenanceRequestFinancialsSchema = z.object({
+  financialFundId: z.string().trim().min(1).nullable().optional(),
+  expenseAccountId: z.string().trim().min(1).nullable().optional(),
+  financialBudgetLineId: z.string().trim().min(1).nullable().optional(),
+  estimatedExpenditure: z
+    .string()
+    .trim()
+    .regex(/^\d+(\.\d{1,2})?$/, 'Must be a plain non-negative decimal amount with at most 2 decimal places')
+    .nullable()
+    .optional(),
+});
+export type AllocateMaintenanceRequestFinancialsInput = z.infer<
+  typeof allocateMaintenanceRequestFinancialsSchema
+>;
+
 export const updateMaintenanceRequestSchema = z.object({
   title: z.string().trim().min(1).max(160).optional(),
   description: z.string().trim().min(1).max(4000).optional(),

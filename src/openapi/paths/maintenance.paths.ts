@@ -4,6 +4,7 @@ import {
   registerAttachmentsSchema,
 } from '../../modules/maintenance/attachments.schemas.js';
 import {
+  allocateMaintenanceRequestFinancialsSchema,
   assignMaintenanceRequestSchema,
   createMaintenanceRequestSchema,
   maintenanceRequestQuerySchema,
@@ -11,7 +12,7 @@ import {
   updateStatusSchema,
 } from '../../modules/maintenance/maintenance.schemas.js';
 import { commonErrors, jsonContent, paginatedSchema } from '../components/common.schemas.js';
-import { maintenanceRequestSchema } from '../components/entities.schemas.js';
+import { budgetAvailabilitySchema, maintenanceRequestSchema } from '../components/entities.schemas.js';
 import { registry, SECURITY_CUSTOMER } from '../registry.js';
 
 const TAG = 'Maintenance';
@@ -166,6 +167,53 @@ registry.registerPath({
     403: commonErrors[403],
     404: commonErrors[404],
     422: commonErrors[422],
+  },
+});
+
+registry.registerPath({
+  method: 'patch',
+  path: '/maintenance-requests/{id}/financial-allocation',
+  operationId: 'allocateMaintenanceRequestFinancials',
+  tags: [TAG],
+  summary: 'Sets or clears this request’s financial allocation (fund, expense account, budget line, estimate).',
+  description:
+    'M2 — requires `financials.manage` on this request’s property, deliberately independent of ' +
+    '`maintenance.manage` (the two are never implied by each other). Every field is independently ' +
+    'nullable: omit a key to leave it unchanged, send null to clear it. Allowed before, during, or ' +
+    'after quoting. Rejected once the request is CLOSED or CANCELLED.',
+  security: SECURITY_CUSTOMER,
+  request: {
+    params: requestIdParam,
+    body: { content: { 'application/json': { schema: allocateMaintenanceRequestFinancialsSchema } } },
+  },
+  responses: {
+    200: jsonContent(maintenanceRequestSchema, 'Updated.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+    422: commonErrors[422],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/maintenance-requests/{id}/budget-availability',
+  operationId: 'getMaintenanceRequestBudgetAvailability',
+  tags: [TAG],
+  summary: 'Computes available budget for this request’s current financial allocation.',
+  description:
+    'M2 — requires `financials.view` on this request’s property. `Available = plannedAmount - ' +
+    'actual(posted GL, accrual basis) - outstandingCommitments(open PurchaseCommitment rows)`, ' +
+    'computed fresh, never stored. Never a misleading $0 — returns an explicit `noAllocation` or ' +
+    '`noApprovedBudget` case instead.',
+  security: SECURITY_CUSTOMER,
+  request: { params: requestIdParam },
+  responses: {
+    200: jsonContent(budgetAvailabilitySchema, 'Budget availability for this request’s allocation.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
   },
 });
 
