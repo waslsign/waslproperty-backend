@@ -72,9 +72,10 @@ export async function listMyCommitteeApprovalRequests(req: Request, res: Respons
   if (!auth.propertyContactId) {
     throw new ForbiddenError('Only a resident committee member has a committee queue');
   }
-  const requests = await requestsService.listPendingForContact(
+  const requests = await requestsService.listForContact(
     auth.organisationId,
     auth.propertyContactId,
+    req.query.history === 'true',
   );
   res.json({ data: requests });
 }

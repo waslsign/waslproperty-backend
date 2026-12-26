@@ -1333,14 +1333,13 @@ existing `WaslProperty` design system (project `17365736688974073408`) before im
 document specifies *what* screens are needed and where they sit in navigation, not their visual design.
 The M1-only limited Stitch exception does not apply to any of these.
 
-**Status (as of the external-OTP/portal/notifications pass):** the Stitch MCP server's tools failed to
-load for the entire session (same failure mode as M1/M2 — confirmed unavailable, not merely "no screens
-registered"). Per `CLAUDE.md`'s explicit fallback ("If Stitch is unavailable, complete backend/non-visual
-work, document the UI requirement, and report the blocker — do not independently design the UI as a
-substitute"), **none of the three screen groups below (§12.1–§12.3) were implemented this pass.** All of
-the backend/API surface each screen would consume is complete and tested (§9, §11). No committee-related
-frontend file of any kind exists yet in `waslproperty-frontend`. This is reported as an open blocker, not
-a silent gap — building ahead of Stitch would violate the binding UI policy.
+**Status (superseded):** the backend-only pass above found Stitch's MCP tools unavailable and reported
+the frontend as a blocker. A subsequent, explicitly client-authorised "M3 Final Activities" instruction
+granted a documented exception (Stitch confirmed unavailable again) to build the frontend reusing
+existing WaslProp components/layouts instead of waiting on Stitch. All three screen groups below
+(§12.1–§12.3) are now implemented, live-browser-verified, and reported in full in
+`docs/architecture/maintenance-m3-completion-report.md` (see that report's frontend sections) — this
+section is retained as the original design intent, not the current status.
 
 ### 12.1 Staff/manager side (existing strata scheme management area)
 

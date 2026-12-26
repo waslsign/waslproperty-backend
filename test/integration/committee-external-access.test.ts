@@ -292,6 +292,100 @@ describe('M3: external committee approval access (token + OTP)', () => {
     expect(decisions).toHaveLength(1);
   });
 
+  it('concurrent incorrect-code decide attempts cannot bypass the 5-attempt lockout — the row lock serializes the check-then-increment', async () => {
+    const owner = await registerTestUser(app);
+    const { propertyId, maintenanceRequestId } = await setupPropertyAndRequest(owner.accessToken);
+    await setCommitteeOrgPolicy(owner.accessToken, 1);
+    const contractorId = await createContractor(owner.accessToken);
+    const { quoteId } = await setUpGoverningQuote(owner.accessToken, maintenanceRequestId, contractorId, 50000);
+    const member = await addCommitteeMember(owner.accessToken, propertyId);
+    await createCommitteeRequest(owner.accessToken, maintenanceRequestId);
+    const token = tokenFromLastEmailTo(member.email);
+
+    await request(app).post(`/api/v1/committee-approval/${token}/request-otp`).expect(201);
+
+    // 8 simultaneous wrong-code decide attempts against the same token —
+    // if checkAndRecordOtpAttempt's "SELECT ... FOR UPDATE" row lock did
+    // not actually serialize the read-then-increment, concurrent
+    // transactions could each read the same stale otpAttempts value and
+    // the final count would land below 5 (lost updates), letting more
+    // than 5 effective attempts through before lockout engages.
+    const results = await Promise.all(
+      Array.from({ length: 8 }, () =>
+        request(app)
+          .post(`/api/v1/committee-approval/${token}/decide`)
+          .send({ otp: '000000', decisionType: 'APPROVE_QUOTE', approvedQuoteId: quoteId }),
+      ),
+    );
+
+    const incorrect = results.filter((r) => r.status === 401);
+    const tooMany = results.filter((r) => r.status === 409);
+    expect(incorrect).toHaveLength(5);
+    expect(tooMany).toHaveLength(3);
+    expect(incorrect.length + tooMany.length).toBe(8);
+
+    const tokenRow = await testPrisma.committeeApprovalToken.findFirstOrThrow({
+      where: { propertyMembershipId: member.membershipId },
+    });
+    expect(tokenRow.otpAttempts).toBe(5);
+
+    // Attempt budget exhausted — even the correct code is refused without
+    // a fresh request-otp call, exactly as the sequential-attempts test
+    // already proves for the non-concurrent case.
+    const otp = otpFromLastEmailTo(member.email);
+    const lockedOut = await request(app)
+      .post(`/api/v1/committee-approval/${token}/decide`)
+      .send({ otp, decisionType: 'APPROVE_QUOTE', approvedQuoteId: quoteId });
+    expect(lockedOut.status).toBe(409);
+
+    await request(app).post(`/api/v1/committee-approval/${token}/request-otp`).expect(201);
+    const freshOtp = otpFromLastEmailTo(member.email);
+    const decide = await request(app)
+      .post(`/api/v1/committee-approval/${token}/decide`)
+      .send({ otp: freshOtp, decisionType: 'APPROVE_QUOTE', approvedQuoteId: quoteId });
+    expect(decide.status).toBe(201);
+  });
+
+  it('revoking a member’s authority after they have already verified their OTP still denies document access and the decision', async () => {
+    const owner = await registerTestUser(app);
+    const { propertyId, maintenanceRequestId } = await setupPropertyAndRequest(owner.accessToken);
+    await setCommitteeOrgPolicy(owner.accessToken, 1);
+    const contractorId = await createContractor(owner.accessToken);
+    const { quoteId } = await setUpGoverningQuote(owner.accessToken, maintenanceRequestId, contractorId, 50000);
+    const member = await addCommitteeMember(owner.accessToken, propertyId);
+    await createCommitteeRequest(owner.accessToken, maintenanceRequestId);
+    const token = tokenFromLastEmailTo(member.email);
+
+    await request(app).post(`/api/v1/committee-approval/${token}/request-otp`).expect(201);
+    const otp = otpFromLastEmailTo(member.email);
+    const verify = await request(app).post(`/api/v1/committee-approval/${token}/verify-otp`).send({ otp });
+    expect(verify.status).toBe(201);
+
+    const detailsBeforeRevoke = await request(app).get(`/api/v1/committee-approval/${token}/details`);
+    expect(detailsBeforeRevoke.status).toBe(200);
+
+    // Revoke authority AFTER OTP verification but BEFORE the decision is
+    // ever submitted — the still-unconsumed, already-verified code must
+    // not be enough on its own.
+    const endRes = await request(app)
+      .post(`/api/v1/people/memberships/${member.membershipId}/end`)
+      .set(authHeader(owner.accessToken));
+    expect(endRes.status).toBe(200);
+
+    const detailsAfterRevoke = await request(app).get(`/api/v1/committee-approval/${token}/details`);
+    expect(detailsAfterRevoke.status).toBe(404);
+
+    const decideAfterRevoke = await request(app)
+      .post(`/api/v1/committee-approval/${token}/decide`)
+      .send({ otp, decisionType: 'APPROVE_QUOTE', approvedQuoteId: quoteId });
+    expect(decideAfterRevoke.status).toBe(404);
+
+    const decisions = await testPrisma.committeeDecision.findMany({
+      where: { propertyMembershipId: member.membershipId },
+    });
+    expect(decisions).toHaveLength(0);
+  });
+
   it('ending a committee member’s membership mid-review immediately invalidates their external link', async () => {
     const owner = await registerTestUser(app);
     const { propertyId, maintenanceRequestId } = await setupPropertyAndRequest(owner.accessToken);

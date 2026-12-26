@@ -447,7 +447,20 @@ export class CommitteeApprovalRequestService {
    * rows, never a blanket `committee.view`-gated list of every request in
    * the organisation (mirrors listMyMemberships's existing scoping
    * pattern — see that method's own doc comment in people.service.ts). */
-  async listPendingForContact(organisationId: string, propertyContactId: string) {
+  /** The committee portal's "my queue" (design doc §11.4), now also
+   * backing the portal's history view (M3 Final Activities §6 —
+   * "historical decisions") via the same membership-based scoping: a
+   * committee member sees every request their currently-or-previously
+   * effective COMMITTEE_MEMBER membership was ever listed as an eligible
+   * approver for, split by status rather than by a separate endpoint.
+   * `includeHistory` flips the filter from PENDING-only to
+   * everything-but-PENDING — never a blanket `committee.view`-gated list
+   * of every request in the organisation. */
+  async listForContact(
+    organisationId: string,
+    propertyContactId: string,
+    includeHistory = false,
+  ) {
     const memberships = await this.prisma.propertyMembership.findMany({
       where: {
         organisationId,
@@ -462,10 +475,10 @@ export class CommitteeApprovalRequestService {
     return this.prisma.committeeApprovalRequest.findMany({
       where: {
         organisationId,
-        status: 'PENDING',
+        status: includeHistory ? { not: 'PENDING' } : 'PENDING',
         eligibleApprovers: { some: { propertyMembershipId: { in: memberships.map((m) => m.id) } } },
       },
-      include: { submissionPack: true },
+      include: { submissionPack: true, decisions: true },
       orderBy: { createdAt: 'desc' },
     });
   }
