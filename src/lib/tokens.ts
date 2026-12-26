@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomInt } from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import { env } from '../config/env.js';
 import type { OrgRole, PlatformRole } from '@prisma/client';
@@ -120,4 +120,30 @@ export function hashRfqToken(token: string): string {
 export function rfqTokenExpiresAt(): Date {
   const days = env.RFQ_TOKEN_EXPIRES_IN_DAYS;
   return new Date(Date.now() + days * 24 * 60 * 60 * 1000);
+}
+
+/**
+ * A committee member's own secure link into one CommitteeApprovalRequest
+ * (M3 design doc §3.6/§9) — same hashed-at-rest shape as the RFQ token
+ * above, but, per §9.1, bearer possession alone is never sufficient to
+ * cast a binding decision through it; see requestOtp/verifyOtp below for
+ * the added identity step this token's OTP fields exist for.
+ */
+export function generateCommitteeApprovalToken(): string {
+  return randomBytes(32).toString('hex');
+}
+
+export function hashCommitteeApprovalToken(token: string): string {
+  return createHash('sha256').update(token).digest('hex');
+}
+
+/** 6-digit numeric, zero-padded, uniform over [0, 999999] via
+ * crypto.randomInt — deliberately not alphanumeric, since it's read
+ * aloud/typed from an email on a phone (§9.2 step 3). */
+export function generateCommitteeOtp(): string {
+  return randomInt(0, 1_000_000).toString().padStart(6, '0');
+}
+
+export function hashCommitteeOtp(otp: string): string {
+  return createHash('sha256').update(otp).digest('hex');
 }

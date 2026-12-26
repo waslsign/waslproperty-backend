@@ -11,6 +11,13 @@ import {
   listPeopleForProperty,
 } from '../people/people.controller.js';
 import {
+  disablePropertyApprovalPolicy,
+  getCommitteeApprovalPolicy,
+  getPropertyApprovalPolicy,
+  upsertCommitteeApprovalPolicy,
+  upsertPropertyApprovalPolicy,
+} from '../approval-policy/property-approval-policy.controller.js';
+import {
   activateFinancialSetup,
   addFinancialFund,
   bulkSetFinancialLotOpeningPositions,
@@ -326,6 +333,44 @@ propertiesRouter.delete(
   resolvePropertyReference('propertyId'),
   requireCapability('strata.manage', fromParam('propertyId')),
   asyncHandler(removeStrataLot),
+);
+
+// Approval policy configuration (M3) — property/scheme-level override of
+// the organisation's Approval & Acceptance policy, plus the separate
+// committee-settings row. Gated by strata.manage, mirroring the Strata
+// setup routes directly above: both are scheme-governance configuration,
+// not everyday property administration (property.manage) or maintenance
+// operations (maintenance.manage). See the M3 architecture design doc
+// §11.2.
+propertiesRouter.get(
+  '/:propertyId/approval-policy',
+  resolvePropertyReference('propertyId'),
+  requireCapability('strata.view', fromParam('propertyId')),
+  asyncHandler(getPropertyApprovalPolicy),
+);
+propertiesRouter.put(
+  '/:propertyId/approval-policy',
+  resolvePropertyReference('propertyId'),
+  requireCapability('strata.manage', fromParam('propertyId')),
+  asyncHandler(upsertPropertyApprovalPolicy),
+);
+propertiesRouter.post(
+  '/:propertyId/approval-policy/disable',
+  resolvePropertyReference('propertyId'),
+  requireCapability('strata.manage', fromParam('propertyId')),
+  asyncHandler(disablePropertyApprovalPolicy),
+);
+propertiesRouter.get(
+  '/:propertyId/committee-approval-policy',
+  resolvePropertyReference('propertyId'),
+  requireCapability('strata.view', fromParam('propertyId')),
+  asyncHandler(getCommitteeApprovalPolicy),
+);
+propertiesRouter.put(
+  '/:propertyId/committee-approval-policy',
+  resolvePropertyReference('propertyId'),
+  requireCapability('strata.manage', fromParam('propertyId')),
+  asyncHandler(upsertCommitteeApprovalPolicy),
 );
 
 // Financial Management (M16.1) — financial onboarding and the opening

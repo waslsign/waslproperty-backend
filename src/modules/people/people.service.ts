@@ -174,6 +174,13 @@ export class PeopleService {
     ) {
       throw new ValidationError('Ownership share only applies to an OWNER membership');
     }
+    if (
+      input.committeePosition !== undefined &&
+      input.committeePosition !== null &&
+      input.role !== 'COMMITTEE_MEMBER'
+    ) {
+      throw new ValidationError('A committee position only applies to a COMMITTEE_MEMBER membership');
+    }
 
     const space = input.spaceId
       ? await this.assertSpaceInProperty(organisationId, propertyId, input.spaceId)
@@ -215,6 +222,7 @@ export class PeopleService {
           status: 'ACTIVE',
           startDate: new Date(),
           ownershipSharePercent: input.ownershipSharePercent ?? null,
+          committeePosition: input.committeePosition ?? null,
         },
         include: membershipInclude,
       });
@@ -229,7 +237,7 @@ export class PeopleService {
         propertyId,
         spaceId: input.spaceId ?? null,
         actorUserId,
-        eventType: 'PERSON_ADDED',
+        eventType: input.role === 'COMMITTEE_MEMBER' ? 'COMMITTEE_MEMBER_ADDED' : 'PERSON_ADDED',
         entityType: 'PropertyMembership',
         entityId: membership.id,
         title,
@@ -257,6 +265,17 @@ export class PeopleService {
       input.role !== 'OWNER'
     ) {
       throw new ValidationError('Ownership share only applies to an OWNER membership');
+    }
+    // M3 — purely descriptive, carries no capability (see
+    // PropertyMembership.committeePosition's own doc comment); still only
+    // meaningful for the role it describes, same validation shape as
+    // ownershipSharePercent/OWNER above.
+    if (
+      input.committeePosition !== undefined &&
+      input.committeePosition !== null &&
+      input.role !== 'COMMITTEE_MEMBER'
+    ) {
+      throw new ValidationError('A committee position only applies to a COMMITTEE_MEMBER membership');
     }
     const contact = await this.prisma.propertyContact.findFirst({
       where: { id: input.contactId, organisationId },
@@ -295,8 +314,13 @@ export class PeopleService {
           contactId: contact.id,
           role: input.role,
           status: 'ACTIVE',
-          startDate: new Date(),
+          // M3 — every pre-M3 caller omits startDate, so this stays
+          // `new Date()` for them exactly as before; see
+          // AuthorizationService.effectiveMembershipWhere for how a future
+          // date (COMMITTEE_MEMBER only, in practice) is enforced.
+          startDate: input.startDate ?? new Date(),
           ownershipSharePercent: input.ownershipSharePercent ?? null,
+          committeePosition: input.committeePosition ?? null,
         },
         include: membershipInclude,
       });
@@ -311,7 +335,7 @@ export class PeopleService {
         propertyId,
         spaceId: input.spaceId ?? null,
         actorUserId,
-        eventType: 'PERSON_ADDED',
+        eventType: input.role === 'COMMITTEE_MEMBER' ? 'COMMITTEE_MEMBER_ADDED' : 'PERSON_ADDED',
         entityType: 'PropertyMembership',
         entityId: membership.id,
         title,
@@ -400,6 +424,19 @@ export class PeopleService {
       throw new ValidationError('Ownership share only applies to an OWNER membership');
     }
 
+    const effectiveCommitteePosition =
+      input.committeePosition !== undefined ? input.committeePosition : membership.committeePosition;
+    if (effectiveCommitteePosition !== null && effectiveRole !== 'COMMITTEE_MEMBER') {
+      throw new ValidationError('A committee position only applies to a COMMITTEE_MEMBER membership');
+    }
+
+    // M3 — a scheduled future expiry only; "end now" always goes through
+    // endMembership, keeping exactly one way to immediately end a
+    // membership (see updateMembershipSchema's own doc comment).
+    if (input.endDate !== undefined && input.endDate !== null && input.endDate.getTime() <= Date.now()) {
+      throw new ValidationError('endDate must be in the future — use the end-membership action to end it now');
+    }
+
     if (input.spaceId) {
       await this.assertSpaceInProperty(organisationId, membership.propertyId, input.spaceId);
     }
@@ -422,9 +459,26 @@ export class PeopleService {
           ...(input.ownershipSharePercent !== undefined
             ? { ownershipSharePercent: input.ownershipSharePercent }
             : {}),
+          ...(input.committeePosition !== undefined
+            ? { committeePosition: input.committeePosition }
+            : {}),
+          ...(input.endDate !== undefined ? { endDate: input.endDate } : {}),
         },
         include: membershipInclude,
       });
+
+      // M3 design doc §9.6 — moving a committee member off the role
+      // entirely is an immediate authority change (unlike a scheduled
+      // future endDate, which the live effectiveness re-check already
+      // handles once it arrives), so any outstanding external link must
+      // stop working now, not merely once the role check inside
+      // recordDecision/resolve-by-token independently rejects it.
+      if (membership.role === 'COMMITTEE_MEMBER' && input.role !== undefined && input.role !== 'COMMITTEE_MEMBER') {
+        await tx.committeeApprovalToken.updateMany({
+          where: { propertyMembershipId: membershipId, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
+      }
 
       const fullName = `${membership.contact.firstName} ${membership.contact.lastName}`;
       await recordActivity(tx, {
@@ -432,7 +486,8 @@ export class PeopleService {
         propertyId: membership.propertyId,
         spaceId: updated.spaceId,
         actorUserId,
-        eventType: 'MEMBERSHIP_UPDATED',
+        eventType:
+          input.committeePosition !== undefined ? 'COMMITTEE_POSITION_CHANGED' : 'MEMBERSHIP_UPDATED',
         entityType: 'PropertyMembership',
         entityId: membershipId,
         title: `${fullName}'s membership updated`,
@@ -472,13 +527,28 @@ export class PeopleService {
         include: membershipInclude,
       });
 
+      // M3 design doc §9.6 — a committee member's external approval link
+      // must stop working the instant their authority ends, not merely the
+      // next time someone happens to check endDate; revoke every
+      // not-yet-revoked token tied to this membership explicitly, rather
+      // than relying solely on the live effectiveness re-check every token
+      // resolution already performs (defense in depth, and makes a
+      // revoked-due-to-membership-end token distinguishable in the audit
+      // trail from one that simply expired).
+      if (membership.role === 'COMMITTEE_MEMBER') {
+        await tx.committeeApprovalToken.updateMany({
+          where: { propertyMembershipId: membershipId, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
+      }
+
       const fullName = `${membership.contact.firstName} ${membership.contact.lastName}`;
       await recordActivity(tx, {
         organisationId,
         propertyId: membership.propertyId,
         spaceId: membership.spaceId,
         actorUserId,
-        eventType: 'MEMBERSHIP_ENDED',
+        eventType: membership.role === 'COMMITTEE_MEMBER' ? 'COMMITTEE_MEMBERSHIP_ENDED' : 'MEMBERSHIP_ENDED',
         entityType: 'PropertyMembership',
         entityId: membershipId,
         title: `${fullName}'s membership ended`,

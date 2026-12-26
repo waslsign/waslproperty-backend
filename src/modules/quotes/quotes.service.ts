@@ -1,4 +1,4 @@
-import type { Prisma, PrismaClient } from '@prisma/client';
+import { Prisma, type PrismaClient } from '@prisma/client';
 import { recordActivity } from '../activity/activity.js';
 import { ConflictError, NotFoundError } from '../../errors/AppError.js';
 import { logger } from '../../lib/logger.js';
@@ -9,7 +9,9 @@ import { WorkOrdersService } from '../work-orders/work-orders.service.js';
 import {
   ApprovalPolicyService,
   meetsOrExceedsRequirement,
+  type ApprovalRequirement,
 } from '../approval-policy/approval-policy.service.js';
+import { BudgetAvailabilityService } from '../financials/budget-availability.service.js';
 import { mapWaslSignEventToSignatureStatus } from './workflow-result.js';
 import type {
   CreateQuoteInput,
@@ -89,10 +91,56 @@ function assertAwarded(quote: QuoteWithInclude): asserts quote is AwardedQuote {
 export class QuotesService {
   private readonly workOrdersService: WorkOrdersService;
   private readonly approvalPolicy: ApprovalPolicyService;
+  private readonly budgetAvailability: BudgetAvailabilityService;
 
   constructor(private readonly prisma: PrismaClient) {
     this.workOrdersService = new WorkOrdersService(prisma);
     this.approvalPolicy = new ApprovalPolicyService(prisma);
+    this.budgetAvailability = new BudgetAvailabilityService(prisma);
+  }
+
+  /**
+   * M3 — the one place chokepoints #1 (this file's create()) and #4
+   * (WorkOrdersService.maybeCreateDirectWorkQuote) resolve a Direct Work
+   * quote's approval requirement, replacing the plain three-arg resolve()
+   * those call sites used pre-M3. Never called for the RFQ-award chokepoint
+   * (#2) yet — explicitly flagged as follow-up wiring, not silently
+   * dropped (see the M3 architecture design doc §10's enforcement table).
+   */
+  private async resolveDirectWorkApprovalRequirement(
+    organisationId: string,
+    propertyId: string,
+    workOrderId: string,
+    amount: number | string,
+    currencyCode: string,
+  ): Promise<ApprovalRequirement> {
+    const workOrder = await this.prisma.workOrder.findFirst({
+      where: { id: workOrderId, organisationId },
+      select: { maintenanceRequest: { select: { procurementPath: true, financialBudgetLineId: true } } },
+    });
+    const budgetLineId = workOrder?.maintenanceRequest?.financialBudgetLineId ?? null;
+    const budgetAvailabilityResult = budgetLineId
+      ? await this.budgetAvailability.computeForBudgetLine(organisationId, propertyId, budgetLineId)
+      : null;
+    const budgetImpact =
+      budgetAvailabilityResult && !('noApprovedBudget' in budgetAvailabilityResult)
+        ? {
+            available: budgetAvailabilityResult.available,
+            wouldGoNegative: new Prisma.Decimal(budgetAvailabilityResult.available)
+              .minus(amount.toString())
+              .isNegative(),
+          }
+        : null;
+
+    return this.approvalPolicy.resolveWithPolicyContext({
+      organisationId,
+      propertyId,
+      amount,
+      currencyCode,
+      procurementPath: workOrder?.maintenanceRequest?.procurementPath ?? 'DIRECT_WORK',
+      isVariation: false,
+      budgetImpact,
+    });
   }
 
   /**
@@ -134,6 +182,7 @@ export class QuotesService {
   async create(organisationId: string, input: CreateQuoteInput) {
     const workOrder = await this.prisma.workOrder.findFirst({
       where: { id: input.workOrderId, organisationId },
+      select: { id: true, propertyId: true },
     });
     if (!workOrder) {
       throw new NotFoundError('Work order not found');
@@ -164,8 +213,10 @@ export class QuotesService {
     // organisation's Approval & Acceptance policy is resolved (see
     // ApprovalPolicyService's doc comment for why this is one of exactly
     // three resolution points).
-    const resolution = await this.approvalPolicy.resolve(
+    const resolution = await this.resolveDirectWorkApprovalRequirement(
       organisationId,
+      workOrder.propertyId,
+      workOrder.id,
       input.amount,
       currencyCode,
     );
@@ -447,6 +498,21 @@ export class QuotesService {
     const quote = await this.getOwnedQuote(organisationId, quoteId);
     assertAwarded(quote);
 
+    // M3 — a quote whose frozen approvalPolicySnapshot says committee
+    // approval is required can never be approved through this single-actor
+    // path (the client's M3 §4 instruction this whole milestone exists to
+    // satisfy) — only approveViaCommitteeDecision, invoked exclusively by
+    // CommitteeDecisionService once a tally actually resolves, may approve
+    // it. The snapshot is frozen at creation/award time (see its own doc
+    // comment) specifically so a later policy edit never silently changes
+    // what an in-flight quote requires.
+    const snapshot = quote.approvalPolicySnapshot as { committeeApprovalRequired?: boolean } | null;
+    if (snapshot?.committeeApprovalRequired) {
+      throw new ConflictError(
+        'This quote requires committee approval — submit it for committee approval instead of approving it directly.',
+      );
+    }
+
     // A workflowMode of NONE may already be sitting on this quote — either
     // pre-resolved by policy at creation/award time, or confirmed via
     // setWorkflowMode once policy itself established NONE as the floor
@@ -581,6 +647,140 @@ export class QuotesService {
       approved,
       'APPROVAL_THEN_SIGNATURE',
     );
+  }
+
+  /**
+   * Chokepoint #5/#6 (M3 architecture design doc §10) — the only other
+   * place a quote's `approvalStatus` is ever allowed to become `APPROVED`,
+   * called exclusively by CommitteeDecisionService once a committee
+   * tally resolves (never reachable from a route directly — the caller is
+   * responsible for having already verified the tally itself). Deliberately
+   * NOT a parallel reimplementation of approve()'s APPROVAL_ONLY/
+   * APPROVAL_THEN_SIGNATURE branch: same transition, same resulting state,
+   * the only difference is `approvedByUserId: null` (a collective decision
+   * has no single approver — the real authorisation trail is the
+   * CommitteeDecision rows themselves) and the activity/notification copy
+   * crediting the committee rather than a person.
+   *
+   * `administeringUserId` is never the approver — it is the manager who
+   * created the CommitteeApprovalRequest, used only as the technical actor
+   * for a downstream side effect that itself requires a real user
+   * (starting a WaslSign signature workflow, which has no concept of a
+   * null initiator). Approval of the quote itself is attributed to no
+   * single person, matching approvedByUserId above.
+   */
+  async approveViaCommitteeDecision(
+    organisationId: string,
+    quoteId: string,
+    administeringUserId: string,
+  ) {
+    const quote = await this.getOwnedQuote(organisationId, quoteId);
+    assertAwarded(quote);
+
+    const workflowMode = quote.workflowMode;
+    if (workflowMode !== 'APPROVAL_ONLY' && workflowMode !== 'APPROVAL_THEN_SIGNATURE') {
+      throw new ConflictError('This quote does not require approval');
+    }
+    if (quote.approvalStatus !== 'PENDING') {
+      throw new ConflictError(`Approval already ${quote.approvalStatus?.toLowerCase() ?? 'resolved'}`);
+    }
+
+    const approved = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.contractorQuote.update({
+        where: { id: quoteId },
+        data: {
+          approvalStatus: 'APPROVED',
+          approvedByUserId: null,
+          approvedAt: new Date(),
+          status: workflowMode === 'APPROVAL_ONLY' ? 'APPROVED' : 'UNDER_REVIEW',
+        },
+        include: quoteInclude,
+      });
+
+      await recordActivity(tx, {
+        organisationId,
+        propertyId: quote.workOrder.property.id,
+        spaceId: quote.workOrder.space?.id ?? null,
+        actorUserId: null,
+        eventType: 'COMMITTEE_APPROVAL_RESOLVED',
+        entityType: 'WorkOrder',
+        entityId: quote.workOrder.id,
+        title: `Quote approved by committee decision: ${quote.workOrder.title}`,
+        description: `${quote.amount} ${quote.currencyCode} · ${quote.contractor.name}`,
+      });
+
+      await notifyOrgStaff(tx, organisationId, {
+        title: `Quote approved for ${quote.workOrder.title}`,
+        body: `${quote.contractor.name} · approved by committee decision`,
+        entityType: 'WorkOrder',
+        entityId: quote.workOrder.id,
+      });
+
+      return updated;
+    });
+
+    if (workflowMode === 'APPROVAL_ONLY') {
+      await this.maybeReleaseWorkOrder(organisationId, quote.workOrder.id, null);
+      return approved;
+    }
+
+    assertAwarded(approved);
+    return this.startSignatureWorkflow(
+      organisationId,
+      administeringUserId,
+      approved,
+      'APPROVAL_THEN_SIGNATURE',
+    );
+  }
+
+  /**
+   * The rejection counterpart to approveViaCommitteeDecision, called
+   * exclusively by CommitteeDecisionService once a tally resolves to
+   * ALL_QUOTES_REJECTED or JOB_REJECTED (design doc §10 chokepoint #5/#6)
+   * — mirrors reject()'s own transition exactly (same guards, same
+   * resulting state) so WorkOrdersService.canReleaseWorkOrder's existing,
+   * well-tested workflow check reports an accurate "rejected" state
+   * instead of leaving the quote looking permanently "pending" with no
+   * explanation of why release never arrives.
+   */
+  async rejectViaCommitteeDecision(organisationId: string, quoteId: string, reason: string) {
+    const quote = await this.getOwnedQuote(organisationId, quoteId);
+    assertAwarded(quote);
+    if (quote.workflowMode !== 'APPROVAL_ONLY' && quote.workflowMode !== 'APPROVAL_THEN_SIGNATURE') {
+      throw new ConflictError('This quote does not require approval');
+    }
+    if (quote.approvalStatus !== 'PENDING') {
+      throw new ConflictError(`Approval already ${quote.approvalStatus?.toLowerCase() ?? 'resolved'}`);
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.contractorQuote.update({
+        where: { id: quoteId },
+        data: { approvalStatus: 'REJECTED', rejectedAt: new Date(), status: 'REJECTED' },
+        include: quoteInclude,
+      });
+
+      await recordActivity(tx, {
+        organisationId,
+        propertyId: quote.workOrder.property.id,
+        spaceId: quote.workOrder.space?.id ?? null,
+        actorUserId: null,
+        eventType: 'COMMITTEE_APPROVAL_RESOLVED',
+        entityType: 'WorkOrder',
+        entityId: quote.workOrder.id,
+        title: `Quote rejected by committee decision: ${quote.workOrder.title}`,
+        description: reason,
+      });
+
+      await notifyOrgStaff(tx, organisationId, {
+        title: `Quote rejected for ${quote.workOrder.title}`,
+        body: `${quote.contractor.name} · rejected by committee decision`,
+        entityType: 'WorkOrder',
+        entityId: quote.workOrder.id,
+      });
+
+      return updated;
+    });
   }
 
   async reject(

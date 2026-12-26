@@ -17,16 +17,32 @@ const moneyAmountSchema = z.coerce
     message: 'Amounts can have at most 2 decimal places',
   });
 
+const delegatedAuthorityLimitSchema = z.coerce
+  .number()
+  .nonnegative('Delegated authority limit cannot be negative')
+  .nullable()
+  .optional();
+
 /** One band, as the client sends it — deliberately no minAmount: the
  * server derives every band's lower bound from the previous band's upper
  * bound (see ApprovalPolicyService.upsertPolicy), which is what makes
  * overlapping/gapped ranges structurally impossible rather than something
  * validated after the fact. Only the highest band may have maxAmount null
  * (open-ended, "and above") — enforced by the object-level refinement
- * below, not here, since it depends on array position. */
+ * below, not here, since it depends on array position.
+ *
+ * M3 — the committee/delegation/emergency/over-budget fields mirror
+ * PropertyApprovalPolicyRule's identical shape exactly, so
+ * ApprovalPolicyService.resolveWithPolicyContext's merge is a simple
+ * pairwise field comparison (see the M3 architecture design doc §5.2). */
 const policyRuleInputSchema = z.object({
   maxAmount: moneyAmountSchema.nullable(),
   workflowMode: workflowModeSchema,
+  requiresCommittee: z.boolean().default(false),
+  requiredApprovalCount: z.coerce.number().int().positive().nullable().optional(),
+  delegatedAuthorityLimit: delegatedAuthorityLimitSchema,
+  emergencyBypassAllowed: z.boolean().default(false),
+  overBudgetRequiresCommittee: z.boolean().default(true),
 });
 
 export const upsertApprovalPolicySchema = z.object({

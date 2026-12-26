@@ -49,7 +49,10 @@ export const commonErrors = {
   ),
   409: errorResponse('The request conflicts with the resource’s current state.'),
   422: errorResponse('Request body/query failed schema validation (Zod).'),
-  429: errorResponse('Too many requests — currently only returned by Wasl AI endpoints.'),
+  429: errorResponse(
+    'Too many requests — returned by Wasl AI endpoints, auth login/register, and the external ' +
+      'committee-approval OTP/decide routes.',
+  ),
 };
 
 /** The one pagination envelope used by every list endpoint in the API —

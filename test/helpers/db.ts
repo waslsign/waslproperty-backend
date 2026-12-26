@@ -79,6 +79,24 @@ export async function resetDb() {
     testPrisma.communicationRecipient.deleteMany(),
     testPrisma.communication.deleteMany(),
     testPrisma.savedAudience.deleteMany(),
+    // M3 chokepoint #3 — committee_decisions now references
+    // contractor_quotes (approvedQuoteId) AND work_order_variations
+    // (approvedVariationId, added for variation-subject decisions), and
+    // committee_submission_packs now references work_order_variations too
+    // (variationId, added for variation-subject packs) — both FKs are
+    // ON DELETE SET NULL, but committee_decisions' own CHECK constraint
+    // (committee_decisions_target_consistency) requires an APPROVE_QUOTE/
+    // APPROVE_VARIATION decision's matching id to stay non-null, so this
+    // whole committee-tables block must go before workOrderVariation/
+    // contractorQuote.deleteMany() below — deleting the decision/pack rows
+    // outright first, rather than letting the FK cascade null out a field
+    // the CHECK constraint still requires for that row's decisionType.
+    testPrisma.committeeDecision.deleteMany(),
+    testPrisma.committeeApprovalComment.deleteMany(),
+    testPrisma.committeeApprovalToken.deleteMany(),
+    testPrisma.committeeApprovalEligibleApprover.deleteMany(),
+    testPrisma.committeeApprovalRequest.deleteMany(),
+    testPrisma.committeeSubmissionPack.deleteMany(),
     testPrisma.contractorQuoteAttachment.deleteMany(),
     testPrisma.workOrderVariationAttachment.deleteMany(),
     testPrisma.workOrderVariation.deleteMany(),
@@ -91,6 +109,12 @@ export async function resetDb() {
     testPrisma.organisationRolePermission.deleteMany(),
     testPrisma.approvalPolicyRule.deleteMany(),
     testPrisma.organisationApprovalPolicy.deleteMany(),
+    // M3 — property_approval_policy_rules references property_approval_policies
+    // and property; committee_approval_policies references property directly —
+    // both must go before property.deleteMany() below.
+    testPrisma.propertyApprovalPolicyRule.deleteMany(),
+    testPrisma.propertyApprovalPolicy.deleteMany(),
+    testPrisma.committeeApprovalPolicy.deleteMany(),
     testPrisma.contractor.deleteMany(),
     testPrisma.maintenanceRequestAttachment.deleteMany(),
     testPrisma.maintenanceRequest.deleteMany(),

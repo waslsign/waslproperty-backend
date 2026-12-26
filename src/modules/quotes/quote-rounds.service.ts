@@ -1,4 +1,4 @@
-import type { Prisma, PrismaClient } from '@prisma/client';
+import { Prisma, type PrismaClient } from '@prisma/client';
 import { recordActivity } from '../activity/activity.js';
 import { ConflictError, ForbiddenError, NotFoundError } from '../../errors/AppError.js';
 import { env } from '../../config/env.js';
@@ -9,7 +9,8 @@ import { generateRfqToken, hashRfqToken, rfqTokenExpiresAt } from '../../lib/tok
 import { presignGet, presignPut } from '../../lib/s3.js';
 import { notifyOrgStaff } from '../notifications/notifications.js';
 import { ContractorEligibilityService } from '../contractors/compliance/eligibility.service.js';
-import { ApprovalPolicyService } from '../approval-policy/approval-policy.service.js';
+import { ApprovalPolicyService, type ApprovalRequirement } from '../approval-policy/approval-policy.service.js';
+import { BudgetAvailabilityService } from '../financials/budget-availability.service.js';
 import { QuotesService } from './quotes.service.js';
 import { renderRfqAwardedEmail, renderRfqInvitationEmail } from './quote-rounds.email.js';
 import type {
@@ -50,11 +51,55 @@ export class QuoteRoundsService {
   private readonly quotesService: QuotesService;
   private readonly eligibility: ContractorEligibilityService;
   private readonly approvalPolicy: ApprovalPolicyService;
+  private readonly budgetAvailability: BudgetAvailabilityService;
 
   constructor(private readonly prisma: PrismaClient) {
     this.quotesService = new QuotesService(prisma);
     this.eligibility = new ContractorEligibilityService(prisma);
     this.approvalPolicy = new ApprovalPolicyService(prisma);
+    this.budgetAvailability = new BudgetAvailabilityService(prisma);
+  }
+
+  /** Chokepoint #2 (design doc §10) — the RFQ path's one resolution point.
+   * Mirrors QuotesService.resolveDirectWorkApprovalRequirement exactly: the
+   * same policy-context resolver, the same budget-impact computation, just
+   * sourced from the round's own maintenanceRequest rather than a work
+   * order's (no WorkOrder exists yet at award time — it's created in the
+   * same transaction as this resolution's result is applied). */
+  private async resolveRfqAwardApprovalRequirement(
+    organisationId: string,
+    propertyId: string,
+    maintenanceRequestId: string,
+    amount: number | string,
+    currencyCode: string,
+  ): Promise<ApprovalRequirement> {
+    const maintenanceRequest = await this.prisma.maintenanceRequest.findUnique({
+      where: { id: maintenanceRequestId },
+      select: { procurementPath: true, financialBudgetLineId: true },
+    });
+    const budgetLineId = maintenanceRequest?.financialBudgetLineId ?? null;
+    const budgetAvailabilityResult = budgetLineId
+      ? await this.budgetAvailability.computeForBudgetLine(organisationId, propertyId, budgetLineId)
+      : null;
+    const budgetImpact =
+      budgetAvailabilityResult && !('noApprovedBudget' in budgetAvailabilityResult)
+        ? {
+            available: budgetAvailabilityResult.available,
+            wouldGoNegative: new Prisma.Decimal(budgetAvailabilityResult.available)
+              .minus(amount.toString())
+              .isNegative(),
+          }
+        : null;
+
+    return this.approvalPolicy.resolveWithPolicyContext({
+      organisationId,
+      propertyId,
+      amount,
+      currencyCode,
+      procurementPath: maintenanceRequest?.procurementPath ?? 'REQUEST_QUOTES',
+      isVariation: false,
+      budgetImpact,
+    });
   }
 
   private async getOwnedRound(organisationId: string, quoteRoundId: string) {
@@ -429,9 +474,14 @@ export class QuoteRoundsService {
     // commercial commitment — exactly the point QuotesService.create
     // resolves it for Direct Work at, so this is the RFQ path's one
     // resolution point (receiving quotes during comparison never resolves
-    // or starts anything — see QuotesService.submit).
-    const resolution = await this.approvalPolicy.resolve(
+    // or starts anything — see QuotesService.submit). Uses the same
+    // policy-context resolver as Direct Work (chokepoint #1/#4) so a
+    // committee approval requirement is detected here too, per the M3
+    // design doc §10 chokepoint #2.
+    const resolution = await this.resolveRfqAwardApprovalRequirement(
       organisationId,
+      round.propertyId,
+      round.maintenanceRequestId,
       quote.amount.toString(),
       quote.currencyCode,
     );

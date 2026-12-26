@@ -1039,7 +1039,7 @@ describe('maintenance requests', () => {
       expect(availabilityRes.status).toBe(403);
     });
 
-    it('exposes financial allocation to a financials.view holder even without maintenance.manage (a committee member)', async () => {
+    it('M3: a committee member holds no financials.view by default, so sees financial allocation stripped just like any other non-financials holder', async () => {
       const { accessToken: ownerToken, organisationId } = await registerAuOrg();
       const scheme = await createSchemeWithApprovedBudgetLine(ownerToken);
       const requestId = await createRequest(ownerToken, scheme.propertyId);
@@ -1048,6 +1048,40 @@ describe('maintenance requests', () => {
         expenseAccountId: scheme.expense.id,
         estimatedExpenditure: '200.00',
       });
+
+      const committeeToken = await createPropertyRoleToken(ownerToken, organisationId, scheme.propertyId, 'COMMITTEE_MEMBER');
+
+      // Before M3, COMMITTEE_MEMBER held financials.view by default. M3
+      // removed it — the financial context a committee member needs for a
+      // specific decision now travels with that decision's submission
+      // pack (committee.view), not through a blanket grant of the
+      // financial module. See the M3 architecture design doc §6.6.
+      const getRes = await request(app)
+        .get(`/api/v1/maintenance-requests/${requestId}`)
+        .set(authHeader(committeeToken));
+      expect(getRes.status).toBe(200);
+      expect(getRes.body.financialBudgetLine).toBeNull();
+      expect(getRes.body.estimatedExpenditure).toBeNull();
+
+      const availabilityRes = await getAvailability(committeeToken, requestId);
+      expect(availabilityRes.status).toBe(403);
+    });
+
+    it('M3: an organisation may still explicitly opt a committee member back into financials.view via an OrganisationRolePermission override', async () => {
+      const { accessToken: ownerToken, organisationId } = await registerAuOrg();
+      const scheme = await createSchemeWithApprovedBudgetLine(ownerToken);
+      const requestId = await createRequest(ownerToken, scheme.propertyId);
+      await allocate(ownerToken, requestId, {
+        financialBudgetLineId: scheme.lineId,
+        expenseAccountId: scheme.expense.id,
+        estimatedExpenditure: '200.00',
+      });
+
+      const grantOverride = await request(app)
+        .put('/api/v1/organisations/me/role-permissions/COMMITTEE_MEMBER')
+        .set(authHeader(ownerToken))
+        .send({ overrides: [{ capability: 'financials.view', granted: true }] });
+      expect(grantOverride.status).toBe(200);
 
       const committeeToken = await createPropertyRoleToken(ownerToken, organisationId, scheme.propertyId, 'COMMITTEE_MEMBER');
 

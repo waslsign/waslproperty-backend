@@ -13,6 +13,33 @@ import {
  * never have to special-case "no filter" vs. "filter by this exact list". */
 export type AccessibleProperties = 'ALL' | string[];
 
+/** The Prisma where-clause fragment for "currently effective" — see
+ * getPropertyCapabilitiesForContact's own doc comment. Exported so callers
+ * that need the same live window (e.g. snapshotting eligible committee
+ * approvers, or re-verifying a decider's authority at decision time) never
+ * reimplement it with a subtly different condition. */
+export function effectiveMembershipWhere(now: Date = new Date()) {
+  return {
+    status: 'ACTIVE' as const,
+    startDate: { lte: now },
+    OR: [{ endDate: null }, { endDate: { gt: now } }],
+  };
+}
+
+/** In-memory equivalent of effectiveMembershipWhere, for a membership row
+ * already fetched (e.g. inside a transaction that needs to re-check a
+ * specific membership rather than issue a second query). */
+export function isMembershipCurrentlyEffective(
+  membership: { status: string; startDate: Date; endDate: Date | null },
+  now: Date = new Date(),
+): boolean {
+  return (
+    membership.status === 'ACTIVE' &&
+    membership.startDate.getTime() <= now.getTime() &&
+    (membership.endDate === null || membership.endDate.getTime() > now.getTime())
+  );
+}
+
 /**
  * The one place WaslProp answers "can(user, capability, propertyId?)".
  * Never scattered role checks in controllers/services — see this
@@ -69,13 +96,23 @@ export class AuthorizationService {
    * capabilities they hold on each (a contact can hold more than one
    * membership on the same property only in edge cases — capabilities
    * still just union, never conflict). Inactive/ended memberships grant
-   * nothing, by construction (excluded from the query). */
+   * nothing, by construction (excluded from the query).
+   *
+   * M3 — also requires startDate <= now <= (endDate ?? infinity), live,
+   * every call (no scheduler anywhere in this codebase flips status on a
+   * schedule). Before M3 this was equivalent to the status check alone,
+   * since no creation path ever set a future startDate or a future
+   * endDate for ANY role — see the M3 architecture design doc §6.2 for the
+   * full cross-role regression analysis. It only starts to matter now that
+   * a committee appointment can have a fixed future commencement/expiry
+   * date. "Removal" (status: ENDED, set explicitly) and "expiry" (endDate
+   * lapsing on its own) are both represented by this one check. */
   async getPropertyCapabilitiesForContact(
     organisationId: string,
     propertyContactId: string,
   ): Promise<Map<string, Set<Capability>>> {
     const memberships = await this.prisma.propertyMembership.findMany({
-      where: { organisationId, contactId: propertyContactId, status: 'ACTIVE' },
+      where: { organisationId, contactId: propertyContactId, ...effectiveMembershipWhere() },
       select: { propertyId: true, role: true },
     });
 

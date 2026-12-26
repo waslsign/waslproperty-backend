@@ -37,12 +37,22 @@ function validProperty() {
   };
 }
 
+// M3 chokepoint #3 — a variation is now resolved against the REVISED
+// TOTAL authorised Work Order exposure (original amount + every other
+// APPROVED variation + this one), never its own delta in isolation (see
+// WorkOrderVariationsService.resolveVariationApprovalRequirement). Every
+// test below awards its Work Order at AUD 10,000 (setupAwardedWorkOrder),
+// so these bands are shifted up by that same 10,000 baseline from what an
+// old delta-only scheme would have used — a variation whose OWN amount is
+// 500/3000/7000 still lands in NONE/APPROVAL_ONLY/APPROVAL_THEN_SIGNATURE
+// respectively, just because the revised total (10,000 + that delta) now
+// falls in the equivalently-shifted band.
 const threeTierPolicy = {
   currencyCode: 'AUD',
   enabled: true,
   rules: [
-    { maxAmount: 1000, workflowMode: 'NONE' },
-    { maxAmount: 5000, workflowMode: 'APPROVAL_ONLY' },
+    { maxAmount: 11000, workflowMode: 'NONE' },
+    { maxAmount: 15000, workflowMode: 'APPROVAL_ONLY' },
     { maxAmount: null, workflowMode: 'APPROVAL_THEN_SIGNATURE' },
   ],
 };

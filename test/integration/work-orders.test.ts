@@ -459,3 +459,230 @@ describe('work orders', () => {
     expect(res.body.estimatedCost).toBeUndefined();
   });
 });
+
+describe('M3: Direct Work no longer bypasses approval once it has both a cost and a contractor', () => {
+  beforeEach(async () => {
+    await resetDb();
+  });
+
+  afterAll(async () => {
+    await resetDb();
+    await testPrisma.$disconnect();
+  });
+
+  async function createDirectWorkOrder(accessToken: string) {
+    const { maintenanceRequestId } = await setupPropertySpaceAndRequest(accessToken);
+    const created = await request(app)
+      .post('/api/v1/work-orders')
+      .set(authHeader(accessToken))
+      .send({ maintenanceRequestId, title: 'Repair AC', description: 'Fix it.', priority: 'HIGH' });
+    return created.body.id as string;
+  }
+
+  async function createContractor(accessToken: string) {
+    const res = await request(app)
+      .post('/api/v1/contractors')
+      .set(authHeader(accessToken))
+      .send({
+        name: 'Acme HVAC',
+        email: `ops+${Date.now()}-${Math.random().toString(36).slice(2)}@acmehvac.com`,
+        tradeTypes: ['HVAC'],
+      });
+    return res.body.id as string;
+  }
+
+  it('a zero-cost, zero-quote Direct Work order still reaches READY immediately (no regression)', async () => {
+    const { accessToken } = await registerTestUser(app);
+    const workOrderId = await createDirectWorkOrder(accessToken);
+
+    const toReady = await request(app)
+      .patch(`/api/v1/work-orders/${workOrderId}/status`)
+      .set(authHeader(accessToken))
+      .send({ status: 'READY' });
+    expect(toReady.status).toBe(200);
+
+    const quotes = await testPrisma.contractorQuote.count({ where: { workOrderId } });
+    expect(quotes).toBe(0);
+  });
+
+  it('setting cost alone (no contractor yet) blocks READY — priced but unassigned is not "nothing to wait for"', async () => {
+    const { accessToken } = await registerTestUser(app);
+    const workOrderId = await createDirectWorkOrder(accessToken);
+
+    const costRes = await request(app)
+      .patch(`/api/v1/work-orders/${workOrderId}/cost`)
+      .set(authHeader(accessToken))
+      .send({ estimatedCost: 450 });
+    expect(costRes.status).toBe(200);
+
+    const quotesAfterCost = await testPrisma.contractorQuote.count({ where: { workOrderId } });
+    expect(quotesAfterCost).toBe(0);
+
+    const toReady = await request(app)
+      .patch(`/api/v1/work-orders/${workOrderId}/status`)
+      .set(authHeader(accessToken))
+      .send({ status: 'READY' });
+    expect(toReady.status).toBe(409);
+  });
+
+  it('assigning a contractor after cost is set creates a synthetic DIRECT_WORK quote and governs release', async () => {
+    const { accessToken, organisationId } = await registerTestUser(app);
+    await request(app)
+      .put('/api/v1/organisations/me/approval-policy')
+      .set(authHeader(accessToken))
+      .send({
+        currencyCode: 'AUD',
+        enabled: true,
+        rules: [{ maxAmount: null, workflowMode: 'APPROVAL_ONLY' }],
+      });
+
+    const workOrderId = await createDirectWorkOrder(accessToken);
+    await request(app)
+      .patch(`/api/v1/work-orders/${workOrderId}/cost`)
+      .set(authHeader(accessToken))
+      .send({ estimatedCost: 500 });
+
+    const contractorId = await createContractor(accessToken);
+    const assignRes = await request(app)
+      .patch(`/api/v1/work-orders/${workOrderId}/contractor`)
+      .set(authHeader(accessToken))
+      .send({ contractorId });
+    expect(assignRes.status).toBe(200);
+
+    const quote = await testPrisma.contractorQuote.findFirst({ where: { workOrderId } });
+    expect(quote).toBeTruthy();
+    expect(quote!.source).toBe('DIRECT_WORK');
+    expect(quote!.contractorId).toBe(contractorId);
+    expect(Number(quote!.amount)).toBe(500);
+    expect(quote!.workflowMode).toBe('APPROVAL_ONLY');
+    expect(quote!.organisationId).toBe(organisationId);
+
+    // Not yet approved — the policy-required workflow is outstanding, so
+    // release is blocked exactly like any other APPROVAL_ONLY quote.
+    const blockedReady = await request(app)
+      .patch(`/api/v1/work-orders/${workOrderId}/status`)
+      .set(authHeader(accessToken))
+      .send({ status: 'READY' });
+    expect(blockedReady.status).toBe(409);
+
+    // workflowMode on the synthetic quote is a pre-selected suggestion
+    // only, same as any other Direct Work quote — a manager must still
+    // explicitly confirm it via setWorkflowMode before approve() does
+    // anything (see QuotesService.create()'s own comment this synthetic
+    // creation deliberately mirrors).
+    const confirmRes = await request(app)
+      .patch(`/api/v1/quotes/${quote!.id}/workflow-mode`)
+      .set(authHeader(accessToken))
+      .send({ workflowMode: 'APPROVAL_ONLY' });
+    expect(confirmRes.status).toBe(200);
+
+    const approveRes = await request(app)
+      .post(`/api/v1/quotes/${quote!.id}/approve`)
+      .set(authHeader(accessToken));
+    expect(approveRes.status).toBe(200);
+
+    // approve() auto-advances DRAFT -> READY itself once the required
+    // workflow completes (QuotesService.approve's own maybeReleaseWorkOrder
+    // call) — the same behaviour an RFQ-awarded quote already has.
+    const released = await request(app)
+      .get(`/api/v1/work-orders/${workOrderId}`)
+      .set(authHeader(accessToken));
+    expect(released.body.status).toBe('READY');
+  });
+
+  it('assigning a contractor first, then setting cost, still creates the synthetic quote (order-independent)', async () => {
+    const { accessToken } = await registerTestUser(app);
+    const workOrderId = await createDirectWorkOrder(accessToken);
+    const contractorId = await createContractor(accessToken);
+
+    await request(app)
+      .patch(`/api/v1/work-orders/${workOrderId}/contractor`)
+      .set(authHeader(accessToken))
+      .send({ contractorId });
+
+    const quotesBeforeCost = await testPrisma.contractorQuote.count({ where: { workOrderId } });
+    expect(quotesBeforeCost).toBe(0);
+
+    const costRes = await request(app)
+      .patch(`/api/v1/work-orders/${workOrderId}/cost`)
+      .set(authHeader(accessToken))
+      .send({ estimatedCost: 300 });
+    expect(costRes.status).toBe(200);
+
+    const quote = await testPrisma.contractorQuote.findFirst({ where: { workOrderId } });
+    expect(quote).toBeTruthy();
+    expect(quote!.source).toBe('DIRECT_WORK');
+    expect(Number(quote!.amount)).toBe(300);
+  });
+
+  it('never creates a second synthetic quote once one already exists (e.g. a later cost revision)', async () => {
+    const { accessToken } = await registerTestUser(app);
+    const workOrderId = await createDirectWorkOrder(accessToken);
+    const contractorId = await createContractor(accessToken);
+
+    await request(app)
+      .patch(`/api/v1/work-orders/${workOrderId}/cost`)
+      .set(authHeader(accessToken))
+      .send({ estimatedCost: 200 });
+    await request(app)
+      .patch(`/api/v1/work-orders/${workOrderId}/contractor`)
+      .set(authHeader(accessToken))
+      .send({ contractorId });
+
+    const firstQuote = await testPrisma.contractorQuote.findFirst({ where: { workOrderId } });
+    expect(firstQuote).toBeTruthy();
+
+    // A later cost revision must never spawn a second quote behind the
+    // existing one's back.
+    await request(app)
+      .patch(`/api/v1/work-orders/${workOrderId}/cost`)
+      .set(authHeader(accessToken))
+      .send({ estimatedCost: 275 });
+
+    const quotes = await testPrisma.contractorQuote.findMany({ where: { workOrderId } });
+    expect(quotes).toHaveLength(1);
+    expect(quotes[0]!.id).toBe(firstQuote!.id);
+    // The quote's own amount is the frozen commercial commitment — a cost
+    // revision alone doesn't rewrite an already-recorded quote.
+    expect(Number(quotes[0]!.amount)).toBe(200);
+  });
+
+  it('a Work Order awarded via the RFQ path is unaffected — its own quote already governs release, no synthetic quote is created', async () => {
+    const { accessToken } = await registerTestUser(app);
+    const { maintenanceRequestId } = await setupPropertySpaceAndRequest(accessToken);
+    const contractorId = await createContractor(accessToken);
+
+    const roundRes = await request(app)
+      .post('/api/v1/quote-rounds')
+      .set(authHeader(accessToken))
+      .send({
+        maintenanceRequestId,
+        title: 'AC repair RFQ',
+        scopeDescription: 'Diagnose and repair the leaking AC unit.',
+        contractorIds: [contractorId],
+      });
+    expect(roundRes.status).toBe(201);
+    const invitation = roundRes.body.invitations[0] as { quoteId: string };
+
+    await request(app)
+      .patch(`/api/v1/quotes/${invitation.quoteId}/submit`)
+      .set(authHeader(accessToken))
+      .send({ amount: 600 });
+
+    const awardRes = await request(app)
+      .post(`/api/v1/quote-rounds/${roundRes.body.id}/award`)
+      .set(authHeader(accessToken))
+      .send({ quoteId: invitation.quoteId });
+    expect(awardRes.status).toBe(200);
+    const workOrderId = awardRes.body.workOrder.id as string;
+
+    await request(app)
+      .patch(`/api/v1/work-orders/${workOrderId}/cost`)
+      .set(authHeader(accessToken))
+      .send({ estimatedCost: 600 });
+
+    const quotes = await testPrisma.contractorQuote.findMany({ where: { workOrderId } });
+    expect(quotes).toHaveLength(1);
+    expect(quotes[0]!.source).not.toBe('DIRECT_WORK');
+  });
+});

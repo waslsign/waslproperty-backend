@@ -128,6 +128,31 @@ export const CAPABILITIES = [
    * a scheme's financial setup can do so — same convention as every other
    * capability here, not granted to any PropertyRole by default. */
   'onboarding.approve',
+  /** M3 — view a committee approval request/submission pack scoped to the
+   * caller's own currently-effective committee memberships (never a
+   * blanket view of a property's maintenance/quote/financial data —
+   * CommitteeDecisionService always re-derives scope from the caller's
+   * own PropertyMembership rows, same pattern as listMyMemberships). The
+   * necessary financial context for a decision travels with the
+   * submission pack itself, not through financials.view — see the M3
+   * architecture design doc §6.6 for why financials.view was removed from
+   * COMMITTEE_MEMBER's defaults. Deliberately NOT named with a ".manage"
+   * suffix — see committee.decide's own comment for why. */
+  'committee.view',
+  /** M3 — cast a collective committee decision through
+   * CommitteeDecisionService only. Never implies, and is never implied
+   * by, quotes.approve: a committee member casting a decision here can
+   * never reach the single-actor QuotesService.approve()/
+   * WorkOrderVariationsService.approve() endpoints directly, closing the
+   * "a single committee member already holds quotes.approve today" gap
+   * the M3 architecture design doc §1.2/§6.5 identified. Deliberately NOT
+   * named with a ".manage" suffix: src/modules/auth/usePersona.ts's
+   * useIsOperational hook on the frontend treats any `.manage`-suffixed
+   * capability as "this is an operational/staff account" — a committee
+   * member must keep landing on the resident portal shell, never the
+   * staff operations shell (see the M1 StaffOnlyRoute/useIsOperational
+   * fix this must not regress). */
+  'committee.decide',
 ] as const;
 
 export type Capability = (typeof CAPABILITIES)[number];
@@ -176,6 +201,7 @@ export const CAPABILITY_GROUPS: Array<{ label: string; capabilities: Capability[
   },
   { label: 'Wasl AI', capabilities: ['ai.use'] },
   { label: 'Scheme Onboarding', capabilities: ['onboarding.manage', 'onboarding.approve'] },
+  { label: 'Committee', capabilities: ['committee.view', 'committee.decide'] },
 ];
 
 /**
@@ -246,6 +272,19 @@ export const DEFAULT_ROLE_CAPABILITIES: Record<PropertyRole, Capability[]> = {
     'communications.view',
     'activity.view',
   ],
+  /// M3 — quotes.approve and financials.view were removed from these
+  /// defaults. Before M3, any COMMITTEE_MEMBER could unilaterally approve
+  /// a quote/variation via the single-actor QuotesService.approve()/
+  /// WorkOrderVariationsService.approve() endpoints, with zero quorum
+  /// check — exactly the bug the client's M3 §4 instruction warned
+  /// against (see the M3 architecture design doc §1.2/§6.5). The
+  /// financial information a committee member needs for a specific
+  /// decision now travels with that decision's submission pack
+  /// (committee.view), not through a blanket financials.view grant (§6.6)
+  /// — an organisation that wants a committee member to additionally
+  /// browse the property's general financial module can still grant
+  /// financials.view as an explicit OrganisationRolePermission override;
+  /// it is simply no longer a default.
   COMMITTEE_MEMBER: [
     'property.view',
     'spaces.view',
@@ -253,11 +292,11 @@ export const DEFAULT_ROLE_CAPABILITIES: Record<PropertyRole, Capability[]> = {
     'maintenance.view',
     'work_orders.view',
     'quotes.view',
-    'quotes.approve',
     'communications.view',
     'activity.view',
     'strata.view',
-    'financials.view',
+    'committee.view',
+    'committee.decide',
   ],
   OWNER: [
     'property.view',

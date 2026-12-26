@@ -659,7 +659,8 @@ describe('FIN-021 Financial Statements & Reporting (limited scope)', () => {
       const { accessToken: ownerToken, organisationId } = await registerAuOrg();
       const scheme = await createSchemeReadyForLevies(ownerToken);
       // DEFAULT_ROLE_CAPABILITIES grants financials.view to
-      // PROPERTY_MANAGER/COMMITTEE_MEMBER/OWNER(lot), never TENANT.
+      // PROPERTY_MANAGER/OWNER(lot), never TENANT. (COMMITTEE_MEMBER lost
+      // this default in M3 — see capabilities.ts's own doc comment.)
       const tenantToken = await createPropertyRoleToken(ownerToken, organisationId, scheme.property.id, 'TENANT');
       const res = await getIncomeExpense(tenantToken, scheme.property.id, '2026-07-01', '2026-12-31');
       expect(res.status).toBe(403);

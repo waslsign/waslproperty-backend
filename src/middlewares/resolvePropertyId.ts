@@ -149,6 +149,19 @@ export function fromPurchaseCommitmentParam(paramName: string) {
   };
 }
 
+/** Resolves via CommitteeApprovalRequest.propertyId — for routes addressed
+ * by requestId (the M3 committee portal/decision endpoints). */
+export function fromCommitteeApprovalRequestParam(paramName: string) {
+  return async (req: Request) => {
+    if (!req.auth) return undefined;
+    const request = await prisma.committeeApprovalRequest.findFirst({
+      where: { id: req.params[paramName], organisationId: req.auth.organisationId },
+      select: { propertyId: true },
+    });
+    return request?.propertyId;
+  };
+}
+
 /** Resolves via PropertyContact's most relevant ACTIVE membership property
  * — for contact-addressed invite routes (a contact can have several
  * memberships; any one of them being manageable is sufficient, since the

@@ -282,23 +282,49 @@ describe('contractor quotes + workflow modes', () => {
       expect(workOrder.status).toBe(409);
     });
 
-    it('an actor holding only quotes.approve (not quotes.manage) can still finalise a quote the policy itself already resolved to NONE', async () => {
+    it('M3: COMMITTEE_MEMBER no longer holds quotes.approve by default — a single committee member can no longer finalise a quote unilaterally', async () => {
+      const owner = await registerTestUser(app);
+      await configurePolicy(owner.accessToken);
+      const { quoteId, propertyId } = await setupWorkOrderWithContractor(owner.accessToken, 500);
+
+      const person = await addPropertyPerson(owner.accessToken, propertyId, 'COMMITTEE_MEMBER');
+      const committeeToken = residentAccessToken(
+        person.userId,
+        owner.organisationId,
+        person.contactId,
+      );
+      const committeeCapabilities = await request(app)
+        .get('/api/v1/organisations/me')
+        .set(authHeader(committeeToken));
+      // Before M3, COMMITTEE_MEMBER held quotes.approve by default — a
+      // single committee member could unilaterally approve on behalf of
+      // the whole committee, with no quorum check at all. See
+      // capabilities.ts's own doc comment and the M3 architecture design
+      // doc §1.2/§6.5.
+      expect(committeeCapabilities.body.capabilities).not.toContain('quotes.approve');
+      expect(committeeCapabilities.body.capabilities).not.toContain('quotes.manage');
+      expect(committeeCapabilities.body.capabilities).toContain('committee.decide');
+
+      const approveAttempt = await request(app)
+        .post(`/api/v1/quotes/${quoteId}/approve`)
+        .set(authHeader(committeeToken));
+      expect(approveAttempt.status).toBe(403);
+    });
+
+    it('M3: an organisation may still explicitly opt a committee member back into unilateral quotes.approve via an OrganisationRolePermission override', async () => {
       const owner = await registerTestUser(app);
       await configurePolicy(owner.accessToken);
       const { workOrderId, quoteId, propertyId } = await setupWorkOrderWithContractor(
         owner.accessToken,
         500,
       );
-      const preApprove = await request(app)
-        .get(`/api/v1/quotes/${quoteId}`)
-        .set(authHeader(owner.accessToken));
-      // The policy itself already established NONE for this amount —
-      // nobody chose it, so there is no escalation in finalising it.
-      expect(preApprove.body.workflowMode).toBe('NONE');
-      expect(preApprove.body.status).not.toBe('APPROVED');
 
-      // COMMITTEE_MEMBER holds quotes.approve but NOT quotes.manage by
-      // default — the mirror image of the test above.
+      const grantOverride = await request(app)
+        .put('/api/v1/organisations/me/role-permissions/COMMITTEE_MEMBER')
+        .set(authHeader(owner.accessToken))
+        .send({ overrides: [{ capability: 'quotes.approve', granted: true }] });
+      expect(grantOverride.status).toBe(200);
+
       const person = await addPropertyPerson(owner.accessToken, propertyId, 'COMMITTEE_MEMBER');
       const committeeToken = residentAccessToken(
         person.userId,

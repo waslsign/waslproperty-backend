@@ -270,6 +270,16 @@ export class PurchaseCommitmentService {
     input: CreatePurchaseCommitmentInput,
   ): Promise<PurchaseCommitmentView> {
     const workOrder = await this.getOwnedWorkOrder(organisationId, input.workOrderId);
+    // M3 (design doc §10 chokepoint #8) — a commitment represents a real
+    // commercial exposure; a DRAFT work order has not yet cleared its own
+    // Approval & Acceptance (or committee) gate to reach READY, so no
+    // encumbrance should exist against the budget for it yet. A CANCELLED
+    // work order never gets a new commitment either.
+    if (workOrder.status === 'DRAFT' || workOrder.status === 'CANCELLED') {
+      throw new ConflictError(
+        `Cannot create a purchase commitment while the work order is ${workOrder.status.toLowerCase()} — it must first reach Ready.`,
+      );
+    }
     const existing = await this.prisma.purchaseCommitment.findUnique({ where: { workOrderId: input.workOrderId } });
     if (existing) {
       throw new ConflictError(

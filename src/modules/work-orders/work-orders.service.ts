@@ -1,4 +1,4 @@
-import type { Prisma, PrismaClient, WorkOrderStatus } from '@prisma/client';
+import { Prisma, type PrismaClient, type WorkOrderStatus } from '@prisma/client';
 import { recordActivity } from '../activity/activity.js';
 import { ConflictError, ForbiddenError, NotFoundError } from '../../errors/AppError.js';
 import type { PaginatedResult } from '../../lib/pagination.js';
@@ -9,6 +9,8 @@ import { AuthorizationService } from '../authorization/authorization.service.js'
 import type { AuthContext } from '../../middlewares/auth.middleware.js';
 import { notifyUser } from '../notifications/notifications.js';
 import { canReleaseWorkOrder, deriveWorkflowResult } from '../quotes/workflow-result.js';
+import { ApprovalPolicyService } from '../approval-policy/approval-policy.service.js';
+import { BudgetAvailabilityService } from '../financials/budget-availability.service.js';
 import type {
   AssignContractorInput,
   CreateWorkOrderInput,
@@ -108,11 +110,15 @@ export class WorkOrdersService {
   private readonly contractorsService: ContractorsService;
   private readonly authz: AuthorizationService;
   private readonly eligibility: ContractorEligibilityService;
+  private readonly approvalPolicy: ApprovalPolicyService;
+  private readonly budgetAvailability: BudgetAvailabilityService;
 
   constructor(private readonly prisma: PrismaClient) {
     this.contractorsService = new ContractorsService(prisma);
     this.authz = new AuthorizationService(prisma);
     this.eligibility = new ContractorEligibilityService(prisma);
+    this.approvalPolicy = new ApprovalPolicyService(prisma);
+    this.budgetAvailability = new BudgetAvailabilityService(prisma);
   }
 
   private async getOwned(organisationId: string, workOrderId: string) {
@@ -135,6 +141,95 @@ export class WorkOrdersService {
     workOrder: Prisma.WorkOrderGetPayload<{ include: typeof workOrderInclude }>,
   ) {
     return workOrder.quotes.find((q) => q.status !== 'REJECTED' && q.status !== 'EXPIRED') ?? null;
+  }
+
+  /**
+   * Direct Work (no RFQ) never calls QuotesService.create() unless a
+   * manager separately records a quote — CreateWorkOrderInput has no
+   * amount/contractorId at all; cost and contractor each arrive later via
+   * their own independent call (updateCost / assignContractor). Without
+   * this, governingQuote() stays null forever for such an order, so the
+   * *existing* READY gate (deriveWorkflowResult/canReleaseWorkOrder) never
+   * sees anything to evaluate and lets it through with zero approval gate
+   * — the exact bypass the M3 architecture design doc §1.2.3/§3.2
+   * identifies.
+   *
+   * ContractorQuote.contractorId is required (non-nullable), so the
+   * synthetic quote can only be created once both cost and contractor are
+   * known — called from both updateCost and assignContractor, whichever
+   * of the two completes the pair second. From then on, governingQuote()
+   * is never null for a Direct Work order that actually has a cost and a
+   * contractor, so the existing gate automatically covers it with no new
+   * parallel gate. The remaining case — cost set but a contractor never
+   * assigned, so no synthetic quote exists yet — is covered by
+   * updateStatus's own additional check below, not here.
+   */
+  private async maybeCreateDirectWorkQuote(tx: Prisma.TransactionClient, organisationId: string, workOrderId: string) {
+    const workOrder = await tx.workOrder.findUniqueOrThrow({ where: { id: workOrderId } });
+    if (!workOrder.contractorId || workOrder.estimatedCost === null || Number(workOrder.estimatedCost) <= 0) {
+      return;
+    }
+    const existingQuote = await tx.contractorQuote.findFirst({
+      where: { workOrderId, status: { notIn: ['REJECTED', 'EXPIRED'] } },
+    });
+    if (existingQuote) return;
+
+    // Resolved at the moment the commercial commitment becomes real —
+    // exactly the same resolution point QuotesService.create() already
+    // uses for a manually-recorded Direct Work quote (see that method's
+    // own doc comment for why this is one of the policy's resolution
+    // points). M3 — resolveWithPolicyContext (org+property precedence
+    // merge, committee/delegated-authority/over-budget rules), not the
+    // plain three-arg resolve() this used pre-M3.
+    const maintenanceRequest = workOrder.maintenanceRequestId
+      ? await tx.maintenanceRequest.findUnique({
+          where: { id: workOrder.maintenanceRequestId },
+          select: { procurementPath: true, financialBudgetLineId: true },
+        })
+      : null;
+    const budgetLineId = maintenanceRequest?.financialBudgetLineId ?? null;
+    const budgetAvailabilityResult = budgetLineId
+      ? await this.budgetAvailability.computeForBudgetLine(
+          organisationId,
+          workOrder.propertyId,
+          budgetLineId,
+          tx,
+        )
+      : null;
+    const budgetImpact =
+      budgetAvailabilityResult && !('noApprovedBudget' in budgetAvailabilityResult)
+        ? {
+            available: budgetAvailabilityResult.available,
+            wouldGoNegative: new Prisma.Decimal(budgetAvailabilityResult.available)
+              .minus(workOrder.estimatedCost.toString())
+              .isNegative(),
+          }
+        : null;
+
+    const resolution = await this.approvalPolicy.resolveWithPolicyContext({
+      organisationId,
+      propertyId: workOrder.propertyId,
+      amount: workOrder.estimatedCost.toString(),
+      currencyCode: workOrder.currencyCode,
+      procurementPath: maintenanceRequest?.procurementPath ?? 'DIRECT_WORK',
+      isVariation: false,
+      budgetImpact,
+    });
+
+    await tx.contractorQuote.create({
+      data: {
+        organisationId,
+        workOrderId,
+        contractorId: workOrder.contractorId,
+        amount: workOrder.estimatedCost,
+        currencyCode: workOrder.currencyCode,
+        status: 'REQUESTED',
+        source: 'DIRECT_WORK',
+        workflowMode: resolution.workflowMode ?? undefined,
+        requiredWorkflowMode: resolution.workflowMode,
+        approvalPolicySnapshot: resolution as unknown as Prisma.InputJsonValue,
+      },
+    });
   }
 
   async create(organisationId: string, actorUserId: string, input: CreateWorkOrderInput) {
@@ -320,6 +415,22 @@ export class WorkOrdersService {
 
     if (input.status === 'READY') {
       const governingQuote = this.governingQuote(workOrder);
+      // M3 — cost has been entered (so there IS a commercial commitment)
+      // but no quote exists to govern it: either a contractor was never
+      // assigned (maybeCreateDirectWorkQuote only fires once both cost and
+      // contractor are known — see that method's own doc comment), or
+      // every quote this work order ever had has since been
+      // REJECTED/EXPIRED. Without this check, a priced-but-unassigned
+      // Direct Work order would still read as "nothing to wait for"
+      // (deriveWorkflowResult's NOT_REQUIRED case) and release with zero
+      // approval gate — the exact bypass this milestone closes. A
+      // genuinely free (no cost at all) Direct Work order is unaffected
+      // and keeps releasing immediately, unchanged from before M3.
+      if (!governingQuote && workOrder.estimatedCost !== null && Number(workOrder.estimatedCost) > 0) {
+        throw new ConflictError(
+          'Cannot release this work order: a cost has been entered but no contractor is assigned yet',
+        );
+      }
       // A governing quote with no workflowMode yet means a decision is
       // still outstanding, never "nothing to wait for" — that's distinct
       // from there being no governing quote at all (deriveWorkflowResult's
@@ -343,6 +454,43 @@ export class WorkOrdersService {
         throw new ConflictError(
           `Cannot release this work order: its quote's workflow is ${result.toLowerCase().replace('_', ' ')}`,
         );
+      }
+
+      // M3 — a dedicated committee gate, independent of the workflowMode
+      // check above: an over-budget-triggered committee requirement can
+      // apply even when workflowMode itself is NONE/already satisfied (see
+      // ApprovalPolicyService.resolveWithPolicyContext's
+      // overBudgetTriggeredCommittee, which is an unconditional OR on top
+      // of the amount-band outcome). At most one non-SUPERSEDED committee
+      // request ever exists PER SUBJECT LINEAGE (the original quote, or
+      // each work order variation) — a new submission only ever supersedes
+      // the prior PENDING one within its own lineage (see
+      // CommitteeApprovalRequestService.createRequest/
+      // createVariationRequest's identical, separately-scoped supersede
+      // logic). Once M3 chokepoint #3 (variations) is wired, more than one
+      // non-SUPERSEDED request can genuinely coexist for one
+      // maintenanceRequestId — e.g. an already-APPROVED original quote
+      // request alongside a still-PENDING variation request — so every one
+      // of them is checked here, not just whichever the query happens to
+      // return first.
+      if (workOrder.maintenanceRequest) {
+        const committeeRequests = await this.prisma.committeeApprovalRequest.findMany({
+          where: { maintenanceRequestId: workOrder.maintenanceRequest.id, status: { not: 'SUPERSEDED' } },
+        });
+        for (const committeeRequest of committeeRequests) {
+          const isExpired =
+            committeeRequest.status === 'PENDING' &&
+            committeeRequest.expiresAt !== null &&
+            committeeRequest.expiresAt.getTime() < Date.now();
+          if (committeeRequest.status === 'PENDING' || isExpired) {
+            throw new ConflictError(
+              `Cannot release this work order: committee approval is ${isExpired ? 'expired' : 'pending'}`,
+            );
+          }
+          if (committeeRequest.status === 'REJECTED') {
+            throw new ConflictError('Cannot release this work order: the committee rejected this request');
+          }
+        }
       }
     }
 
@@ -432,10 +580,9 @@ export class WorkOrdersService {
     }
 
     return this.prisma.$transaction(async (tx) => {
-      const updated = await tx.workOrder.update({
+      await tx.workOrder.update({
         where: { id: workOrderId },
         data: { contractorId: contractor.id },
-        include: workOrderInclude,
       });
 
       await recordActivity(tx, {
@@ -450,16 +597,18 @@ export class WorkOrdersService {
         description: workOrder.title,
       });
 
-      return updated;
+      await this.maybeCreateDirectWorkQuote(tx, organisationId, workOrderId);
+
+      return tx.workOrder.findUniqueOrThrow({ where: { id: workOrderId }, include: workOrderInclude });
     });
   }
 
   async updateCost(organisationId: string, workOrderId: string, input: UpdateCostInput) {
     await this.getOwned(organisationId, workOrderId);
-    return this.prisma.workOrder.update({
-      where: { id: workOrderId },
-      data: input,
-      include: workOrderInclude,
+    return this.prisma.$transaction(async (tx) => {
+      await tx.workOrder.update({ where: { id: workOrderId }, data: input });
+      await this.maybeCreateDirectWorkQuote(tx, organisationId, workOrderId);
+      return tx.workOrder.findUniqueOrThrow({ where: { id: workOrderId }, include: workOrderInclude });
     });
   }
 

@@ -5,6 +5,10 @@ import { fromMaintenanceRequestParam } from '../../middlewares/resolvePropertyId
 import { resolveMaintenanceRequestReference } from '../../middlewares/resolvePublicReference.js';
 import { asyncHandler } from '../../middlewares/asyncHandler.js';
 import {
+  createCommitteeApprovalRequest,
+  listCommitteeApprovalRequestsForMaintenanceRequest,
+} from '../committee/committee.controller.js';
+import {
   listMaintenanceAttachments,
   presignMaintenanceAttachments,
   registerMaintenanceAttachments,
@@ -66,6 +70,23 @@ maintenanceRouter.get(
   resolveMaintenanceRequestReference('id'),
   requireCapability('financials.view', fromMaintenanceRequestParam('id')),
   asyncHandler(getMaintenanceRequestBudgetAvailability),
+);
+
+// M3 — committee approval request creation combines pack preparation and
+// request creation into one manager action (design doc §11.3); re-calling
+// this on a request with an existing PENDING committee request supersedes
+// it (material-change resubmission), see CommitteeApprovalRequestService.
+maintenanceRouter.post(
+  '/:id/committee-approval-requests',
+  resolveMaintenanceRequestReference('id'),
+  requireCapability('maintenance.manage', fromMaintenanceRequestParam('id')),
+  asyncHandler(createCommitteeApprovalRequest),
+);
+maintenanceRouter.get(
+  '/:id/committee-approval-requests',
+  resolveMaintenanceRequestReference('id'),
+  requireCapability('maintenance.manage', fromMaintenanceRequestParam('id')),
+  asyncHandler(listCommitteeApprovalRequestsForMaintenanceRequest),
 );
 
 maintenanceRouter.post(

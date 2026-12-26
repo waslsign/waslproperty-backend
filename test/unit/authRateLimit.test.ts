@@ -48,3 +48,45 @@ describe('auth rate limiting', () => {
     expect(res.headers).toHaveProperty('ratelimit-remaining');
   });
 });
+
+/**
+ * M3 §9.4 — createCommitteeOtpRequestRateLimiter is keyed by the token in
+ * the URL, not by client IP, so a single attacker IP spraying OTP requests
+ * across many stolen/guessed links can't dodge the limit by rotating
+ * tokens, and — the property this section actually tests — two genuinely
+ * different members' links never share a budget with each other.
+ */
+function buildAppWithTokenKeyedLimiter(limit: number) {
+  const app = express();
+  app.use(
+    '/committee-approval/:token/request-otp',
+    rateLimit({
+      windowMs: 60 * 60 * 1000,
+      limit,
+      standardHeaders: true,
+      legacyHeaders: false,
+      keyGenerator: (req) => `committee-otp:${req.params.token}`,
+      message: { error: { code: 'TOO_MANY_REQUESTS', message: 'Too many verification code requests.' } },
+    }),
+  );
+  app.post('/committee-approval/:token/request-otp', (_req, res) => res.status(201).json({ sent: true }));
+  return app;
+}
+
+describe('committee external access rate limiting (M3 §9.4)', () => {
+  it('buckets requests per token — exhausting one token’s budget never throttles a different token from the same client', async () => {
+    const app = buildAppWithTokenKeyedLimiter(2);
+
+    for (let i = 0; i < 2; i++) {
+      const res = await request(app).post('/committee-approval/token-a/request-otp').send({});
+      expect(res.status).toBe(201);
+    }
+    const blocked = await request(app).post('/committee-approval/token-a/request-otp').send({});
+    expect(blocked.status).toBe(429);
+
+    // A different token, same (supertest in-process) client — must not be
+    // affected by token-a's exhausted budget.
+    const otherToken = await request(app).post('/committee-approval/token-b/request-otp').send({});
+    expect(otherToken.status).toBe(201);
+  });
+});

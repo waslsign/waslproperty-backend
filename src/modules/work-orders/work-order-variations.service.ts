@@ -12,7 +12,9 @@ import { notifyOrgStaff } from '../notifications/notifications.js';
 import {
   ApprovalPolicyService,
   meetsOrExceedsRequirement,
+  type ApprovalRequirement,
 } from '../approval-policy/approval-policy.service.js';
+import { BudgetAvailabilityService } from '../financials/budget-availability.service.js';
 import {
   canReleaseWorkOrder,
   deriveWorkflowResult,
@@ -77,9 +79,11 @@ const ATTACHMENT_EXTENSION: Record<string, string> = {
  */
 export class WorkOrderVariationsService {
   private readonly approvalPolicy: ApprovalPolicyService;
+  private readonly budgetAvailability: BudgetAvailabilityService;
 
   constructor(private readonly prisma: PrismaClient) {
     this.approvalPolicy = new ApprovalPolicyService(prisma);
+    this.budgetAvailability = new BudgetAvailabilityService(prisma);
   }
 
   private async getOwnedWorkOrder(organisationId: string, workOrderId: string) {
@@ -172,6 +176,84 @@ export class WorkOrderVariationsService {
     };
   }
 
+  /**
+   * M3 chokepoint #3 — supersedes the old "evaluated on the variation's
+   * own amount alone" approach (see git history for that reasoning):
+   * resolved against the REVISED TOTAL authorised exposure (original Work
+   * Order amount + every other APPROVED variation + this one), never the
+   * delta in isolation, so a sequence of smaller variations can never add
+   * up past a threshold calibrated against total exposure without ever
+   * individually crossing it. A deduction (negative amountDelta) still
+   * participates in that same total — evaluated via the total's own
+   * magnitude, so a large credit remains as significant a commercial
+   * change as an equally large increase.
+   *
+   * Budget impact is computed against the SAME revised total, but via
+   * BudgetAvailabilityService.computeForBudgetLine's excludeCommitmentId —
+   * this work order's own existing PurchaseCommitment (if any) already
+   * has its current committed amount subtracted out of the budget line's
+   * normal `available` figure; excluding it and comparing the FULL
+   * revised total against that exclusive figure is what avoids
+   * double-counting the portion already encumbered by that commitment
+   * (see BudgetAvailabilityService.computeForBudgetLine's own doc comment
+   * for the primitive this reuses, unmodified, from M2/M6's adjustCommitment
+   * use of the same parameter).
+   */
+  private async resolveVariationApprovalRequirement(
+    organisationId: string,
+    workOrder: { id: string; propertyId: string; currencyCode: string; maintenanceRequestId: string | null },
+    amountDelta: number,
+  ): Promise<{ resolution: ApprovalRequirement; revisedTotalExpenditure: Prisma.Decimal; previouslyApprovedVariationsTotal: Prisma.Decimal }> {
+    const summary = await this.getCommercialSummary(organisationId, workOrder.id);
+    const revisedTotalExpenditure = new Prisma.Decimal(summary.authorisedTotal).plus(amountDelta);
+
+    const maintenanceRequest = workOrder.maintenanceRequestId
+      ? await this.prisma.maintenanceRequest.findUnique({
+          where: { id: workOrder.maintenanceRequestId },
+          select: { procurementPath: true, financialBudgetLineId: true },
+        })
+      : null;
+
+    const budgetLineId = maintenanceRequest?.financialBudgetLineId ?? null;
+    let budgetImpact: { available: string; wouldGoNegative: boolean } | null = null;
+    if (budgetLineId) {
+      const commitment = await this.prisma.purchaseCommitment.findUnique({
+        where: { workOrderId: workOrder.id },
+      });
+      const availability = await this.budgetAvailability.computeForBudgetLine(
+        organisationId,
+        workOrder.propertyId,
+        budgetLineId,
+        this.prisma,
+        commitment?.id,
+      );
+      if (!('noApprovedBudget' in availability)) {
+        budgetImpact = {
+          available: availability.available,
+          wouldGoNegative: new Prisma.Decimal(availability.available)
+            .minus(revisedTotalExpenditure)
+            .isNegative(),
+        };
+      }
+    }
+
+    const resolution = await this.approvalPolicy.resolveWithPolicyContext({
+      organisationId,
+      propertyId: workOrder.propertyId,
+      amount: revisedTotalExpenditure.abs().toString(),
+      currencyCode: workOrder.currencyCode,
+      procurementPath: maintenanceRequest?.procurementPath ?? 'DIRECT_WORK',
+      isVariation: true,
+      budgetImpact,
+    });
+
+    return {
+      resolution,
+      revisedTotalExpenditure,
+      previouslyApprovedVariationsTotal: new Prisma.Decimal(summary.approvedVariationsTotal),
+    };
+  }
+
   async create(
     organisationId: string,
     actorUserId: string,
@@ -183,19 +265,10 @@ export class WorkOrderVariationsService {
       throw new ConflictError('Cannot record a variation on a cancelled work order');
     }
 
-    // Evaluated on the variation's own amount, not the resulting authorised
-    // total (original + approved variations + this one) — the simplest
-    // defensible choice given nothing in the existing business model
-    // establishes which one is correct; see the M12 Approval Policy
-    // milestone's final report for the reasoning and how a future
-    // total-based policy dimension could be added here without a rewrite.
-    // A deduction (negative amountDelta) is evaluated on its magnitude —
-    // a large credit is as significant a commercial change as an equally
-    // large increase.
-    const resolution = await this.approvalPolicy.resolve(
+    const { resolution } = await this.resolveVariationApprovalRequirement(
       organisationId,
-      Math.abs(input.amountDelta),
-      workOrder.currencyCode,
+      workOrder,
+      input.amountDelta,
     );
 
     return this.prisma.$transaction(async (tx) => {
@@ -350,7 +423,36 @@ export class WorkOrderVariationsService {
     if (variation.status !== 'PENDING_APPROVAL') {
       throw new ConflictError(`Cannot approve a variation in ${variation.status} status`);
     }
+
     const workOrder = await this.getOwnedWorkOrder(organisationId, variation.workOrderId);
+
+    // M3 chokepoint #3/#5 — mirrors QuotesService.approve's identical gate
+    // (a variation requiring committee approval can never be approved
+    // through this single-actor path — only approveViaCommitteeDecision,
+    // invoked exclusively by CommitteeDecisionService once a tally
+    // resolves, may do that), but re-evaluated FRESH against the current
+    // authorised total rather than trusting the frozen
+    // approvalPolicySnapshot captured at creation. Two variations created
+    // while both are still PENDING_APPROVAL are each locked in against
+    // the SAME base total (resolveVariationApprovalRequirement's own base
+    // only ever counts APPROVED variations — see its doc comment), so
+    // neither one's creation-time snapshot can see the other. Without
+    // this re-check, approving them one after another would let their
+    // combined exposure cross the committee threshold without either
+    // ever having been individually gated by it — exactly the "approval
+    // threshold bypass through multiple smaller variations" the M3
+    // design doc §2 requires be prevented, not merely detected at
+    // creation.
+    const { resolution: freshResolution } = await this.resolveVariationApprovalRequirement(
+      organisationId,
+      workOrder,
+      Number(variation.amountDelta),
+    );
+    if (freshResolution.committeeApprovalRequired) {
+      throw new ConflictError(
+        'This variation requires committee approval — submit it for committee approval instead of approving it directly.',
+      );
+    }
 
     let workflowMode = variation.workflowMode;
     if (!workflowMode) {
@@ -439,6 +541,130 @@ export class WorkOrderVariationsService {
     );
   }
 
+  /**
+   * The variation-subject counterpart of QuotesService.
+   * approveViaCommitteeDecision — called exclusively by
+   * CommitteeDecisionService once a tally resolves to VARIATION_APPROVED
+   * (design doc §10 chokepoint #5/#6). Mirrors approve()'s
+   * APPROVAL_ONLY/APPROVAL_THEN_SIGNATURE branch exactly (same guards,
+   * same resulting state) — never the NONE branch, since a variation
+   * whose policy resolved NONE never had committeeApprovalRequired true
+   * in the first place and so can never reach this path.
+   */
+  async approveViaCommitteeDecision(
+    organisationId: string,
+    variationId: string,
+    administeringUserId: string,
+  ) {
+    const variation = await this.getOwnedVariation(organisationId, variationId);
+    if (variation.status !== 'PENDING_APPROVAL') {
+      throw new ConflictError(`Cannot approve a variation in ${variation.status} status`);
+    }
+    const workOrder = await this.getOwnedWorkOrder(organisationId, variation.workOrderId);
+
+    const workflowMode = variation.workflowMode;
+    if (workflowMode !== 'APPROVAL_ONLY' && workflowMode !== 'APPROVAL_THEN_SIGNATURE') {
+      throw new ConflictError('This variation does not require approval');
+    }
+    if (variation.approvalStatus !== 'PENDING') {
+      throw new ConflictError(
+        `Approval already ${variation.approvalStatus?.toLowerCase() ?? 'resolved'}`,
+      );
+    }
+
+    const approved = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.workOrderVariation.update({
+        where: { id: variationId },
+        data: { approvalStatus: 'APPROVED', approvedByUserId: null, approvedAt: new Date() },
+        include: variationInclude,
+      });
+
+      await recordActivity(tx, {
+        organisationId,
+        propertyId: workOrder.propertyId,
+        spaceId: workOrder.spaceId,
+        actorUserId: null,
+        eventType: 'WORK_ORDER_VARIATION_APPROVED',
+        entityType: 'WorkOrder',
+        entityId: workOrder.id,
+        title: `Variation approved by committee decision: ${workOrder.title}`,
+        description: `${Number(updated.amountDelta) >= 0 ? '+' : ''}${updated.amountDelta} ${updated.currencyCode}`,
+      });
+
+      return updated;
+    });
+
+    const result = deriveWorkflowResult(workflowMode, 'APPROVED', approved.signatureStatus);
+    if (canReleaseWorkOrder(result)) {
+      return this.prisma.$transaction(async (tx) => {
+        const finalised = await tx.workOrderVariation.update({
+          where: { id: variationId },
+          data: { status: 'APPROVED' },
+          include: variationInclude,
+        });
+        await this.recordAuthorised(tx, organisationId, workOrder, finalised, null);
+        return finalised;
+      });
+    }
+
+    const workOrderWithContext = await this.getOwnedWorkOrderWithContext(
+      organisationId,
+      variation.workOrderId,
+    );
+    return this.startSignatureWorkflow(
+      organisationId,
+      administeringUserId,
+      approved,
+      workOrderWithContext,
+      'APPROVAL_THEN_SIGNATURE',
+    );
+  }
+
+  /**
+   * The rejection counterpart to approveViaCommitteeDecision, called
+   * exclusively by CommitteeDecisionService once a tally resolves to
+   * VARIATION_REJECTED — mirrors reject()'s own transition exactly (same
+   * guard, same resulting state): only an already-terminal approvalStatus
+   * blocks it, never merely "not PENDING" — see reject()'s own doc
+   * comment for why. A committee approval request can be opened for a
+   * variation whose workflow was never explicitly confirmed via
+   * setWorkflowMode (prepareVariationPack only requires PENDING_APPROVAL
+   * status, not a confirmed approvalStatus), so this must stay reachable
+   * in that case too.
+   */
+  async rejectViaCommitteeDecision(organisationId: string, variationId: string, reason: string) {
+    const variation = await this.getOwnedVariation(organisationId, variationId);
+    if (variation.status !== 'PENDING_APPROVAL') {
+      throw new ConflictError(`Cannot reject a variation in ${variation.status} status`);
+    }
+    const workOrder = await this.getOwnedWorkOrder(organisationId, variation.workOrderId);
+    if (variation.approvalStatus === 'APPROVED' || variation.approvalStatus === 'REJECTED') {
+      throw new ConflictError(`Approval already ${variation.approvalStatus.toLowerCase()}`);
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.workOrderVariation.update({
+        where: { id: variationId },
+        data: { status: 'REJECTED', rejectedAt: new Date(), approvalStatus: 'REJECTED' },
+        include: variationInclude,
+      });
+
+      await recordActivity(tx, {
+        organisationId,
+        propertyId: workOrder.propertyId,
+        spaceId: workOrder.spaceId,
+        actorUserId: null,
+        eventType: 'WORK_ORDER_VARIATION_REJECTED',
+        entityType: 'WorkOrder',
+        entityId: workOrder.id,
+        title: `Variation rejected by committee decision: ${workOrder.title}`,
+        description: reason,
+      });
+
+      return updated;
+    });
+  }
+
   async reject(
     organisationId: string,
     actorUserId: string,
@@ -453,18 +679,21 @@ export class WorkOrderVariationsService {
 
     // Rejecting the approval gate (if one was ever confirmed/started) —
     // signature never starts on a rejected variation, mirroring
-    // QuotesService.reject exactly. A variation with no confirmed
-    // workflow yet (workflowMode null) can still be rejected outright —
-    // there is no approval-gate state to invalidate first.
-    if (
-      variation.workflowMode === 'APPROVAL_ONLY' ||
-      variation.workflowMode === 'APPROVAL_THEN_SIGNATURE'
-    ) {
-      if (variation.approvalStatus !== 'PENDING') {
-        throw new ConflictError(
-          `Approval already ${variation.approvalStatus?.toLowerCase() ?? 'resolved'}`,
-        );
-      }
+    // QuotesService.reject exactly. Only an already-TERMINAL approvalStatus
+    // (APPROVED/REJECTED) blocks rejection — never merely "not PENDING",
+    // since `workflowMode` is pre-filled with the policy's suggested mode
+    // from creation (see create()'s own doc comment) while `approvalStatus`
+    // stays null until a manager actually confirms it via setWorkflowMode.
+    // Checking `workflowMode === 'APPROVAL_ONLY' || 'APPROVAL_THEN_SIGNATURE'`
+    // as the trigger for an "already PENDING required" guard — as an
+    // earlier version of this check did — incorrectly treated every
+    // unconfirmed suggestion as already resolved, blocking a manager from
+    // rejecting a variation they never got around to confirming a workflow
+    // for. A variation with no confirmed workflow yet (approvalStatus
+    // null) can still be rejected outright — there is no approval-gate
+    // state to invalidate first.
+    if (variation.approvalStatus === 'APPROVED' || variation.approvalStatus === 'REJECTED') {
+      throw new ConflictError(`Approval already ${variation.approvalStatus.toLowerCase()}`);
     }
 
     return this.prisma.$transaction(async (tx) => {

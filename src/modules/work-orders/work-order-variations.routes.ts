@@ -15,6 +15,10 @@ import {
   rejectVariation,
   setVariationWorkflowMode,
 } from './work-order-variations.controller.js';
+import {
+  createVariationCommitteeApprovalRequest,
+  listCommitteeApprovalRequestsForVariation,
+} from '../committee/committee.controller.js';
 
 export const workOrderVariationsRouter = Router();
 
@@ -69,4 +73,18 @@ workOrderVariationsRouter.get(
   '/:id/attachments',
   requireCapability('work_orders.view', fromVariationParam('id')),
   asyncHandler(listVariationAttachments),
+);
+// M3 chokepoint #3 — gated by maintenance.manage, mirroring the quote-path
+// committee-approval-requests routes under /maintenance-requests/:id/...
+// exactly (design doc §11.3's "gated by maintenance.manage" for the whole
+// manager-facing committee block).
+workOrderVariationsRouter.post(
+  '/:id/committee-approval-requests',
+  requireCapability('maintenance.manage', fromVariationParam('id')),
+  asyncHandler(createVariationCommitteeApprovalRequest),
+);
+workOrderVariationsRouter.get(
+  '/:id/committee-approval-requests',
+  requireCapability('maintenance.manage', fromVariationParam('id')),
+  asyncHandler(listCommitteeApprovalRequestsForVariation),
 );

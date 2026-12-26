@@ -134,6 +134,13 @@ model Organisation {
   onboardingValidationIssues       OnboardingValidationIssue[]
   onboardingDocumentSimilarities   OnboardingDocumentSimilarity[]
   onboardingFieldCorrections       OnboardingFieldCorrection[]
+  /// M3 — Committee Management and Approval Policies.
+  propertyApprovalPolicies         PropertyApprovalPolicy[]
+  propertyApprovalPolicyRules      PropertyApprovalPolicyRule[]
+  committeeApprovalPolicies        CommitteeApprovalPolicy[]
+  committeeSubmissionPacks         CommitteeSubmissionPack[]
+  committeeApprovalRequests        CommitteeApprovalRequest[]
+  committeeApprovalTokens          CommitteeApprovalToken[]
 
   @@map("organisations")
 }
@@ -244,6 +251,15 @@ model User {
   /// Intelligent Scheme Onboarding — Phase 2 document intelligence.
   correctedOnboardingFields             OnboardingFieldCorrection[]       @relation("OnboardingFieldCorrectionCorrectedBy")
   resolvedOnboardingValidationIssues    OnboardingValidationIssue[]       @relation("OnboardingValidationIssueResolvedBy")
+  /// M3 — Committee Management and Approval Policies.
+  createdPropertyApprovalPolicies       PropertyApprovalPolicy[]          @relation("PropertyApprovalPolicyCreatedBy")
+  updatedPropertyApprovalPolicies       PropertyApprovalPolicy[]          @relation("PropertyApprovalPolicyUpdatedBy")
+  createdCommitteeApprovalPolicies      CommitteeApprovalPolicy[]         @relation("CommitteeApprovalPolicyCreatedBy")
+  updatedCommitteeApprovalPolicies      CommitteeApprovalPolicy[]         @relation("CommitteeApprovalPolicyUpdatedBy")
+  preparedCommitteeSubmissionPacks      CommitteeSubmissionPack[]         @relation("CommitteeSubmissionPackPreparedBy")
+  createdCommitteeApprovalRequests      CommitteeApprovalRequest[]        @relation("CommitteeApprovalRequestCreatedBy")
+  createdCommitteeApprovalTokens        CommitteeApprovalToken[]          @relation("CommitteeApprovalTokenCreatedBy")
+  committeeApprovalComments             CommitteeApprovalComment[]
 
   @@map("users")
 }
@@ -535,6 +551,12 @@ model Property {
   /// session links to this property, or once a NEW_SCHEME session's draft
   /// is confirmed in a later phase.
   onboardingSessions              OnboardingSession[]
+  /// M3 — Committee Management and Approval Policies.
+  propertyApprovalPolicy          PropertyApprovalPolicy?
+  propertyApprovalPolicyRules     PropertyApprovalPolicyRule[]
+  committeeApprovalPolicy         CommitteeApprovalPolicy?
+  committeeSubmissionPacks        CommitteeSubmissionPack[]
+  committeeApprovalRequests       CommitteeApprovalRequest[]
 
   @@unique([organisationId, code])
   @@index([organisationId])
@@ -3341,7 +3363,7 @@ enum ContactStatus {
 /// Manager / Facility Manager are representable alongside space-level roles
 /// like Owner / Tenant / Resident).
 model PropertyMembership {
-  id                    String           @id @default(cuid())
+  id                    String             @id @default(cuid())
   organisationId        String
   propertyId            String
   spaceId               String?
@@ -3349,7 +3371,7 @@ model PropertyMembership {
   role                  PropertyRole
   startDate             DateTime
   endDate               DateTime?
-  status                MembershipStatus @default(ACTIVE)
+  status                MembershipStatus   @default(ACTIVE)
   /// Ownership share for an OWNER membership on a specific lot (spaceId
   /// non-null). Optional by design — a reviewer may know some owners'
   /// shares and not others; never defaulted/inferred/split evenly.
@@ -3359,13 +3381,24 @@ model PropertyMembership {
   /// unconditionally, regardless of how many other owners on that lot have
   /// no share recorded (an unknown share is never treated as 0, but known
   /// shares alone can already overflow and must still be caught).
-  ownershipSharePercent Decimal?         @db.Decimal(5, 2)
-  createdAt             DateTime         @default(now())
-  updatedAt             DateTime         @updatedAt
+  ownershipSharePercent Decimal?           @db.Decimal(5, 2)
+  /// Only meaningful when role == COMMITTEE_MEMBER — purely descriptive/
+  /// organisational (who is chair/secretary/treasurer), never a source of
+  /// capability or decision authority on its own. See
+  /// CommitteeApprovalEligibleApprover for how decision authority on a
+  /// specific approval request is actually derived (M3).
+  committeePosition     CommitteePosition?
+  createdAt             DateTime           @default(now())
+  updatedAt             DateTime           @updatedAt
 
   property Property        @relation(fields: [propertyId], references: [id])
   space    Space?          @relation(fields: [spaceId], references: [id])
   contact  PropertyContact @relation(fields: [contactId], references: [id])
+
+  eligibleForCommitteeRequests CommitteeApprovalEligibleApprover[]
+  committeeDecisions           CommitteeDecision[]
+  committeeApprovalComments    CommitteeApprovalComment[]
+  committeeApprovalTokens      CommitteeApprovalToken[]
 
   @@index([organisationId])
   @@index([propertyId])
@@ -3382,6 +3415,15 @@ enum PropertyRole {
   FACILITY_MANAGER
   AGENT
   COMMITTEE_MEMBER
+}
+
+/// M3 — descriptive-only committee position. See PropertyMembership.
+/// committeePosition's own doc comment for why this carries no capability.
+enum CommitteePosition {
+  CHAIR
+  SECRETARY
+  TREASURER
+  MEMBER
 }
 
 /// Configurable property-scoped Roles & Permissions (property-role
@@ -3717,6 +3759,19 @@ enum ActivityEventType {
   PURCHASE_COMMITMENT_CONSUMED
   PURCHASE_COMMITMENT_RELEASED
   PURCHASE_COMMITMENT_CANCELLED
+  /// M3 — Committee Management and Approval Policies. One coarse event per
+  /// save/transition, matching the existing APPROVAL_POLICY_UPDATED
+  /// precedent.
+  COMMITTEE_MEMBER_ADDED
+  COMMITTEE_MEMBERSHIP_ENDED
+  COMMITTEE_POSITION_CHANGED
+  PROPERTY_APPROVAL_POLICY_UPDATED
+  COMMITTEE_APPROVAL_POLICY_UPDATED
+  COMMITTEE_SUBMISSION_PACK_PREPARED
+  COMMITTEE_APPROVAL_REQUESTED
+  COMMITTEE_DECISION_RECORDED
+  COMMITTEE_APPROVAL_RESOLVED
+  COMMITTEE_APPROVAL_SUPERSEDED
 }
 
 // --- Resident invitations (Slice 2 / M6.5) ---
@@ -3835,6 +3890,10 @@ model MaintenanceRequest {
   attachments MaintenanceRequestAttachment[]
   workOrders  WorkOrder[]
   quoteRounds QuoteRound[]
+
+  /// M3 — Committee Management and Approval Policies.
+  committeeSubmissionPacks  CommitteeSubmissionPack[]
+  committeeApprovalRequests CommitteeApprovalRequest[]
 
   @@index([organisationId])
   @@index([propertyId])
@@ -4339,6 +4398,9 @@ model ContractorQuote {
   /// Reverse of QuoteRoundInvitation.quoteId — set only for an RFQ-originated quote.
   invitation           QuoteRoundInvitation?
   attachments          ContractorQuoteAttachment[]
+  /// M3 — committee decisions that named this quote as the one being
+  /// approved (CommitteeDecision.approvedQuoteId).
+  committeeDecisions   CommitteeDecision[]
 
   @@index([organisationId])
   @@index([workOrderId])
@@ -4368,6 +4430,11 @@ enum ContractorQuoteStatus {
 enum ContractorQuoteSource {
   MANUAL
   CONTRACTOR_PORTAL
+  /// M3 — the synthetic quote WorkOrdersService.create creates for a
+  /// Direct Work order, so the existing governing-quote release gate
+  /// (and ApprovalPolicyService.resolve) apply to Direct Work exactly
+  /// like RFQ-awarded work, instead of bypassing both entirely.
+  DIRECT_WORK
 }
 
 /// What Wasl Property asks WaslSign to execute for one quote/work order.
@@ -4473,6 +4540,28 @@ model ApprovalPolicyRule {
 
   workflowMode WorkflowMode
 
+  /// M3 — independent of workflowMode: workflowMode governs HOW a decision
+  /// is recorded (approval/signature mechanics); this governs WHO must
+  /// make it (an individual manager vs. the scheme committee). See
+  /// ApprovalPolicyService.resolve's doc comment for the full merge rule
+  /// against a PropertyApprovalPolicyRule covering the same amount.
+  requiresCommittee           Boolean  @default(false)
+  /// Null = use CommitteeApprovalPolicy.defaultRequiredApprovalCount for
+  /// the property. Non-null overrides it for amounts in this band.
+  requiredApprovalCount       Int?
+  /// Amounts at or below this figure bypass requiresCommittee even if this
+  /// band says true — delegated expenditure authority. Null = no
+  /// delegation carve-out for this band.
+  delegatedAuthorityLimit     Decimal? @db.Decimal(12, 2)
+  /// Only consulted when procurementPath = EMERGENCY_WORK — true = work
+  /// may proceed without upfront committee approval, subject to mandatory
+  /// retrospective ratification. Never applies to non-emergency work.
+  emergencyBypassAllowed      Boolean  @default(false)
+  /// If resolve()'s computed budget impact is negative for this amount,
+  /// committee approval is required regardless of requiresCommittee above
+  /// (an OR, never something delegatedAuthorityLimit can suppress).
+  overBudgetRequiresCommittee Boolean  @default(true)
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -4482,6 +4571,106 @@ model ApprovalPolicyRule {
   @@index([organisationId])
   @@index([policyId])
   @@map("approval_policy_rules")
+}
+
+/// M3 — scheme/property-specific override of the organisation's policy.
+/// Mirrors OrganisationApprovalPolicy's shape exactly (same field names,
+/// same replace-whole-ruleset-atomically convention) so the precedence
+/// merge in ApprovalPolicyService.resolve is a simple pairwise field
+/// comparison, not a second code path or a generic rules engine.
+model PropertyApprovalPolicy {
+  id             String @id @default(cuid())
+  organisationId String
+  propertyId     String @unique
+
+  currencyCode String
+  enabled      Boolean @default(true)
+
+  createdByUserId String
+  updatedByUserId String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  organisation  Organisation                 @relation(fields: [organisationId], references: [id])
+  property      Property                     @relation(fields: [propertyId], references: [id])
+  createdBy     User                         @relation("PropertyApprovalPolicyCreatedBy", fields: [createdByUserId], references: [id])
+  updatedByUser User?                        @relation("PropertyApprovalPolicyUpdatedBy", fields: [updatedByUserId], references: [id])
+  rules         PropertyApprovalPolicyRule[]
+
+  @@index([organisationId])
+  @@map("property_approval_policies")
+}
+
+/// One contiguous amount band within a PropertyApprovalPolicy — same
+/// contiguous/non-overlapping guarantee as ApprovalPolicyRule, enforced by
+/// the same upsert-replaces-whole-ruleset service method.
+model PropertyApprovalPolicyRule {
+  id             String @id @default(cuid())
+  organisationId String
+  propertyId     String
+  policyId       String
+
+  minAmount Decimal  @db.Decimal(12, 2)
+  maxAmount Decimal? @db.Decimal(12, 2)
+
+  workflowMode                WorkflowMode
+  requiresCommittee           Boolean      @default(false)
+  requiredApprovalCount       Int?
+  delegatedAuthorityLimit     Decimal?     @db.Decimal(12, 2)
+  emergencyBypassAllowed      Boolean      @default(false)
+  overBudgetRequiresCommittee Boolean      @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  organisation Organisation           @relation(fields: [organisationId], references: [id])
+  property     Property               @relation(fields: [propertyId], references: [id])
+  policy       PropertyApprovalPolicy @relation(fields: [policyId], references: [id], onDelete: Cascade)
+
+  @@index([organisationId])
+  @@index([propertyId])
+  @@index([policyId])
+  @@map("property_approval_policy_rules")
+}
+
+/// M3 — scheme-level committee settings that aren't amount-banded: whether
+/// committee management is switched on for this property at all, the
+/// default decision quorum, and the expiry/grace windows governing
+/// requests and emergency ratification. Kept separate from
+/// PropertyApprovalPolicy (the amount-banded table) because these are
+/// single-value settings, not a ruleset.
+model CommitteeApprovalPolicy {
+  id             String  @id @default(cuid())
+  organisationId String
+  propertyId     String  @unique
+  enabled        Boolean @default(false)
+
+  /// Used whenever a matched rule's requiredApprovalCount is null. A fixed
+  /// count, never a percentage — see the M3 architecture design doc §4.2
+  /// for why percentage-of-committee is deliberately out of scope.
+  defaultRequiredApprovalCount Int @default(1)
+
+  /// How many days a committee approval request remains decidable before
+  /// it auto-expires (status -> EXPIRED, evaluated lazily on read — this
+  /// codebase has no scheduler). Expiry is never treated as implicit
+  /// approval.
+  requestExpiryDays Int @default(14)
+
+  /// Grace period for retrospective ratification of EMERGENCY_WORK that
+  /// bypassed upfront approval.
+  emergencyRatificationGraceDays Int @default(7)
+
+  createdByUserId String
+  updatedByUserId String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  organisation  Organisation @relation(fields: [organisationId], references: [id])
+  property      Property     @relation(fields: [propertyId], references: [id])
+  createdBy     User         @relation("CommitteeApprovalPolicyCreatedBy", fields: [createdByUserId], references: [id])
+  updatedByUser User?        @relation("CommitteeApprovalPolicyUpdatedBy", fields: [updatedByUserId], references: [id])
+
+  @@map("committee_approval_policies")
 }
 
 // --- Quote Management, Procurement & Variations (M11) ---
@@ -4697,11 +4886,18 @@ model WorkOrderVariation {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  organisation   Organisation                   @relation(fields: [organisationId], references: [id])
-  workOrder      WorkOrder                      @relation(fields: [workOrderId], references: [id])
-  recordedBy     User                           @relation("WorkOrderVariationRecordedBy", fields: [recordedByUserId], references: [id])
-  approvedByUser User?                          @relation("WorkOrderVariationApprovedBy", fields: [approvedByUserId], references: [id])
-  attachments    WorkOrderVariationAttachment[]
+  organisation             Organisation                   @relation(fields: [organisationId], references: [id])
+  workOrder                WorkOrder                      @relation(fields: [workOrderId], references: [id])
+  recordedBy               User                           @relation("WorkOrderVariationRecordedBy", fields: [recordedByUserId], references: [id])
+  approvedByUser           User?                          @relation("WorkOrderVariationApprovedBy", fields: [approvedByUserId], references: [id])
+  attachments              WorkOrderVariationAttachment[]
+  /// M3 — submission packs that put this variation under committee review
+  /// (CommitteeSubmissionPack.variationId). Normally at most one
+  /// non-superseded pack at a time, but history keeps every version.
+  committeeSubmissionPacks CommitteeSubmissionPack[]
+  /// M3 — committee decisions that named this variation as the one being
+  /// approved (CommitteeDecision.approvedVariationId).
+  committeeDecisions       CommitteeDecision[]
 
   @@index([organisationId])
   @@index([workOrderId])
@@ -4904,6 +5100,318 @@ model PurchaseCommitmentEvent {
   @@index([organisationId])
   @@index([propertyId])
   @@map("purchase_commitment_events")
+}
+
+// --- Committee Management and Approval Policies (M3) ---
+// See docs/architecture/maintenance-m3-architecture-design.md for the full
+// design rationale. Nothing here is a parallel workflow engine: a
+// committee decision only ever flips ContractorQuote/WorkOrderVariation
+// approvalStatus through the same shared primitive the existing
+// single-actor approve()/reject() methods already use (see
+// CommitteeDecisionService), and never itself creates a PurchaseCommitment
+// or posts a journal entry (that boundary belongs to M6/M7, unchanged).
+
+enum CommitteeApprovalRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXPIRED
+  SUPERSEDED
+}
+
+/// Why a request resolved the way it did — set once, on the terminal
+/// transition, purely for reporting/traceability.
+enum CommitteeApprovalOutcome {
+  QUOTE_APPROVED
+  ALL_QUOTES_REJECTED
+  JOB_REJECTED
+  /// M3 chokepoint #3 — the variation-subject counterparts of
+  /// QUOTE_APPROVED/JOB_REJECTED above. A request's subject (quote vs
+  /// variation) is fixed for its whole lineage by its submission pack's
+  /// variationId (see CommitteeSubmissionPack's own doc comment), so these
+  /// only ever appear opposite a variation-subject request.
+  VARIATION_APPROVED
+  VARIATION_REJECTED
+  EXPIRED_NO_QUORUM
+  SUPERSEDED_BY_MATERIAL_CHANGE
+}
+
+enum CommitteeDecisionType {
+  APPROVE_QUOTE
+  REJECT_ALL_QUOTES
+  REJECT_JOB
+  /// M3 chokepoint #3 — a committee member's decision on the single
+  /// WorkOrderVariation a variation-subject request puts under review
+  /// (CommitteeSubmissionPack.variationId). There is no REJECT_ALL_
+  /// VARIATIONS counterpart to REJECT_ALL_QUOTES: unlike a quote round,
+  /// exactly one variation is ever under review per request, so rejecting
+  /// it is unambiguous.
+  APPROVE_VARIATION
+  REJECT_VARIATION
+  ABSTAIN
+}
+
+enum CommitteeDecisionChannel {
+  PORTAL
+  EXTERNAL_LINK
+}
+
+/// Versioned, immutable submission pack committee members review. A new
+/// material change never mutates an existing pack — it creates a new
+/// version and supersedes the old one (see CommitteeApprovalRequest).
+///
+/// M3 chokepoint #3 (work order variations): extended, not replaced, to
+/// carry a variation as this pack's subject instead of (never alongside)
+/// a quote — see variationId's own doc comment for why this is a nullable
+/// extension of the existing quote-oriented fields rather than a separate
+/// CommitteeVariationSubmissionPack model. quotesSnapshot/selectedQuoteId
+/// are still populated on a variation-subject pack (the original awarded
+/// quote remains useful read-only context — "what was originally
+/// approved" — for a committee reviewing a variation on top of it), but
+/// they are never what this pack's decisions act on in that case.
+model CommitteeSubmissionPack {
+  id                   String @id @default(cuid())
+  organisationId       String
+  propertyId           String
+  maintenanceRequestId String
+
+  /// Monotonic per maintenanceRequestId, starting at 1. Never reused.
+  /// Shared across every pack for this maintenance request regardless of
+  /// subject (the original quote, or any later variation on its work
+  /// order) — each new submission of any kind is simply the next version
+  /// of this maintenance request's committee history.
+  version Int
+
+  // --- Immutable snapshot fields, frozen at creation, never updated ---
+  scopeDescription            String
+  managerNotes                String?
+  /// Fund/account/budgetLine/estimatedExpenditure at pack time.
+  financialAllocationSnapshot Json
+  /// BudgetAvailabilityView at pack time — never trusted as a guarantee of
+  /// current availability; see CommitteeDecisionService's release-time
+  /// revalidation. For a variation-subject pack, computed EXCLUDING the
+  /// work order's own existing PurchaseCommitment (if any) so the
+  /// incremental check below never double-counts it — see
+  /// CommitteeSubmissionPackService.prepareVariationPack.
+  budgetAvailabilitySnapshot  Json
+  /// [{quoteId, contractorId, amount, currencyCode, complianceSnapshot,
+  /// attachmentIds}] — quotes are referenced by id, not copied; the
+  /// underlying ContractorQuote/attachment rows are already immutable
+  /// once submitted.
+  quotesSnapshot              Json
+  selectedQuoteId             String?
+  /// Non-null exactly when this pack's subject is a WorkOrderVariation
+  /// rather than the original quote — the two are mutually exclusive by
+  /// construction (every pack-creating code path sets at most one of
+  /// selectedQuoteId/variationId as "the thing under review"; nothing
+  /// ever sets both). A real FK (unlike selectedQuoteId's loose
+  /// reference above) since this is the one field every downstream
+  /// consumer (CommitteeApprovalRequestService, CommitteeDecisionService)
+  /// branches its whole behaviour on — referential integrity here matters
+  /// more than for the informational quotesSnapshot/selectedQuoteId pair.
+  variationId                 String?
+  /// {variationId, description, currencyCode, originalAmount,
+  /// previouslyApprovedVariationsTotal, proposedAmountDelta,
+  /// revisedTotalExpenditure, attachmentIds} — null unless variationId is
+  /// set. revisedTotalExpenditure (original + every other APPROVED
+  /// variation + this one) is what the approval-policy resolution and
+  /// budget-impact check were actually evaluated against — never just
+  /// proposedAmountDelta in isolation — so a sequence of small variations
+  /// can never bypass a threshold calibrated against total exposure.
+  variationSnapshot           Json?
+  propertyAndLocationSnapshot Json
+
+  supersededByPackId String?  @unique
+  preparedByUserId   String
+  createdAt          DateTime @default(now())
+
+  organisation       Organisation               @relation(fields: [organisationId], references: [id])
+  property           Property                   @relation(fields: [propertyId], references: [id])
+  maintenanceRequest MaintenanceRequest         @relation(fields: [maintenanceRequestId], references: [id])
+  variation          WorkOrderVariation?        @relation(fields: [variationId], references: [id])
+  preparedBy         User                       @relation("CommitteeSubmissionPackPreparedBy", fields: [preparedByUserId], references: [id])
+  supersededBy       CommitteeSubmissionPack?   @relation("CommitteeSubmissionPackSupersession", fields: [supersededByPackId], references: [id])
+  supersedes         CommitteeSubmissionPack?   @relation("CommitteeSubmissionPackSupersession")
+  approvalRequests   CommitteeApprovalRequest[]
+
+  @@unique([maintenanceRequestId, version])
+  @@index([organisationId])
+  @@index([propertyId])
+  @@index([variationId])
+  @@map("committee_submission_packs")
+}
+
+model CommitteeApprovalRequest {
+  id                   String @id @default(cuid())
+  organisationId       String
+  propertyId           String
+  maintenanceRequestId String
+  submissionPackId     String
+
+  status  CommitteeApprovalRequestStatus @default(PENDING)
+  outcome CommitteeApprovalOutcome?
+
+  /// Frozen at creation — see ApprovalPolicyResolution's own doc comment
+  /// for why (a later policy edit must never retroactively change what an
+  /// in-flight request requires).
+  requiredApprovalCount  Int
+  approvalPolicySnapshot Json
+
+  supersededByRequestId String?   @unique
+  createdByUserId       String
+  createdAt             DateTime  @default(now())
+  expiresAt             DateTime?
+  decidedAt             DateTime?
+
+  organisation       Organisation              @relation(fields: [organisationId], references: [id])
+  property           Property                  @relation(fields: [propertyId], references: [id])
+  maintenanceRequest MaintenanceRequest        @relation(fields: [maintenanceRequestId], references: [id])
+  submissionPack     CommitteeSubmissionPack   @relation(fields: [submissionPackId], references: [id])
+  createdBy          User                      @relation("CommitteeApprovalRequestCreatedBy", fields: [createdByUserId], references: [id])
+  supersededBy       CommitteeApprovalRequest? @relation("CommitteeApprovalRequestSupersession", fields: [supersededByRequestId], references: [id])
+  supersedes         CommitteeApprovalRequest? @relation("CommitteeApprovalRequestSupersession")
+
+  eligibleApprovers CommitteeApprovalEligibleApprover[]
+  decisions         CommitteeDecision[]
+  comments          CommitteeApprovalComment[]
+  tokens            CommitteeApprovalToken[]
+
+  @@index([organisationId])
+  @@index([propertyId])
+  @@index([maintenanceRequestId])
+  @@map("committee_approval_requests")
+}
+
+/// Snapshot of who was entitled to decide, taken at request-creation time
+/// (or re-taken fresh at new-version creation) — never re-derived live
+/// from current membership once the request exists, so a later membership
+/// change doesn't silently add or remove voters mid-review.
+model CommitteeApprovalEligibleApprover {
+  id                   String @id @default(cuid())
+  requestId            String
+  propertyMembershipId String
+
+  request    CommitteeApprovalRequest @relation(fields: [requestId], references: [id])
+  membership PropertyMembership       @relation(fields: [propertyMembershipId], references: [id])
+
+  @@unique([requestId, propertyMembershipId])
+  @@index([requestId])
+  @@map("committee_approval_eligible_approvers")
+}
+
+/// Exactly one row per (requestId, propertyMembershipId) — the DB
+/// constraint, not application logic alone, is what makes "a decision must
+/// never be counted more than once" structurally true. Immutable: no
+/// update path exists, only insert.
+///
+/// M3 chokepoint #3: approvedVariationId is the variation-subject
+/// counterpart of approvedQuoteId, added rather than a separate
+/// CommitteeVariationDecision model (per the design doc's "extend, don't
+/// fork" instruction). A raw CHECK constraint (see the migration's own
+/// hand-added SQL, following the sessions_type_organisation_consistency
+/// precedent — Prisma's schema DSL has no multi-column CHECK attribute)
+/// enforces at the DB that approvedQuoteId/approvedVariationId are never
+/// both set, and that each is set if-and-only-if decisionType is its
+/// matching APPROVE_* value — the same rule committee-decision.service.ts
+/// re-checks before insert, kept here as a structural backstop a future
+/// code path can never bypass.
+model CommitteeDecision {
+  id                   String @id @default(cuid())
+  requestId            String
+  propertyMembershipId String
+
+  decisionType        CommitteeDecisionType
+  /// Required iff decisionType == APPROVE_QUOTE; never set otherwise.
+  approvedQuoteId     String?
+  /// Required iff decisionType == APPROVE_VARIATION; never set otherwise.
+  /// Always equal to the request's own submissionPack.variationId (there
+  /// is only ever one variation under review per request) — re-verified
+  /// against it in committee-decision.service.ts rather than trusted from
+  /// client input.
+  approvedVariationId String?
+  /// Required iff decisionType IN (REJECT_JOB, REJECT_VARIATION).
+  rejectionReason     String?
+  /// Meaningful only with ABSTAIN — recorded, never changes tallying
+  /// semantics (see the M3 architecture design doc §7.2/§14/§18).
+  conflictOfInterest  Boolean                  @default(false)
+  comment             String?
+  channel             CommitteeDecisionChannel
+
+  decidedAt DateTime @default(now())
+
+  request           CommitteeApprovalRequest @relation(fields: [requestId], references: [id])
+  membership        PropertyMembership       @relation(fields: [propertyMembershipId], references: [id])
+  approvedQuote     ContractorQuote?         @relation(fields: [approvedQuoteId], references: [id])
+  approvedVariation WorkOrderVariation?      @relation(fields: [approvedVariationId], references: [id])
+
+  @@unique([requestId, propertyMembershipId])
+  @@index([requestId])
+  @@index([requestId, approvedQuoteId])
+  @@index([requestId, approvedVariationId])
+  @@map("committee_decisions")
+}
+
+/// Clarification/comment thread — deliberately NOT unique-constrained per
+/// approver, so a member can ask several questions before casting their
+/// one, final, immutable decision above. Not itself a decision.
+model CommitteeApprovalComment {
+  id                   String  @id @default(cuid())
+  requestId            String
+  /// Null when authored by the responsible manager, not a committee
+  /// member.
+  propertyMembershipId String?
+  authorUserId         String?
+
+  body    String
+  channel CommitteeDecisionChannel
+
+  createdAt DateTime @default(now())
+
+  request    CommitteeApprovalRequest @relation(fields: [requestId], references: [id])
+  membership PropertyMembership?      @relation(fields: [propertyMembershipId], references: [id])
+  author     User?                    @relation(fields: [authorUserId], references: [id])
+
+  @@index([requestId])
+  @@map("committee_approval_comments")
+}
+
+/// Cloned from the RFQ external-token pattern (QuoteRoundInvitation /
+/// lib/tokens.ts), but a bearer token alone is never treated as sufficient
+/// identity for a binding financial decision — see the added OTP fields
+/// and CommitteeDecisionService's verify-and-decide flow. One row per
+/// (requestId, propertyMembershipId) — the same scoping the eligible-
+/// approver snapshot already uses.
+model CommitteeApprovalToken {
+  id                   String @id @default(cuid())
+  organisationId       String
+  requestId            String
+  propertyMembershipId String
+
+  tokenHash      String    @unique
+  tokenExpiresAt DateTime
+  revokedAt      DateTime?
+
+  /// OTP state lives on the same row as the access token it belongs to —
+  /// one token, one OTP lifecycle, never a separate table to keep in sync.
+  otpCodeHash    String?
+  otpExpiresAt   DateTime?
+  otpAttempts    Int       @default(0)
+  otpRequestedAt DateTime?
+  /// Set + otpCodeHash cleared atomically on success — single-use, so a
+  /// verified OTP can never be replayed even within its own expiry window.
+  otpVerifiedAt  DateTime?
+
+  createdByUserId String
+  createdAt       DateTime @default(now())
+
+  organisation Organisation             @relation(fields: [organisationId], references: [id])
+  request      CommitteeApprovalRequest @relation(fields: [requestId], references: [id])
+  membership   PropertyMembership       @relation(fields: [propertyMembershipId], references: [id])
+  createdBy    User                     @relation("CommitteeApprovalTokenCreatedBy", fields: [createdByUserId], references: [id])
+
+  @@unique([requestId, propertyMembershipId])
+  @@index([organisationId])
+  @@map("committee_approval_tokens")
 }
 
 // --- Communications & Notifications (M10) ---

@@ -184,6 +184,19 @@ async function createWorkOrder(accessToken: string, propertyId: string, override
       ...overrides,
     });
   expect(woRes.status).toBe(201);
+
+  // M3 (design doc §10#8) — PurchaseCommitmentService.createCommitment now
+  // requires WorkOrder.status >= READY. A freshly-created work order has
+  // no cost/contractor yet, so it releases immediately under the
+  // pre-existing "nothing to wait for" rule (unchanged by M3) — advance it
+  // here so every test in this file can go straight to exercising
+  // commitment behaviour, which is what they actually test.
+  const readyRes = await request(app)
+    .patch(`/api/v1/work-orders/${woRes.body.id}/status`)
+    .set(authHeader(accessToken))
+    .send({ status: 'READY' });
+  expect(readyRes.status).toBe(200);
+
   return woRes.body as { id: string; currencyCode: string };
 }
 
@@ -522,7 +535,7 @@ describe('PurchaseCommitmentService (M2)', () => {
       expect(getAttempt.status).toBe(403);
     });
 
-    it('lets a financials.view-only committee member read a commitment but not mutate it', async () => {
+    it('M3: a committee member holds no financials.view by default, so cannot read or mutate a commitment via the financial module', async () => {
       const { accessToken: ownerToken, organisationId } = await registerAuOrg();
       const scheme = await createActiveScheme(ownerToken);
       const { lineId } = await createBudgetWithLine(ownerToken, scheme.property.id, scheme.administrationFundId, scheme.expense.id, 1000);
@@ -531,8 +544,16 @@ describe('PurchaseCommitmentService (M2)', () => {
 
       const committeeToken = await createPropertyRoleToken(ownerToken, organisationId, scheme.property.id, 'COMMITTEE_MEMBER');
 
+      // Before M3, COMMITTEE_MEMBER held financials.view by default; this
+      // let a committee member read (but not mutate) the financial
+      // module's own commitment screens. M3 removed that default — the
+      // financial context a committee member needs for a specific
+      // decision now travels with that decision's submission pack
+      // (committee.view), not through a blanket grant of the financial
+      // module. See capabilities.ts's own doc comment and the M3
+      // architecture design doc §6.6.
       const getAttempt = await getCommitment(committeeToken, commitment.body.id);
-      expect(getAttempt.status).toBe(200);
+      expect(getAttempt.status).toBe(403);
 
       const adjustAttempt = await adjustCommitment(committeeToken, commitment.body.id, { deltaAmount: '10.00', reason: 'x' });
       expect(adjustAttempt.status).toBe(403);
