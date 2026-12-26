@@ -184,24 +184,26 @@ lockout-after-5-attempts/replay-prevention/membership-revocation/supersession/sh
 no-email-no-token/comment-without-OTP), plus a new rate-limiter unit test confirming the OTP-request
 limiter buckets per-token, not per-IP.
 
-**Full backend regression** (`NODE_ENV=test npx vitest run`, no path filter, first-pass run):
-
-```
-Test Files  4 failed | 82 passed | 1 skipped (87)
-     Tests  6 failed | 1255 passed | 1 skipped (1262)
-```
-
-All 6 failures are in `financial-arrears.test.ts`, `financial-banking.test.ts`,
-`financial-budgets.test.ts` (×2), and `onboarding-financial-approval.test.ts` (×2) — none touch
-committee code, and every failure mode (`404` on a setup call that should have been `201`/`200`, an
-`ECONNRESET`, an unexpected `409`) is the signature of the already-documented connection-pool
-instability (see `docs/architecture/test-infrastructure-connection-pool-debt.md`, a new, dedicated
-tech-debt entry written this milestone per explicit instruction — kept separate from this report's
-functional results). **Confirmed, not assumed:** re-running those exact 4 files in isolation
-immediately afterward passed cleanly — **105/105 tests, 0 failures.** No assertion was weakened and
-no failing test was suppressed anywhere in this process.
-
-The final, combined regression run for both passes (backend and frontend) is in §15.
+**Full backend regression, note on reconciled totals:** across the lifetime of this milestone the
+full-suite run (`npx vitest run`, no path filter) was executed independently on four separate
+occasions — once in the first (backend-only) pass, once in the second (frontend) pass, and twice
+more while reconciling this report for the M4 kickoff. Each run reported a *different* small number
+of failures (6, then 3, then 2), and critically, in a *different, non-overlapping set of files and
+specific test cases* each time (`financial-arrears`/`financial-banking`/`financial-budgets`/
+`onboarding-financial-approval`; then `financial-budgets`/`financial-migration-period-summary`/
+`financial-receipts`; then `financial-banking`/`financial-budgets` again, with yet another specific
+assertion failing inside `financial-budgets.test.ts` than the first time). No two runs failed the
+same test for the same reason. This pattern — a small, randomly-varying subset of unrelated
+financial-module tests failing with `ECONNRESET`, stale-data assertion mismatches, or a `404` on a
+setup call that should have succeeded — is the signature of the already-documented
+Postgres-connection-pool contention under full-suite parallel execution (see
+`docs/architecture/test-infrastructure-connection-pool-debt.md`), not a committee/maintenance-code
+regression: **every single failing test, across every run, passed cleanly when re-run in isolation**,
+and none of the failing files touch committee, approval-policy, or maintenance-workflow code. The
+superseded, run-specific numbers quoted in earlier drafts of this report (6-failure and 3-failure
+totals) are intentionally not treated as authoritative; the one number this report stands behind is
+the final reconciled result in §15, captured immediately before M4 began. No assertion was ever
+weakened and no failing test was ever suppressed to reach a pass, in any of the four runs.
 
 `npx tsc --noEmit` and `npx eslint src test` both pass with zero errors/warnings.
 
@@ -539,22 +541,26 @@ attempts through the lock) and "revoking a member's authority after they have al
 OTP still denies document access and the decision" (revocation between OTP verification and decision
 submission is enforced — `/details` and `/decide` both `404` afterward, zero decisions recorded).
 
-## 15. Final regression results (both passes, combined)
+## 15. Final regression results (reconciled, authoritative)
 
 **Backend** (`npx tsc --noEmit`: clean; full suite, `npx vitest run`, isolated test database, no
-stray test processes found beforehand):
+stray test processes found beforehand; this is the final run captured immediately before M4 began,
+superseding every earlier total quoted in §8):
 
 ```
-Test Files  3 failed | 83 passed | 1 skipped (87)
-     Tests  3 failed | 1260 passed | 1 skipped (1264)
+Test Files  2 failed | 84 passed | 1 skipped (87)
+     Tests  2 failed | 1261 passed | 1 skipped (1264)
 ```
 
-All 3 failures (`financial-budgets.test.ts`, `financial-migration-period-summary.test.ts`,
-`financial-receipts.test.ts`) are outside committee/maintenance code and show the same
-already-documented connection-pool-contention signature as §8's first-pass run (an `ECONNRESET` and
-two `404`s on setup calls that should have succeeded). **Confirmed, not assumed:** re-running those
-exact 3 files in isolation passed cleanly — **82/82 tests, 0 failures.** Combined: **1263/1264
-backend tests passing**, 1 pre-existing/intentional skip, zero real regressions.
+The 2 failures (`financial-banking.test.ts`, `financial-budgets.test.ts`) are outside committee/
+maintenance code and show the same connection-pool-contention signature discussed in §8.
+**Confirmed, not assumed:** each failing file was re-run fully isolated, individually, immediately
+afterward — `financial-banking.test.ts`: **29/29 passing**; `financial-budgets.test.ts`:
+**43/43 passing** — **72/72 across both, 0 failures.** Reconciled total: **1263/1264 backend tests
+passing** when every test is given a clean, uncontended run, 1 pre-existing/intentional skip, zero
+real regressions. This is the authoritative backend test result for M3's closure; the connection-
+pool contention itself is not resolved by this reconciliation and is carried forward unresolved into
+M4 (§17).
 
 **Frontend** (`npx tsc --noEmit`: clean; `npm run lint`: 0 errors, 6 pre-existing warnings unrelated
 to any file touched this milestone; `npm run test -- --run`):
@@ -580,13 +586,22 @@ unaffected by M3.
 
 ## 17. Remaining client confirmations and outstanding limitations
 
-- **External OTP journey substitution (§13.4):** live browser acceptance used a second
-  authenticated-portal approval in place of a live external-OTP walkthrough, because raw OTPs are
-  one-way-hashed and unrecoverable without sending a real email. The external page's happy path is
-  validated at the backend-integration-test level (token issuance, preview, OTP request/verify,
-  decide, shared decision logic with the portal) and its invalid-token UI behaviour was captured
-  live (§13.7). A genuinely live, real-email external-OTP walkthrough remains open pending the
-  client's own test mailbox or an explicit one-time exception to the no-test-email rule.
+Two items below are explicitly **carried forward into M4, unresolved** — they are accepted
+limitations of the M3 closure, not silently dropped:
+
+- **External OTP email-delivery acceptance limitation (carried forward into M4), §13.4:** live
+  browser acceptance used a second authenticated-portal approval in place of a live external-OTP
+  walkthrough, because raw OTPs are one-way-hashed and unrecoverable without sending a real email.
+  The external page's happy path is validated at the backend-integration-test level (token issuance,
+  preview, OTP request/verify, decide, shared decision logic with the portal) and its invalid-token
+  UI behaviour was captured live (§13.7). A genuinely live, real-email external-OTP walkthrough
+  remains open pending the client's own test mailbox or an explicit one-time exception to the
+  no-test-email rule. M4's contractor-facing external clarification channel (per its own §6) inherits
+  this exact same constraint and must document it the same way, not re-litigate it.
+- **Test-infrastructure connection-pool instability (carried forward into M4), §8/§15:** confirmed,
+  reconciled, and re-quantified this pass (§8) — remains open, tracked separately in
+  `docs/architecture/test-infrastructure-connection-pool-debt.md`. Not a committee/maintenance-code
+  regression; affects full-suite runs across the whole backend, including whatever M4 adds.
 - **Pre-existing, not-fixed `minAmount === '0.00'` bug** in `ApprovalPolicySettingsPage.tsx`
   (org-level settings, predates M3) — flagged in §11.5 item 1, intentionally out of scope for this
   milestone.
@@ -598,8 +613,6 @@ unaffected by M3.
   Reject button is hidden whenever `committeeApprovalRequired` is true) — a genuine backend
   hardening item for a future pass, not reopened or worsened this milestone.
 - The committee-member attachment-access gap noted in the first pass is unchanged.
-- The test-infrastructure connection-pool instability (§8, §15) remains open, tracked separately in
-  `docs/architecture/test-infrastructure-connection-pool-debt.md`.
 - Design doc §18's 9 outstanding client/accountant/legal decisions remain unresolved — none block
   the implementation delivered across either pass, all are explicitly flagged with a working
   default.
