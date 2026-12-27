@@ -3,31 +3,56 @@ import { ConflictError, NotFoundError } from '../../errors/AppError.js';
 import { BudgetAvailabilityService } from '../financials/budget-availability.service.js';
 import { freezeComparisonForSubmissionPack } from '../quotes/quote-comparison-ai.service.js';
 
+export type ComparisonInclusion = 'AUTO' | 'REQUIRED' | 'EXCLUDED';
+
 /**
- * M5 §3 — best-effort, additive only: a STALE or DRAFT AI comparison, or
- * no comparison at all, must never block preparing a committee submission
+ * M5 §3 / M5 final-acceptance §2 — default ('AUTO') behaviour is
+ * best-effort and additive only: a STALE or DRAFT AI comparison, or no
+ * comparison at all, must never block preparing a committee submission
  * pack (the manual workflow stays fully available when AI analysis is
  * unavailable/unsuccessful/not yet reviewed — see M5 §6's own requirement).
  * Any other error is a real bug and must propagate.
+ *
+ * 'EXCLUDED' means the manager explicitly chose to proceed without the AI
+ * comparison — freezeComparisonForSubmissionPack is never called, so an
+ * existing DRAFT/STALE comparison is left exactly as-is (not finalised,
+ * not mutated) rather than silently attached.
+ *
+ * 'REQUIRED' means the manager explicitly selected the comparison for
+ * inclusion — a STALE/DRAFT/missing comparison must not be silently
+ * dropped, so ConflictError is left to propagate as a real, actionable
+ * 409 instead of being swallowed.
  */
 async function tryFreezeComparison(
   client: PrismaClient | Prisma.TransactionClient,
   organisationId: string,
   maintenanceRequestId: string,
+  comparisonInclusion: ComparisonInclusion = 'AUTO',
 ): Promise<{ comparisonSummaryId: string | null; comparisonSummarySnapshot: Prisma.InputJsonValue | typeof Prisma.JsonNull }> {
+  if (comparisonInclusion === 'EXCLUDED') {
+    return { comparisonSummaryId: null, comparisonSummarySnapshot: Prisma.JsonNull };
+  }
+
   try {
     const result = await freezeComparisonForSubmissionPack(
       client as PrismaClient,
       organisationId,
       maintenanceRequestId,
     );
-    if (!result) return { comparisonSummaryId: null, comparisonSummarySnapshot: Prisma.JsonNull };
+    if (!result) {
+      if (comparisonInclusion === 'REQUIRED') {
+        throw new ConflictError(
+          'There is no AI comparison to include on this maintenance request — generate one first, or proceed without including a comparison',
+        );
+      }
+      return { comparisonSummaryId: null, comparisonSummarySnapshot: Prisma.JsonNull };
+    }
     return {
       comparisonSummaryId: result.comparisonSummaryId,
       comparisonSummarySnapshot: result.snapshot as unknown as Prisma.InputJsonValue,
     };
   } catch (err) {
-    if (err instanceof ConflictError) {
+    if (err instanceof ConflictError && comparisonInclusion !== 'REQUIRED') {
       return { comparisonSummaryId: null, comparisonSummarySnapshot: Prisma.JsonNull };
     }
     throw err;
@@ -56,7 +81,7 @@ export class CommitteeSubmissionPackService {
     organisationId: string,
     actorUserId: string,
     maintenanceRequestId: string,
-    input: { scopeDescription: string; managerNotes?: string | null },
+    input: { scopeDescription: string; managerNotes?: string | null; comparisonInclusion?: ComparisonInclusion },
     client: PrismaClient | Prisma.TransactionClient = this.prisma,
   ) {
     const request = await client.maintenanceRequest.findFirst({
@@ -132,7 +157,12 @@ export class CommitteeSubmissionPackService {
     });
     const version = (lastVersion?.version ?? 0) + 1;
 
-    const comparison = await tryFreezeComparison(client, organisationId, maintenanceRequestId);
+    const comparison = await tryFreezeComparison(
+      client,
+      organisationId,
+      maintenanceRequestId,
+      input.comparisonInclusion,
+    );
 
     const pack = await client.committeeSubmissionPack.create({
       data: {
@@ -171,7 +201,7 @@ export class CommitteeSubmissionPackService {
     organisationId: string,
     actorUserId: string,
     variationId: string,
-    input: { scopeDescription: string; managerNotes?: string | null },
+    input: { scopeDescription: string; managerNotes?: string | null; comparisonInclusion?: ComparisonInclusion },
     client: PrismaClient | Prisma.TransactionClient = this.prisma,
   ) {
     const variation = await client.workOrderVariation.findFirst({
@@ -294,7 +324,12 @@ export class CommitteeSubmissionPackService {
     });
     const version = (lastVersion?.version ?? 0) + 1;
 
-    const comparison = await tryFreezeComparison(client, organisationId, maintenanceRequestId);
+    const comparison = await tryFreezeComparison(
+      client,
+      organisationId,
+      maintenanceRequestId,
+      input.comparisonInclusion,
+    );
 
     const pack = await client.committeeSubmissionPack.create({
       data: {

@@ -10,6 +10,17 @@ import { z } from 'zod';
 export const createCommitteeApprovalRequestSchema = z.object({
   scopeDescription: z.string().trim().min(1, 'Describe the scope of work for the committee'),
   managerNotes: z.string().trim().max(4000).nullable().optional(),
+  // M5 final-acceptance §2 — explicit manager choice on whether the AI
+  // comparison must be attached to this submission. 'AUTO' (default)
+  // preserves the original best-effort behaviour (attach if cleanly
+  // available, otherwise proceed without one — never blocks submission).
+  // 'REQUIRED' means the manager has explicitly chosen to include it: a
+  // stale/draft/missing comparison must then block submission with an
+  // actionable error rather than being silently dropped. 'EXCLUDED' means
+  // the manager has explicitly chosen to proceed without it, even if one
+  // exists — the existing DRAFT/STALE comparison is left untouched
+  // (never finalised) rather than attached.
+  comparisonInclusion: z.enum(['AUTO', 'REQUIRED', 'EXCLUDED']).optional(),
 });
 export type CreateCommitteeApprovalRequestInput = z.infer<
   typeof createCommitteeApprovalRequestSchema

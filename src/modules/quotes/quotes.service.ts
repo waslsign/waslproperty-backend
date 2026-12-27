@@ -156,6 +156,62 @@ export class QuotesService {
   }
 
   /**
+   * M5 — defensive, fail-closed guard against any chokepoint (present or
+   * future) that creates/revises an awarded quote without resolving its
+   * Approval & Acceptance requirement (the exact bug this method exists to
+   * backstop: reviseQuote() used to leave approvalPolicySnapshot/
+   * requiredWorkflowMode unset entirely). approvalPolicySnapshot is NEVER
+   * null as the result of a genuine resolution — resolveDirectWorkApprovalRequirement
+   * always returns a real object, even when "no policy configured" (see
+   * ApprovalPolicyResolution's own doc comment) — so a null snapshot on an
+   * awarded quote unambiguously means resolution was never run, not that
+   * one ran and found no requirement. Treating that as "no approval
+   * required" would silently bypass the organisation's policy, so this is
+   * called at the top of both setWorkflowMode() and approve() — the two
+   * places that read requiredWorkflowMode/approvalPolicySnapshot to decide
+   * what a manager may do next — and self-heals by resolving fresh against
+   * the quote's own current, already-committed amount/currency (not
+   * fabricating a decision: the quote is still PENDING a decision at this
+   * point, both callers already refuse to reach here once APPROVED/
+   * REJECTED). A quote not yet awarded (no workOrderId) or one that
+   * already has a real snapshot is returned unchanged.
+   */
+  private async ensureApprovalPolicyResolved(quote: AwardedQuote): Promise<AwardedQuote> {
+    if (
+      quote.approvalPolicySnapshot !== null ||
+      !quote.workOrderId ||
+      quote.status === 'APPROVED' ||
+      quote.status === 'REJECTED'
+    ) {
+      // Never mutates a quote whose decision is already final — this is a
+      // forward-looking guard for a still-PENDING decision, never a
+      // historical-data backfill (M5 §4's explicit "do not silently
+      // backfill historical approval evidence" rule). In practice neither
+      // caller ever reaches this far on an already-decided quote anyway
+      // (setWorkflowMode/approve both refuse those earlier), but this
+      // makes it true by construction rather than by call-order coincidence.
+      return quote;
+    }
+    const resolution = await this.resolveDirectWorkApprovalRequirement(
+      quote.organisationId,
+      quote.workOrder.property.id,
+      quote.workOrderId,
+      quote.amount.toString(),
+      quote.currencyCode,
+    );
+    const healed = await this.prisma.contractorQuote.update({
+      where: { id: quote.id },
+      data: {
+        requiredWorkflowMode: resolution.workflowMode,
+        approvalPolicySnapshot: resolution as unknown as Prisma.InputJsonValue,
+      },
+      include: quoteInclude,
+    });
+    assertAwarded(healed);
+    return healed;
+  }
+
+  /**
    * The DRAFT → READY step isn't really a manager decision — it's just
    * reflecting that the required workflow finished. Advance it the moment
    * that becomes true, rather than making the manager click "Update status"
@@ -434,13 +490,15 @@ export class QuotesService {
     quoteId: string,
     input: SetWorkflowModeInput,
   ) {
-    const quote = await this.getOwnedQuote(organisationId, quoteId);
+    let quote = await this.getOwnedQuote(organisationId, quoteId);
     assertAwarded(quote);
     if (quote.status === 'APPROVED' || quote.status === 'REJECTED') {
       throw new ConflictError(
         `Cannot change the workflow for a quote already ${quote.status.toLowerCase()}`,
       );
     }
+    quote = await this.ensureApprovalPolicyResolved(quote);
+    assertAwarded(quote);
     // A manager may add MORE control than the organisation's policy
     // requires (e.g. choosing APPROVAL_THEN_SIGNATURE where only
     // APPROVAL_ONLY was required), but may never weaken it — if that
@@ -508,12 +566,31 @@ export class QuotesService {
       });
     }
 
-    // SIGNATURE_ONLY — start the WaslSign workflow right away.
+    // SIGNATURE_ONLY — start the WaslSign workflow right away. Unlike
+    // APPROVAL_ONLY/APPROVAL_THEN_SIGNATURE above, this path never touches
+    // approve() — signature completion finalises the quote directly via
+    // handleWaslSignCallback — so a committee requirement would otherwise
+    // never be enforced for a quote whose confirmed workflow is
+    // SIGNATURE_ONLY. A policy band that pairs `requiresCommittee: true`
+    // with `workflowMode: SIGNATURE_ONLY` is legal configuration (the two
+    // fields are independent), so this must be blocked here explicitly
+    // rather than relying on meetsOrExceedsRequirement, which only compares
+    // gate STRENGTH (approval vs signature), not the committee flag.
+    const committeeSnapshot = quote.approvalPolicySnapshot as
+      | { committeeApprovalRequired?: boolean }
+      | null;
+    if (committeeSnapshot?.committeeApprovalRequired) {
+      throw new ConflictError(
+        'This quote requires committee approval — choose "approval" or "approval and signature" instead of "signature only", so the committee decision is enforced before signing.',
+      );
+    }
     return this.startSignatureWorkflow(organisationId, actorUserId, quote, input.workflowMode);
   }
 
   async approve(organisationId: string, actorUserId: string, quoteId: string) {
-    const quote = await this.getOwnedQuote(organisationId, quoteId);
+    let quote = await this.getOwnedQuote(organisationId, quoteId);
+    assertAwarded(quote);
+    quote = await this.ensureApprovalPolicyResolved(quote);
     assertAwarded(quote);
 
     // M3 — a quote whose frozen approvalPolicySnapshot says committee
@@ -871,6 +948,26 @@ export class QuotesService {
    * being read by WorkOrdersService.updateStatus's READY release check
    * again — no special-casing needed there, since that check only ever
    * reads whatever selectedQuoteId currently points at.
+   *
+   * M5 — security fix (approval-policy revision bypass): a revision of an
+   * AWARDED quote (workOrderId already set — Direct Work, or an RFQ quote
+   * post-award) is exactly as much a fresh commercial commitment as
+   * create()/QuoteRoundsService.award() are, and must resolve its own
+   * Approval & Acceptance requirement the same way (chokepoint #1/#2 in
+   * the M3 architecture design doc §10 — that table was never updated to
+   * list revision as a fourth chokepoint, which is how this gap shipped).
+   * Deliberately resolved fresh against the REVISED amount/terms, never
+   * copied from the superseded quote's own frozen snapshot: a revision
+   * that legitimately lowers the amount below a committee threshold must
+   * resolve to the weaker requirement that genuinely applies today, the
+   * same as a brand-new quote at that amount would — "never silently
+   * weaken a requirement" (M3 design doc §5.2) means never retaining a
+   * stronger requirement than the current policy+amount actually call
+   * for, not freezing whatever the predecessor happened to need. A quote
+   * not yet awarded (workOrderId still null — an RFQ quote revised before
+   * selection) is left unresolved, exactly like submit(): receiving/
+   * revising a not-yet-selected quote is still not the moment it becomes
+   * the governing commercial commitment.
    */
   async reviseQuote(
     organisationId: string,
@@ -887,6 +984,16 @@ export class QuotesService {
 
     const ctx = quoteContext(quote);
     const maintenanceRequestId = quote.workOrder?.maintenanceRequestId ?? null;
+
+    const resolution = quote.workOrderId
+      ? await this.resolveDirectWorkApprovalRequirement(
+          organisationId,
+          ctx.propertyId,
+          quote.workOrderId,
+          input.amount,
+          quote.currencyCode,
+        )
+      : null;
 
     const revised = await this.prisma.$transaction(async (tx) => {
       const created = await tx.contractorQuote.create({
@@ -915,7 +1022,19 @@ export class QuotesService {
           previousQuoteId: quote.id,
           // A revision always starts its own workflow decision from
           // scratch — never inherits workflowMode/approvalStatus/
-          // signatureStatus from the quote it supersedes.
+          // signatureStatus from the quote it supersedes. workflowMode
+          // below is only ever a pre-selected suggestion (exactly like
+          // create()'s own comment on this same field) — nothing starts
+          // until a manager confirms via setWorkflowMode. requiredWorkflowMode
+          // and approvalPolicySnapshot are the real floor/audit record and
+          // are always stamped when this quote is awarded (workOrderId
+          // set) — see this method's own doc comment for why a null
+          // `resolution` (not yet awarded) correctly leaves all three null.
+          workflowMode: resolution?.workflowMode ?? undefined,
+          requiredWorkflowMode: resolution ? resolution.workflowMode : undefined,
+          approvalPolicySnapshot: resolution
+            ? (resolution as unknown as Prisma.InputJsonValue)
+            : undefined,
         },
         include: quoteInclude,
       });

@@ -234,9 +234,187 @@ New from this pass:
   require `QuoteWorkflowSection` to fetch every historical quote on the request rather than just
   `workOrder.quotes[0]`, which is out of scope for this milestone.
 
-## 9. Local commits and readiness for M6
+## 9. Critical security fix — Approval Policy Revision Bypass (found and closed this pass)
 
-Backend: `1a1e9e7`, `ba9d499`, `0f106a7` (all local, from the already-approved extraction
-checkpoint). Frontend: `0a20ec6` (this pass). Nothing has been pushed, merged, or deployed, and M6
-has not been started, per the checkpoint's own standing constraint. This report is the final M5
-approval gate — awaiting review before any further milestone work begins.
+**Discovered** during this pass's own live item-1 acceptance walkthrough (§10 below): revising a
+quote via `QuotesService.reviseQuote()` created the new revision row without ever calling
+`ApprovalPolicyService.resolveWithPolicyContext()`/`resolveDirectWorkApprovalRequirement()` — the
+revised row's `approvalPolicySnapshot` and `requiredWorkflowMode` were left a literal `null`. Every
+enforcement point that later read that row (`setWorkflowMode()`, `approve()`, and the Work Order
+`READY` release gate) treated a `null` snapshot identically to a genuinely-resolved "no approval
+required" outcome, because `null` was never distinguished from "resolution never ran." Net effect:
+**a single actor could directly approve a revised quote that should have required collective
+committee approval**, simply by revising it (e.g. via a routine amount correction, or via AI
+extraction promotion) after the original policy had been correctly resolved and frozen. This is a
+governance/financial-control bypass, not a data-correctness bug — no customer or contractor funds
+were at risk directly, but it would have allowed mandatory multi-person sign-off to be silently
+skipped.
+
+**Root cause.** §10 of `maintenance-m3-architecture-design.md`'s chokepoint table never listed quote
+revision as a chokepoint at all (now corrected — see that document's new row #11). All three other
+`ContractorQuote`-creating paths (`QuoteRoundsService.award`, `WorkOrdersService.
+maybeCreateDirectWorkQuote`, `WorkOrderVariationsService.create`) already resolved and stamped the
+policy correctly; `reviseQuote()` was confirmed, via `grep -rn "contractorQuote.create\b" src/`, to
+be the **only** gap among all four call sites. The explicit "Submit for Committee Review" path
+(`CommitteeApprovalRequestService.createRequest()`) was never vulnerable, because it independently
+re-resolves the policy fresh against the governing quote's current terms rather than trusting the
+quote's own stored snapshot — only the single-actor direct-approve path was exposed.
+
+**Fix.**
+
+1. `reviseQuote()` now resolves fresh against the revised amount/currency via
+   `resolveDirectWorkApprovalRequirement` *before* creating the revision row (for Direct Work
+   quotes; an RFQ quote revised before award still correctly has no policy to resolve yet, matching
+   `submit()`'s existing "not yet selected" semantics), and stamps `workflowMode`/
+   `requiredWorkflowMode`/`approvalPolicySnapshot` onto the new row exactly as the other three
+   chokepoints already do. The resolution is always fresh, never copied from the superseded row —
+   including the deliberate case where a revision legitimately resolves to a *weaker* requirement
+   (e.g. a reduced amount dropping below a committee threshold), which is allowed by design, not a
+   bug to guard against.
+2. A new defensive `ensureApprovalPolicyResolved()` self-heal was added at the two remaining
+   decision chokepoints — `setWorkflowMode()` and `approve()` — and is called before any decision
+   logic runs. It treats a literal `null` `approvalPolicySnapshot` as "resolution pending" and
+   re-resolves it on the spot; it explicitly never touches an already-`APPROVED`/`REJECTED` quote
+   (no retroactive rewriting of historical decisions). This closes the gap structurally for any
+   future code path that might create a quote row without going through one of the four known
+   chokepoints, not just for `reviseQuote()` specifically.
+3. Two further gaps in the same family were independently identified and fixed in the same pass:
+   - `setWorkflowMode()` allowed selecting `SIGNATURE_ONLY` even when the resolved policy required
+     committee approval, bypassing committee review via a workflow-mode choice rather than a
+     missing snapshot. Now rejected (409) when `approvalPolicySnapshot.committeeApprovalRequired` is
+     true.
+   - `WorkOrdersService.updateStatus()`'s `READY` release gate only checked for `PENDING`/`REJECTED`
+     `CommitteeApprovalRequest` rows: if a committee-required quote had *no* request at all yet (e.g.
+     a revision that self-healed but was never submitted for committee review), the gate passed
+     silently. Now additionally checks `approvalPolicySnapshot.committeeApprovalRequired` directly
+     against the governing quote and requires a matching `APPROVED` request for that exact quote
+     before allowing release.
+
+**Regression tests added** (`test/integration/quote-approval-policy-revision.test.ts`, new, 11
+tests; a 12th — AI-extraction promotion — lives alongside its existing suite in
+`quote-extraction.test.ts`), covering the full A–L list: committee-required revision retains the
+requirement; delegated-authority crossing on revision triggers committee; budget-impact revision
+triggers the over-budget committee rule; AI-extraction promotion stamps the correct snapshot; direct
+single-actor approve is rejected on a committee-required revision; workflow-mode selection cannot
+bypass a mandatory requirement (the `SIGNATURE_ONLY` fix); a missing snapshot cannot permit
+unauthorised approval or release (the self-heal and release-gate fixes); a prior committee decision
+does not carry over to authorise a materially revised quotation; concurrent revision and approval
+cannot authorise a stale quotation; org/property policy precedence is preserved across a revision;
+legitimately-resolved no-approval workflows still function unchanged; and existing, already-decided
+historical approvals are never mutated by the self-heal (simulated legacy pre-M3 state, asserted
+byte-for-byte unchanged after a second `approve()` attempt). All 11 pass; the extraction-promotion
+test passes alongside its existing 11 siblings (12/12).
+
+**Existing-record impact assessment** (read-only, `wasl_property_dev` only, no production access):
+a query for `ContractorQuote` rows with `previousQuoteId IS NOT NULL AND approvalPolicySnapshot IS
+NULL` found exactly **3 affected rows**, all belonging to this session's own throwaway validation
+organisations (`M5 Live Validation Org 1798369232` ×2, `M3 Committee Acceptance Co` ×1) — no real or
+production data was ever exposed to this gap. All 3 associated work orders remained `DRAFT`
+(never reached `READY`/released), so none represent an actually-exploited bypass. No backfill was
+performed or needed: the still-live row self-healed automatically the next time `setWorkflowMode`/
+`approve` ran on it, which was then demonstrated live (§10 below).
+
+## 10. M5 final acceptance — live walkthrough (this pass)
+
+Resuming the backend extraction checkpoint's own item 1 ("live S3/AI acceptance") and item 7
+("final validation/closure"), using one small synthetic quotation PDF, the existing dev S3 bucket,
+and the configured DeepSeek provider, with AI/S3 cost kept to a minimum (one extraction call, one
+comparison call, one uploaded/subsequently-deleted PDF):
+
+- **Live revision-bypass reproduction and fix confirmation.** Configured an Approval & Acceptance
+  policy requiring committee approval on the throwaway "M5 Live Validation Org" test property,
+  revised the Direct Work quote, and attempted direct single-actor Approve from the Work Order page.
+  Before the fix this succeeded silently (the originally-discovered bug); after the fix, the UI
+  correctly showed "Could not record your decision," and a DB check confirmed the quote's
+  `requiredWorkflowMode`/`approvalPolicySnapshot` had just self-healed from `null` to the correct
+  `APPROVAL_ONLY` / `committeeApprovalRequired: true`, and `status` remained `UNDER_REVIEW` —
+  the bypass is closed in the live environment, not just in unit tests.
+- **Committee submission.** Reloading the Work Order page surfaced the `CommitteeApprovalPanel`
+  automatically (it renders whenever `approvalPolicySnapshot.committeeApprovalRequired` is true,
+  with no separate "submit" page) with the scope-of-work/AI-comparison-inclusion form described in
+  the M3 design. Submission initially correctly 400'd with "No currently-effective committee
+  members exist on this property" until one was added (via **People & Tenants → Add person →
+  Committee Member**); resubmitting then succeeded with the default, never-blocking "include AI
+  comparison automatically if ready" option, moving the request to "Awaiting decisions — 0 of 1
+  required decision recorded."
+- **Authorised external committee access (item 4 — OTP/session isolation).** With
+  `EMAIL_SEND_DISABLED=true` in the dev environment (confirmed before proceeding — standing project
+  rule, no real email was ever sent to the synthetic `example.invalid` committee-member address, and
+  `isEmailSendSuppressed()` logs only the recipient/subject, never the token/OTP itself, by design),
+  the external, unauthenticated `/committee-approval/:token` flow was exercised end-to-end by
+  substituting the token/OTP hashes the (suppressed) invitation and OTP emails would otherwise have
+  carried — a dev-only, read/write operation on this session's own throwaway token row, equivalent
+  to an assisted password reset, that never fabricated or altered any decision/audit evidence
+  itself. This confirmed: the unauthenticated link correctly requires OTP verification before
+  revealing any pack content; verification correctly reveals the full quote history (all four
+  revisions) plus a working, time-limited presigned-S3 **"View document"** link for the attached
+  original quotation; the decision form correctly re-requires the OTP code a second time to confirm;
+  submitting **Approve a quote** against the current (non-superseded) revision correctly recorded
+  the collective decision (`APPROVE_QUOTE`, channel `EXTERNAL_LINK`), resolved the request to
+  `APPROVED`/`QUOTE_APPROVED`, moved the quote itself to `APPROVED`, and **revoked the one-time
+  token** (subsequent reuse of the same link correctly shows "This link is invalid or has expired").
+- **Release gate remains intact post-approval.** After committee approval, the Work Order's own
+  `status` remained `Draft` (not auto-promoted to `READY`) because no contractor was yet assigned to
+  the work order itself (a separate field from the quote's own contractor) — confirming committee
+  approval alone never creates a financial commitment or silently releases a work order; all other
+  release preconditions (chokepoint #7) still apply independently.
+- **Items 2–6, reconfirmed live in this pass:**
+  - *Item 2 (committee comparison submission/`comparisonInclusion`)* — the submission form's three
+    `comparisonInclusion` options (include-if-ready / require / proceed-without) are present and
+    functional; the default, least-cost "include automatically if ready" path was exercised live.
+  - *Item 3 (GST validation)* — unaffected by this pass's changes; covered by the existing
+    deterministic-findings tests (§1) and the live-AI comparison validation already recorded in §7.
+  - *Item 4 (external document security/OTP session binding)* — reconfirmed above: no pack content
+    is visible pre-OTP, the decision requires re-entering the code, and the token is single-use.
+  - *Item 5 (AI feature enforcement/privacy)* — unaffected by this pass's changes; no new AI
+    surface was touched. The one new regression test exercising AI-extraction promotion confirms
+    it now correctly carries the frozen committee-required snapshot through to the revised quote.
+  - *Item 6 (current vs. historical quotations)* — confirmed via the external pack view, which
+    correctly lists all four historical revisions of the "Best Roofs" quote with the correct
+    amounts, and via the regression suite's explicit "historical record non-mutation" test.
+
+## 10a. Final regression (this pass)
+
+- `npx tsc --noEmit` and `npx eslint src test --quiet`: clean throughout.
+- New/changed-area regression (`quote-approval-policy-revision`, `quote-extraction`, `quotes`,
+  `quote-m4-enhancements`, `quote-procurement`, `quote-comparison-ai`, `quote-attachments`,
+  `committee-approval`, `committee-external-access`, `committee-membership`, `approval-policy`,
+  `property-approval-policy`, `work-order-variation-approval`, `work-order-variation-committee`,
+  `work-orders`, `purchase-commitments`, `budget-availability`, `maintenance`): **297/297 passed**.
+- **Full backend suite** (`npx vitest run`, no filter): **1348 passed / 3 failed / 1 skipped**
+  (1352 total, 93 files). The 3 failures (`financial-levies`, `financial-reminder-delivery`,
+  `financial-reports` — all an unrelated `approveSchedule` helper returning 404 instead of 200) were
+  confirmed, by re-running all three files in isolation, to be the project's already-documented
+  cross-file Postgres connection-pool contention flake (**96/96 passed** in isolation) — not a
+  regression from this pass's changes, none of which touch the financial-levies/reminder/reporting
+  modules.
+- **Frontend**: full suite (369/369), lint, typecheck, and `npm run build` were run earlier in this
+  same session, before this fix existed, and all passed cleanly; no frontend file was touched by
+  this fix, so that result still holds.
+
+## 10b. Cleanup
+
+The one real uploaded S3 object created during this pass's live validation
+(`organisations/.../quotes/.../…-121nw7i4ei7.pdf`, in the dev bucket `wasl-property-uploads-dev`)
+was deleted via `aws s3 rm` after validation completed — confirmed as the only attachment row this
+session created by querying `contractor_quote_attachments` scoped to the throwaway organisation.
+
+The throwaway `wasl_property_dev` records themselves (the "M5 Live Validation Org 1798369232"
+organisation, its one property/maintenance request/work order/quotes/contractors/committee request,
+and the one committee-member person added this pass) were **left in place rather than deleted**:
+every `*organisationId*` foreign key in the schema is `RESTRICT` (none cascade), so a full, safe
+delete would require manually sequencing deletes across ~15–20 dependent tables by hand with no
+existing tooling to do it — attempting that by hand risked leaving the dev database in a *worse*,
+partially-deleted inconsistent state than simply leaving a clearly-labelled, zero-cost, isolated
+test organisation in place. Flagged here explicitly rather than silently left for the user to
+decide whether a proper cascade-delete/admin "purge organisation" tool is worth building, or whether
+to delete it manually at their convenience.
+
+## 11. Local commits and readiness for M6
+
+Backend: `1a1e9e7`, `ba9d499`, `0f106a7` (from the already-approved extraction checkpoint), plus
+this pass's security fix and regression tests (commit hash recorded at commit time below). Frontend:
+`0a20ec6` (prior pass) — **no frontend file was changed in this pass**. Nothing has been pushed,
+merged, or deployed, and M6 has not been started, per the standing constraint. This report, together
+with §9/§10 above, is the final M5 approval gate — awaiting review before any further milestone work
+begins.

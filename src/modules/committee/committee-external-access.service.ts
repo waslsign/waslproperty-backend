@@ -7,8 +7,10 @@ import { presignGet } from '../../lib/s3.js';
 import {
   generateCommitteeApprovalToken,
   generateCommitteeOtp,
+  generateCommitteeVerificationSessionToken,
   hashCommitteeApprovalToken,
   hashCommitteeOtp,
+  hashCommitteeVerificationSessionToken,
 } from '../../lib/tokens.js';
 import { isMembershipCurrentlyEffective } from '../authorization/authorization.service.js';
 import { CommitteeCommentService } from './committee-comment.service.js';
@@ -18,6 +20,11 @@ import type { RecordCommitteeDecisionInput } from './committee.schemas.js';
 
 const OTP_EXPIRY_MS = 10 * 60 * 1000;
 const MAX_OTP_ATTEMPTS = 5;
+/** M5 final-acceptance §4 — independent of OTP_EXPIRY_MS: the OTP itself
+ * is for proving identity once; the verification session this unlocks is
+ * a separate, deliberately short-lived window during which this specific
+ * browser may view pack/document content without re-entering a code. */
+const VERIFICATION_SESSION_EXPIRY_MS = 30 * 60 * 1000;
 
 export interface CommitteeTokenRecipient {
   contactEmail: string;
@@ -189,19 +196,81 @@ export class CommitteeExternalAccessService {
   }
 
   /**
-   * The full submission pack — scope, quotes/variation detail, budget
-   * impact, financial allocation. Requires this token's OTP to have been
-   * verified at least once (via verifyOtp, or implicitly by having already
-   * decided) — otherwise 403. Document CONTENT was never proxied through
-   * this path in M3 (a member had to use the authenticated portal
-   * instead) — M5 §7 closed that gap with getVerifiedAttachment below,
-   * reusing this exact same OTP-verification gate.
+   * M5 final-acceptance §4 — the one place both halves of "verified access"
+   * are checked together: the durable, row-level otpVerifiedAt flag (proof
+   * that SOME browser verified an OTP for this token), AND a valid,
+   * unexpired verifiedSessionHash matching the caller-supplied session
+   * secret (proof that THIS caller is the browser that did so, or has
+   * otherwise been issued a session by decide()). Checking otpVerifiedAt
+   * alone is exactly the gap this closes: a second browser holding only
+   * the raw invitation link, with no session secret of its own, must now
+   * fail here even though the row's otpVerifiedAt is already set by the
+   * legitimate recipient.
    */
-  async getVerifiedPack(rawToken: string) {
-    const token = await this.getTokenByRawToken(rawToken);
+  private assertHasVerifiedSession(
+    token: { otpVerifiedAt: Date | null; verifiedSessionHash: string | null; verifiedSessionExpiresAt: Date | null },
+    sessionToken: string | undefined,
+  ) {
     if (!token.otpVerifiedAt) {
       throw new UnauthorizedError('Verify a one-time code before viewing the full submission pack');
     }
+    if (
+      !sessionToken ||
+      !token.verifiedSessionHash ||
+      !token.verifiedSessionExpiresAt ||
+      token.verifiedSessionExpiresAt.getTime() < Date.now() ||
+      token.verifiedSessionHash !== hashCommitteeVerificationSessionToken(sessionToken)
+    ) {
+      throw new UnauthorizedError(
+        'Your verification session has expired or belongs to a different browser — request and verify a new code',
+      );
+    }
+  }
+
+  /** Mints a fresh verification-session secret for this token row, hashed
+   * at rest, with its own short expiry independent of the OTP's. Called on
+   * every successful verifyOtp/decide — never reused across calls, so an
+   * older session from a different browser (or an earlier session in the
+   * same browser) is superseded, not merely supplemented. */
+  private async mintVerificationSession(
+    client: Prisma.TransactionClient | PrismaClient,
+    tokenId: string,
+  ): Promise<{ sessionToken: string; sessionExpiresAt: Date }> {
+    const sessionToken = generateCommitteeVerificationSessionToken();
+    const sessionExpiresAt = new Date(Date.now() + VERIFICATION_SESSION_EXPIRY_MS);
+    await client.committeeApprovalToken.update({
+      where: { id: tokenId },
+      data: {
+        verifiedSessionHash: hashCommitteeVerificationSessionToken(sessionToken),
+        verifiedSessionExpiresAt: sessionExpiresAt,
+      },
+    });
+    return { sessionToken, sessionExpiresAt };
+  }
+
+  /**
+   * The full submission pack — scope, quotes/variation detail, budget
+   * impact, financial allocation. Requires this token's OTP to have been
+   * verified at least once AND a currently-valid verification session
+   * bound to the calling browser (assertHasVerifiedSession) — otherwise
+   * 401. Document CONTENT was never proxied through this path in M3 (a
+   * member had to use the authenticated portal instead) — M5 §7 closed
+   * that gap with getVerifiedAttachment below, reusing this exact same
+   * gate.
+   *
+   * M5 final-acceptance §2 — also surfaces the frozen
+   * comparisonSummaryId/comparisonSummarySnapshot already stored on the
+   * pack (CommitteeSubmissionPackService.tryFreezeComparison), which this
+   * method previously omitted even though the authenticated portal's
+   * wholesale `include: { submissionPack: true }` already exposed them —
+   * this was a real gap, not an intentional asymmetry: an external
+   * committee member could not see the AI comparison a manager explicitly
+   * attached. Always the pack's own frozen snapshot, never a live
+   * re-fetch of the current comparison.
+   */
+  async getVerifiedPack(rawToken: string, sessionToken: string | undefined) {
+    const token = await this.getTokenByRawToken(rawToken);
+    this.assertHasVerifiedSession(token, sessionToken);
     const pack = token.request.submissionPack;
     return {
       version: pack.version,
@@ -214,6 +283,8 @@ export class CommitteeExternalAccessService {
       variationId: pack.variationId,
       variationSnapshot: pack.variationSnapshot,
       propertyAndLocationSnapshot: pack.propertyAndLocationSnapshot,
+      comparisonSummaryId: pack.comparisonSummaryId,
+      comparisonSummarySnapshot: pack.comparisonSummarySnapshot,
     };
   }
 
@@ -229,11 +300,9 @@ export class CommitteeExternalAccessService {
    * stays unreachable here too). Never returns a presigned URL before the
    * token's OTP has been verified at least once.
    */
-  async getVerifiedAttachment(rawToken: string, attachmentId: string) {
+  async getVerifiedAttachment(rawToken: string, attachmentId: string, sessionToken: string | undefined) {
     const token = await this.getTokenByRawToken(rawToken);
-    if (!token.otpVerifiedAt) {
-      throw new UnauthorizedError('Verify a one-time code before viewing a submission pack document');
-    }
+    this.assertHasVerifiedSession(token, sessionToken);
 
     const quotesSnapshot = (token.request.submissionPack.quotesSnapshot ?? []) as Array<{
       attachmentIds?: string[];
@@ -272,7 +341,12 @@ export class CommitteeExternalAccessService {
     const token = await this.getTokenByRawToken(rawToken);
     const result = await this.checkAndRecordOtpAttempt(token.id, otp, { consume: false });
     this.throwIfOtpRejected(result);
-    return { verified: true };
+    // M5 final-acceptance §4 — mint a session secret for THIS browser,
+    // the one that just proved it holds the OTP. Returned once in the
+    // response body only; the caller must hold it in memory and send it
+    // back on every subsequent getVerifiedPack/getVerifiedAttachment call.
+    const session = await this.mintVerificationSession(this.prisma, token.id);
+    return { verified: true, ...session };
   }
 
   /**
@@ -379,6 +453,13 @@ export class CommitteeExternalAccessService {
         otpAttempts: 0,
         otpRequestedAt: new Date(),
         otpVerifiedAt: null,
+        // M5 final-acceptance §4 — a fresh OTP request invalidates any
+        // outstanding verification session too, mirroring the existing
+        // otpVerifiedAt reset: requesting a new code is a strong signal
+        // this is a new/different verification attempt that should not
+        // inherit a prior browser's still-valid session.
+        verifiedSessionHash: null,
+        verifiedSessionExpiresAt: null,
       },
     });
     return { sent: true };
@@ -405,13 +486,22 @@ export class CommitteeExternalAccessService {
     const result = await this.checkAndRecordOtpAttempt(token.id, otp, { consume: true });
     this.throwIfOtpRejected(result);
 
-    return this.decisions.recordDecision(
+    const decisionResult = await this.decisions.recordDecision(
       token.organisationId,
       token.membership.contactId,
       token.requestId,
       input,
       'EXTERNAL_LINK',
     );
+
+    // M5 final-acceptance §4 — mint a fresh session here too, so the
+    // member who just decided can keep viewing the pack afterwards
+    // without being forced to request yet another OTP purely to read
+    // what they just acted on. Merged additively so the existing
+    // RecordCommitteeDecisionResult shape other consumers rely on is
+    // unchanged.
+    const session = await this.mintVerificationSession(this.prisma, token.id);
+    return { ...decisionResult, verification: session };
   }
 
   /** §11.5 — "no OTP required — a question is not a binding decision."

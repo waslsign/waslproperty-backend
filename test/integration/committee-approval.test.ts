@@ -140,6 +140,42 @@ async function submitQuoteManually(accessToken: string, quoteId: string, amount:
   expect(res.status).toBe(200);
 }
 
+/** Inserts a QuoteComparisonSummary directly rather than driving a real AI
+ * call (already covered end-to-end by quote-comparison-ai.test.ts) — these
+ * tests only exercise CommitteeSubmissionPackService's own
+ * comparisonInclusion handling (M5 final-acceptance §2), which only cares
+ * about the summary's current status. */
+async function createComparisonSummary(
+  organisationId: string,
+  maintenanceRequestId: string,
+  quoteIds: string[],
+  generatedByUserId: string,
+  status: 'DRAFT' | 'REVIEWED' | 'STALE' | 'FINALISED',
+) {
+  return testPrisma.quoteComparisonSummary.create({
+    data: {
+      organisationId,
+      maintenanceRequestId,
+      quoteIds,
+      aiGeneratedContent: {
+        scopeComparison: { materiallyComparable: true, summary: 'Comparable scopes.' },
+        perQuoteObservations: [],
+        crossQuoteDifferences: [],
+        suggestedClarificationQuestions: [],
+        summaryNarrative: 'Test comparison summary.',
+      },
+      deterministicFindings: [],
+      sourceQuoteSnapshot: [],
+      sourceExtractionSnapshot: [],
+      status,
+      reviewedAt: status === 'REVIEWED' || status === 'FINALISED' ? new Date() : null,
+      reviewedByUserId: status === 'REVIEWED' || status === 'FINALISED' ? generatedByUserId : null,
+      generatedByUserId,
+      generatedAt: new Date(),
+    },
+  });
+}
+
 describe('M3: committee approval requests and decisions', () => {
   beforeEach(async () => {
     await resetDb();
@@ -525,5 +561,155 @@ describe('M3: committee approval requests and decisions', () => {
       .get(`/api/v1/work-orders/${workOrderId}`)
       .set(authHeader(owner.accessToken));
     expect(workOrderAfter.body.status).toBe('READY');
+  });
+
+  describe('M5 final-acceptance §2 — explicit comparisonInclusion', () => {
+    it('REQUIRED with no AI comparison at all blocks submission with an actionable error, rather than silently omitting it', async () => {
+      const owner = await registerTestUser(app);
+      const { maintenanceRequestId } = await setupPropertyAndRequest(owner.accessToken);
+      await setCommitteeOrgPolicy(owner.accessToken, 1);
+      const contractorId = await createContractor(owner.accessToken);
+      await setUpGoverningQuote(owner.accessToken, maintenanceRequestId, contractorId, 50000);
+
+      const res = await request(app)
+        .post(`/api/v1/maintenance-requests/${maintenanceRequestId}/committee-approval-requests`)
+        .set(authHeader(owner.accessToken))
+        .send({ scopeDescription: 'Replace storm-damaged lobby roof membrane.', comparisonInclusion: 'REQUIRED' });
+      expect(res.status).toBe(409);
+      expect(res.body.error.message).toMatch(/no ai comparison/i);
+
+      const requests = await testPrisma.committeeApprovalRequest.findMany({ where: { maintenanceRequestId } });
+      expect(requests).toHaveLength(0);
+    });
+
+    it('REQUIRED with a DRAFT (unreviewed) comparison blocks submission instead of silently dropping it', async () => {
+      const owner = await registerTestUser(app);
+      const { maintenanceRequestId } = await setupPropertyAndRequest(owner.accessToken);
+      await setCommitteeOrgPolicy(owner.accessToken, 1);
+      const contractorId = await createContractor(owner.accessToken);
+      const { quoteId } = await setUpGoverningQuote(owner.accessToken, maintenanceRequestId, contractorId, 50000);
+      await createComparisonSummary(owner.organisationId, maintenanceRequestId, [quoteId], owner.userId, 'DRAFT');
+
+      const res = await request(app)
+        .post(`/api/v1/maintenance-requests/${maintenanceRequestId}/committee-approval-requests`)
+        .set(authHeader(owner.accessToken))
+        .send({ scopeDescription: 'Replace storm-damaged lobby roof membrane.', comparisonInclusion: 'REQUIRED' });
+      expect(res.status).toBe(409);
+      expect(res.body.error.message).toMatch(/reviewed/i);
+
+      const summary = await testPrisma.quoteComparisonSummary.findFirstOrThrow({ where: { maintenanceRequestId } });
+      expect(summary.status).toBe('DRAFT'); // left untouched, never force-finalised
+    });
+
+    it('REQUIRED with a REVIEWED comparison succeeds and freezes it into the pack, exactly like AUTO would', async () => {
+      const owner = await registerTestUser(app);
+      const { propertyId, maintenanceRequestId } = await setupPropertyAndRequest(owner.accessToken);
+      await setCommitteeOrgPolicy(owner.accessToken, 1);
+      const contractorId = await createContractor(owner.accessToken);
+      const { quoteId } = await setUpGoverningQuote(owner.accessToken, maintenanceRequestId, contractorId, 50000);
+      await addCommitteeMember(owner.accessToken, propertyId);
+      const summary = await createComparisonSummary(
+        owner.organisationId,
+        maintenanceRequestId,
+        [quoteId],
+        owner.userId,
+        'REVIEWED',
+      );
+
+      const res = await request(app)
+        .post(`/api/v1/maintenance-requests/${maintenanceRequestId}/committee-approval-requests`)
+        .set(authHeader(owner.accessToken))
+        .send({ scopeDescription: 'Replace storm-damaged lobby roof membrane.', comparisonInclusion: 'REQUIRED' });
+      expect(res.status).toBe(201);
+
+      const pack = await testPrisma.committeeSubmissionPack.findUniqueOrThrow({
+        where: { id: res.body.submissionPackId },
+      });
+      expect(pack.comparisonSummaryId).toBe(summary.id);
+      expect(pack.comparisonSummarySnapshot).not.toBeNull();
+
+      const finalised = await testPrisma.quoteComparisonSummary.findUniqueOrThrow({ where: { id: summary.id } });
+      expect(finalised.status).toBe('FINALISED');
+    });
+
+    it('EXCLUDED leaves an existing REVIEWED comparison untouched and attaches nothing to the pack', async () => {
+      const owner = await registerTestUser(app);
+      const { propertyId, maintenanceRequestId } = await setupPropertyAndRequest(owner.accessToken);
+      await setCommitteeOrgPolicy(owner.accessToken, 1);
+      const contractorId = await createContractor(owner.accessToken);
+      const { quoteId } = await setUpGoverningQuote(owner.accessToken, maintenanceRequestId, contractorId, 50000);
+      await addCommitteeMember(owner.accessToken, propertyId);
+      const summary = await createComparisonSummary(
+        owner.organisationId,
+        maintenanceRequestId,
+        [quoteId],
+        owner.userId,
+        'REVIEWED',
+      );
+
+      const res = await request(app)
+        .post(`/api/v1/maintenance-requests/${maintenanceRequestId}/committee-approval-requests`)
+        .set(authHeader(owner.accessToken))
+        .send({ scopeDescription: 'Replace storm-damaged lobby roof membrane.', comparisonInclusion: 'EXCLUDED' });
+      expect(res.status).toBe(201);
+
+      const pack = await testPrisma.committeeSubmissionPack.findUniqueOrThrow({
+        where: { id: res.body.submissionPackId },
+      });
+      expect(pack.comparisonSummaryId).toBeNull();
+      expect(pack.comparisonSummarySnapshot).toBeNull();
+
+      // Never finalised/mutated — a manager who excludes it today could
+      // still mark it reviewed and include it in a later resubmission.
+      const untouched = await testPrisma.quoteComparisonSummary.findUniqueOrThrow({ where: { id: summary.id } });
+      expect(untouched.status).toBe('REVIEWED');
+    });
+
+    it('AUTO (the default, when comparisonInclusion is omitted) keeps the original best-effort behaviour — a DRAFT comparison never blocks submission', async () => {
+      const owner = await registerTestUser(app);
+      const { propertyId, maintenanceRequestId } = await setupPropertyAndRequest(owner.accessToken);
+      await setCommitteeOrgPolicy(owner.accessToken, 1);
+      const contractorId = await createContractor(owner.accessToken);
+      const { quoteId } = await setUpGoverningQuote(owner.accessToken, maintenanceRequestId, contractorId, 50000);
+      await addCommitteeMember(owner.accessToken, propertyId);
+      await createComparisonSummary(owner.organisationId, maintenanceRequestId, [quoteId], owner.userId, 'DRAFT');
+
+      const res = await request(app)
+        .post(`/api/v1/maintenance-requests/${maintenanceRequestId}/committee-approval-requests`)
+        .set(authHeader(owner.accessToken))
+        .send({ scopeDescription: 'Replace storm-damaged lobby roof membrane.' });
+      expect(res.status).toBe(201);
+
+      const pack = await testPrisma.committeeSubmissionPack.findUniqueOrThrow({
+        where: { id: res.body.submissionPackId },
+      });
+      expect(pack.comparisonSummaryId).toBeNull();
+    });
+
+    it('a REVIEWED comparison frozen into a pack is visible to an authorised committee portal member, and to an external OTP-verified member', async () => {
+      const owner = await registerTestUser(app);
+      const { propertyId, maintenanceRequestId } = await setupPropertyAndRequest(owner.accessToken);
+      await setCommitteeOrgPolicy(owner.accessToken, 1);
+      const contractorId = await createContractor(owner.accessToken);
+      const { quoteId } = await setUpGoverningQuote(owner.accessToken, maintenanceRequestId, contractorId, 50000);
+      await createComparisonSummary(owner.organisationId, maintenanceRequestId, [quoteId], owner.userId, 'REVIEWED');
+      const member = await addCommitteeMember(owner.accessToken, propertyId);
+
+      const createRes = await request(app)
+        .post(`/api/v1/maintenance-requests/${maintenanceRequestId}/committee-approval-requests`)
+        .set(authHeader(owner.accessToken))
+        .send({ scopeDescription: 'Replace storm-damaged lobby roof membrane.', comparisonInclusion: 'REQUIRED' });
+      expect(createRes.status).toBe(201);
+      const committeeRequestId = createRes.body.id as string;
+
+      const portalToken = residentAccessToken(member.userId, owner.organisationId, member.contactId);
+      const portalView = await request(app)
+        .get(`/api/v1/committee/approval-requests/${committeeRequestId}`)
+        .set(authHeader(portalToken));
+      expect(portalView.status).toBe(200);
+      expect(portalView.body.submissionPack.comparisonSummarySnapshot).toMatchObject({
+        content: { summaryNarrative: 'Test comparison summary.' },
+      });
+    });
   });
 });

@@ -126,13 +126,50 @@ async function setUpGoverningQuote(accessToken: string, maintenanceRequestId: st
   return { workOrderId, quoteId: quote.id };
 }
 
-async function createCommitteeRequest(accessToken: string, maintenanceRequestId: string) {
+async function createCommitteeRequest(
+  accessToken: string,
+  maintenanceRequestId: string,
+  overrides: Record<string, unknown> = {},
+) {
   const res = await request(app)
     .post(`/api/v1/maintenance-requests/${maintenanceRequestId}/committee-approval-requests`)
     .set(authHeader(accessToken))
-    .send({ scopeDescription: 'Replace storm-damaged lobby roof membrane.' });
+    .send({ scopeDescription: 'Replace storm-damaged lobby roof membrane.', ...overrides });
   expect(res.status).toBe(201);
   return res.body.id as string;
+}
+
+/** Mirrors committee-approval.test.ts's own helper of the same name —
+ * inserts a QuoteComparisonSummary directly rather than driving a real AI
+ * call (already covered end-to-end by quote-comparison-ai.test.ts). */
+async function createComparisonSummary(
+  organisationId: string,
+  maintenanceRequestId: string,
+  quoteIds: string[],
+  generatedByUserId: string,
+) {
+  return testPrisma.quoteComparisonSummary.create({
+    data: {
+      organisationId,
+      maintenanceRequestId,
+      quoteIds,
+      aiGeneratedContent: {
+        scopeComparison: { materiallyComparable: true, summary: 'Comparable scopes.' },
+        perQuoteObservations: [],
+        crossQuoteDifferences: [],
+        suggestedClarificationQuestions: [],
+        summaryNarrative: 'Test comparison summary.',
+      },
+      deterministicFindings: [],
+      sourceQuoteSnapshot: [],
+      sourceExtractionSnapshot: [],
+      status: 'REVIEWED',
+      reviewedAt: new Date(),
+      reviewedByUserId: generatedByUserId,
+      generatedByUserId,
+      generatedAt: new Date(),
+    },
+  });
 }
 
 /** Extracts the raw token from the last invitation email sent to `email`,
@@ -213,8 +250,18 @@ describe('M3: external committee approval access (token + OTP)', () => {
     const verify = await request(app).post(`/api/v1/committee-approval/${token}/verify-otp`).send({ otp });
     expect(verify.status).toBe(201);
     expect(verify.body.verified).toBe(true);
+    const sessionToken = verify.body.sessionToken as string;
+    expect(sessionToken).toBeTruthy();
 
-    const details = await request(app).get(`/api/v1/committee-approval/${token}/details`);
+    // M5 final-acceptance §4 — otpVerifiedAt alone is no longer enough;
+    // the caller must also present the verification-session secret this
+    // browser was just issued.
+    const detailsWithoutSession = await request(app).get(`/api/v1/committee-approval/${token}/details`);
+    expect(detailsWithoutSession.status).toBe(401);
+
+    const details = await request(app)
+      .get(`/api/v1/committee-approval/${token}/details`)
+      .set('X-Committee-Verification-Session', sessionToken);
     expect(details.status).toBe(200);
     expect(details.body.scopeDescription).toBe('Replace storm-damaged lobby roof membrane.');
     expect(details.body.quotesSnapshot).toBeTruthy();
@@ -369,8 +416,11 @@ describe('M3: external committee approval access (token + OTP)', () => {
     const otp = otpFromLastEmailTo(member.email);
     const verify = await request(app).post(`/api/v1/committee-approval/${token}/verify-otp`).send({ otp });
     expect(verify.status).toBe(201);
+    const sessionToken = verify.body.sessionToken as string;
 
-    const detailsBeforeRevoke = await request(app).get(`/api/v1/committee-approval/${token}/details`);
+    const detailsBeforeRevoke = await request(app)
+      .get(`/api/v1/committee-approval/${token}/details`)
+      .set('X-Committee-Verification-Session', sessionToken);
     expect(detailsBeforeRevoke.status).toBe(200);
 
     // Revoke authority AFTER OTP verification but BEFORE the decision is
@@ -381,7 +431,9 @@ describe('M3: external committee approval access (token + OTP)', () => {
       .set(authHeader(owner.accessToken));
     expect(endRes.status).toBe(200);
 
-    const detailsAfterRevoke = await request(app).get(`/api/v1/committee-approval/${token}/details`);
+    const detailsAfterRevoke = await request(app)
+      .get(`/api/v1/committee-approval/${token}/details`)
+      .set('X-Committee-Verification-Session', sessionToken);
     expect(detailsAfterRevoke.status).toBe(404);
 
     const decideAfterRevoke = await request(app)
@@ -570,14 +622,196 @@ describe('M3: external committee approval access (token + OTP)', () => {
 
     await request(app).post(`/api/v1/committee-approval/${token}/request-otp`).expect(201);
     const otp = otpFromLastEmailTo(member.email);
-    await request(app).post(`/api/v1/committee-approval/${token}/verify-otp`).send({ otp }).expect(201);
+    const verify = await request(app).post(`/api/v1/committee-approval/${token}/verify-otp`).send({ otp });
+    expect(verify.status).toBe(201);
+    const sessionToken = verify.body.sessionToken as string;
 
-    const afterVerify = await request(app).get(`/api/v1/committee-approval/${token}/attachments/${inPackAttachmentId}`);
+    // The row-level otpVerifiedAt flag is now set, but a caller with no
+    // session token (or the wrong one) still must not get the document.
+    const withoutSession = await request(app).get(
+      `/api/v1/committee-approval/${token}/attachments/${inPackAttachmentId}`,
+    );
+    expect(withoutSession.status).toBe(401);
+    const wrongSession = await request(app)
+      .get(`/api/v1/committee-approval/${token}/attachments/${inPackAttachmentId}`)
+      .set('X-Committee-Verification-Session', 'a'.repeat(64));
+    expect(wrongSession.status).toBe(401);
+
+    const afterVerify = await request(app)
+      .get(`/api/v1/committee-approval/${token}/attachments/${inPackAttachmentId}`)
+      .set('X-Committee-Verification-Session', sessionToken);
     expect(afterVerify.status).toBe(200);
     expect(afterVerify.body.fileName).toBe('quotation.pdf');
     expect(afterVerify.body.url).toContain('download=1');
 
-    const outOfPack = await request(app).get(`/api/v1/committee-approval/${token}/attachments/${outOfPackAttachmentId}`);
+    const outOfPack = await request(app)
+      .get(`/api/v1/committee-approval/${token}/attachments/${outOfPackAttachmentId}`)
+      .set('X-Committee-Verification-Session', sessionToken);
     expect(outOfPack.status).toBe(404);
+  });
+
+  it('M5 final-acceptance §4 — a second, unverified browser holding the same raw invitation link cannot view the pack after the legitimate recipient has verified', async () => {
+    const owner = await registerTestUser(app);
+    const { propertyId, maintenanceRequestId } = await setupPropertyAndRequest(owner.accessToken);
+    await setCommitteeOrgPolicy(owner.accessToken, 1);
+    const contractorId = await createContractor(owner.accessToken);
+    await setUpGoverningQuote(owner.accessToken, maintenanceRequestId, contractorId, 50000);
+    const member = await addCommitteeMember(owner.accessToken, propertyId);
+    await createCommitteeRequest(owner.accessToken, maintenanceRequestId);
+    const token = tokenFromLastEmailTo(member.email);
+
+    // Browser 1 (the legitimate recipient) requests and verifies an OTP.
+    await request(app).post(`/api/v1/committee-approval/${token}/request-otp`).expect(201);
+    const otp = otpFromLastEmailTo(member.email);
+    const verify = await request(app).post(`/api/v1/committee-approval/${token}/verify-otp`).send({ otp });
+    expect(verify.status).toBe(201);
+
+    // The row-level flag is now set for everyone holding this token...
+    const previewSeenByEveryone = await request(app).get(`/api/v1/committee-approval/${token}`);
+    expect(previewSeenByEveryone.body.verified).toBe(true);
+
+    // ...but Browser 2, who never verified anything and has no session
+    // secret of its own, must still be refused the full pack — this is
+    // exactly the gap a durable, row-level otpVerifiedAt flag alone would
+    // leave open (see this file's other tests, which now all require the
+    // caller-specific session token in addition to that flag).
+    const secondBrowserDetails = await request(app).get(`/api/v1/committee-approval/${token}/details`);
+    expect(secondBrowserDetails.status).toBe(401);
+  });
+
+  it('M5 final-acceptance §4 — an expired verification session is refused even though otpVerifiedAt is still set', async () => {
+    const owner = await registerTestUser(app);
+    const { propertyId, maintenanceRequestId } = await setupPropertyAndRequest(owner.accessToken);
+    await setCommitteeOrgPolicy(owner.accessToken, 1);
+    const contractorId = await createContractor(owner.accessToken);
+    await setUpGoverningQuote(owner.accessToken, maintenanceRequestId, contractorId, 50000);
+    const member = await addCommitteeMember(owner.accessToken, propertyId);
+    await createCommitteeRequest(owner.accessToken, maintenanceRequestId);
+    const token = tokenFromLastEmailTo(member.email);
+
+    await request(app).post(`/api/v1/committee-approval/${token}/request-otp`).expect(201);
+    const otp = otpFromLastEmailTo(member.email);
+    const verify = await request(app).post(`/api/v1/committee-approval/${token}/verify-otp`).send({ otp });
+    expect(verify.status).toBe(201);
+    const sessionToken = verify.body.sessionToken as string;
+
+    // Still within the session window — works.
+    const stillValid = await request(app)
+      .get(`/api/v1/committee-approval/${token}/details`)
+      .set('X-Committee-Verification-Session', sessionToken);
+    expect(stillValid.status).toBe(200);
+
+    // Backdate the session's own expiry (independent of the OTP's, which
+    // is unaffected) to simulate the 30-minute verification window having
+    // elapsed — otpVerifiedAt itself is untouched.
+    const tokenRow = await testPrisma.committeeApprovalToken.findFirstOrThrow({
+      where: { propertyMembershipId: member.membershipId },
+    });
+    expect(tokenRow.otpVerifiedAt).not.toBeNull();
+    await testPrisma.committeeApprovalToken.update({
+      where: { id: tokenRow.id },
+      data: { verifiedSessionExpiresAt: new Date(Date.now() - 1000) },
+    });
+
+    const afterExpiry = await request(app)
+      .get(`/api/v1/committee-approval/${token}/details`)
+      .set('X-Committee-Verification-Session', sessionToken);
+    expect(afterExpiry.status).toBe(401);
+  });
+
+  it('M5 final-acceptance §4 — requesting a fresh OTP invalidates any outstanding verification session, mirroring the existing otpVerifiedAt reset', async () => {
+    const owner = await registerTestUser(app);
+    const { propertyId, maintenanceRequestId } = await setupPropertyAndRequest(owner.accessToken);
+    await setCommitteeOrgPolicy(owner.accessToken, 1);
+    const contractorId = await createContractor(owner.accessToken);
+    await setUpGoverningQuote(owner.accessToken, maintenanceRequestId, contractorId, 50000);
+    const member = await addCommitteeMember(owner.accessToken, propertyId);
+    await createCommitteeRequest(owner.accessToken, maintenanceRequestId);
+    const token = tokenFromLastEmailTo(member.email);
+
+    await request(app).post(`/api/v1/committee-approval/${token}/request-otp`).expect(201);
+    const firstOtp = otpFromLastEmailTo(member.email);
+    const firstVerify = await request(app).post(`/api/v1/committee-approval/${token}/verify-otp`).send({ otp: firstOtp });
+    const firstSessionToken = firstVerify.body.sessionToken as string;
+
+    const workedBeforeResend = await request(app)
+      .get(`/api/v1/committee-approval/${token}/details`)
+      .set('X-Committee-Verification-Session', firstSessionToken);
+    expect(workedBeforeResend.status).toBe(200);
+
+    // A new OTP request is a strong signal this is a fresh verification
+    // attempt — the old session must not survive it.
+    await request(app).post(`/api/v1/committee-approval/${token}/request-otp`).expect(201);
+
+    const oldSessionAfterResend = await request(app)
+      .get(`/api/v1/committee-approval/${token}/details`)
+      .set('X-Committee-Verification-Session', firstSessionToken);
+    expect(oldSessionAfterResend.status).toBe(401);
+
+    const secondOtp = otpFromLastEmailTo(member.email);
+    const secondVerify = await request(app).post(`/api/v1/committee-approval/${token}/verify-otp`).send({ otp: secondOtp });
+    const secondSessionToken = secondVerify.body.sessionToken as string;
+    expect(secondSessionToken).not.toBe(firstSessionToken);
+
+    const workedWithNewSession = await request(app)
+      .get(`/api/v1/committee-approval/${token}/details`)
+      .set('X-Committee-Verification-Session', secondSessionToken);
+    expect(workedWithNewSession.status).toBe(200);
+  });
+
+  it('M5 final-acceptance §4 — deciding mints a fresh verification session so the member can keep viewing the pack right after', async () => {
+    const owner = await registerTestUser(app);
+    const { propertyId, maintenanceRequestId } = await setupPropertyAndRequest(owner.accessToken);
+    await setCommitteeOrgPolicy(owner.accessToken, 2);
+    const contractorId = await createContractor(owner.accessToken);
+    const { quoteId } = await setUpGoverningQuote(owner.accessToken, maintenanceRequestId, contractorId, 50000);
+    const memberA = await addCommitteeMember(owner.accessToken, propertyId);
+    await addCommitteeMember(owner.accessToken, propertyId); // quorum=2 — stays PENDING after memberA decides
+    await createCommitteeRequest(owner.accessToken, maintenanceRequestId);
+    const tokenA = tokenFromLastEmailTo(memberA.email);
+
+    await request(app).post(`/api/v1/committee-approval/${tokenA}/request-otp`).expect(201);
+    const otp = otpFromLastEmailTo(memberA.email);
+
+    // Decide directly, without a prior verify-otp call — decide performs
+    // its own OTP check and must mint a session of its own on success.
+    const decide = await request(app)
+      .post(`/api/v1/committee-approval/${tokenA}/decide`)
+      .send({ otp, decisionType: 'APPROVE_QUOTE', approvedQuoteId: quoteId });
+    expect(decide.status).toBe(201);
+    const decisionSessionToken = decide.body.verification?.sessionToken as string | undefined;
+    expect(decisionSessionToken).toBeTruthy();
+
+    const detailsAfterDeciding = await request(app)
+      .get(`/api/v1/committee-approval/${tokenA}/details`)
+      .set('X-Committee-Verification-Session', decisionSessionToken as string);
+    expect(detailsAfterDeciding.status).toBe(200);
+  });
+
+  it('M5 final-acceptance §2 — a frozen AI comparison explicitly required for inclusion is visible to an external OTP-verified committee member', async () => {
+    const owner = await registerTestUser(app);
+    const { propertyId, maintenanceRequestId } = await setupPropertyAndRequest(owner.accessToken);
+    await setCommitteeOrgPolicy(owner.accessToken, 1);
+    const contractorId = await createContractor(owner.accessToken);
+    const { quoteId } = await setUpGoverningQuote(owner.accessToken, maintenanceRequestId, contractorId, 50000);
+    await createComparisonSummary(owner.organisationId, maintenanceRequestId, [quoteId], owner.userId);
+    const member = await addCommitteeMember(owner.accessToken, propertyId);
+
+    await createCommitteeRequest(owner.accessToken, maintenanceRequestId, { comparisonInclusion: 'REQUIRED' });
+    const token = tokenFromLastEmailTo(member.email);
+
+    await request(app).post(`/api/v1/committee-approval/${token}/request-otp`).expect(201);
+    const otp = otpFromLastEmailTo(member.email);
+    const verify = await request(app).post(`/api/v1/committee-approval/${token}/verify-otp`).send({ otp });
+    const sessionToken = verify.body.sessionToken as string;
+
+    const details = await request(app)
+      .get(`/api/v1/committee-approval/${token}/details`)
+      .set('X-Committee-Verification-Session', sessionToken);
+    expect(details.status).toBe(200);
+    expect(details.body.comparisonSummaryId).toBeTruthy();
+    expect(details.body.comparisonSummarySnapshot).toMatchObject({
+      content: { summaryNarrative: 'Test comparison summary.' },
+    });
   });
 });

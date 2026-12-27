@@ -5824,6 +5824,22 @@ model CommitteeApprovalToken {
   /// verified OTP can never be replayed even within its own expiry window.
   otpVerifiedAt  DateTime?
 
+  /// M5 final-acceptance §4 — a short-lived, per-browser verification
+  /// session, distinct from otpVerifiedAt. otpVerifiedAt is a durable,
+  /// row-level flag: once any browser verifies, every holder of the same
+  /// raw invitation link could otherwise view the full pack/documents with
+  /// no further check. verifiedSessionHash/verifiedSessionExpiresAt bind
+  /// verified access to the specific browser that completed verifyOtp/
+  /// decide — a fresh random secret is minted on each success, returned
+  /// once in the response body (never persisted client-side beyond
+  /// in-memory component state), and required (via a request header) by
+  /// getVerifiedPack/getVerifiedAttachment in addition to otpVerifiedAt. A
+  /// second browser holding only the raw link therefore still gets 401 and
+  /// must independently verify. requestOtp clears both, mirroring its
+  /// existing otpVerifiedAt reset.
+  verifiedSessionHash      String?
+  verifiedSessionExpiresAt DateTime?
+
   createdByUserId String
   createdAt       DateTime @default(now())
 

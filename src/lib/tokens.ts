@@ -147,3 +147,20 @@ export function generateCommitteeOtp(): string {
 export function hashCommitteeOtp(otp: string): string {
   return createHash('sha256').update(otp).digest('hex');
 }
+
+/**
+ * M5 final-acceptance §4 — a short-lived, per-browser verification-session
+ * secret, minted fresh on each successful verifyOtp/decide. Binds "this
+ * browser has verified" to the specific caller rather than to the shared,
+ * durable otpVerifiedAt row flag (which every holder of the same raw
+ * invitation link could otherwise ride on after someone else verifies).
+ * Same generate/hash shape as the committee approval token above —
+ * returned once in the response body, hashed at rest, never logged.
+ */
+export function generateCommitteeVerificationSessionToken(): string {
+  return randomBytes(32).toString('hex');
+}
+
+export function hashCommitteeVerificationSessionToken(token: string): string {
+  return createHash('sha256').update(token).digest('hex');
+}

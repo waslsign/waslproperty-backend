@@ -476,6 +476,7 @@ export class WorkOrdersService {
       if (workOrder.maintenanceRequest) {
         const committeeRequests = await this.prisma.committeeApprovalRequest.findMany({
           where: { maintenanceRequestId: workOrder.maintenanceRequest.id, status: { not: 'SUPERSEDED' } },
+          include: { submissionPack: { select: { selectedQuoteId: true, variationId: true } } },
         });
         for (const committeeRequest of committeeRequests) {
           const isExpired =
@@ -489,6 +490,39 @@ export class WorkOrdersService {
           }
           if (committeeRequest.status === 'REJECTED') {
             throw new ConflictError('Cannot release this work order: the committee rejected this request');
+          }
+        }
+
+        // M5 — security fix: the loop above only ever blocks on a request
+        // that actually EXISTS. If the governing quote's own frozen
+        // approvalPolicySnapshot says committee approval is required but no
+        // CommitteeApprovalRequest row was ever created for it at all (e.g.
+        // a workflow mode that never routes through committee submission),
+        // the loop is a silent no-op and release would otherwise proceed
+        // with no committee gate ever having been enforced. Scoped to
+        // `submissionPack.variationId === null` (the quote-subject lineage,
+        // never a variation's) and to THIS governing quote specifically —
+        // an APPROVED request belonging to a quote this one has since
+        // superseded via reviseQuote() must never count (that stale
+        // decision was for different commercial terms; see reviseQuote's
+        // own supersession of any PENDING request, which this complements
+        // for the case where the prior request had already resolved
+        // APPROVED before the revision).
+        const snapshot = governingQuote?.approvalPolicySnapshot as
+          | { committeeApprovalRequired?: boolean }
+          | null
+          | undefined;
+        if (governingQuote && snapshot?.committeeApprovalRequired) {
+          const approvedForCurrentQuote = committeeRequests.some(
+            (r) =>
+              r.status === 'APPROVED' &&
+              r.submissionPack.variationId === null &&
+              r.submissionPack.selectedQuoteId === governingQuote.id,
+          );
+          if (!approvedForCurrentQuote) {
+            throw new ConflictError(
+              'Cannot release this work order: committee approval is required for this quote but has not been granted',
+            );
           }
         }
       }

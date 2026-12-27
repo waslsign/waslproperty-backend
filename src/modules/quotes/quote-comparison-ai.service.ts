@@ -9,6 +9,7 @@ import { recordActivity } from '../activity/activity.js';
 import { assertWithinComparisonBudget } from './quote-comparison.budget.js';
 import { comparisonAiContract, type ComparisonOutput } from './quote-comparison.contract.js';
 import { buildQuoteComparisonFacts, type QuoteComparisonFactRow } from './quote-comparison-facts.js';
+import { redactSensitiveIdentifiers } from '../../lib/pii-redaction.js';
 
 /**
  * M5 §1/§2/§3 — the structured cross-quote comparison service. Reuses
@@ -25,11 +26,25 @@ export class ComparisonUnavailableError extends Error {}
 
 export interface DeterministicFinding {
   quoteId: string;
-  type: 'GST_ARITHMETIC_MISMATCH' | 'QUOTATION_EXPIRED';
+  type: 'GST_ARITHMETIC_MISMATCH' | 'QUOTATION_EXPIRED' | 'GST_CLARIFICATION_REQUIRED';
   description: string;
 }
 
-const GST_RATE = new Prisma.Decimal('0.10');
+/** M5 final-acceptance §3 — the jurisdiction signal this check is allowed
+ * to use, reusing the organisation's own existing, controlled
+ * `countryCode` field (src/lib/countries.ts) exactly the way
+ * organisation-features.ts already keys jurisdiction-gated behaviour off
+ * it — never a new tax-jurisdiction engine, never the free-text,
+ * unvalidated `Property.country` field, and never inferred from a
+ * contractor's ABN/businessNumber. `countryCode` unset (the default for
+ * every existing/unmigrated organisation, per organisation-features.ts)
+ * means "not confirmed Australian", not "assume Australian".
+ */
+export interface GstJurisdictionContext {
+  isConfirmedAustralianJurisdiction: boolean;
+}
+
+const AU_GST_RATE = new Prisma.Decimal('0.10');
 /** Rounding-only tolerance (one cent) for comparing a contractor's own
  * stated GST breakout against the standard 10% AU rate — never a
  * reconciliation tolerance band of the kind ADR-018 flags as a past bug
@@ -40,29 +55,64 @@ const GST_ROUNDING_TOLERANCE = new Prisma.Decimal('0.01');
 /**
  * GST-arithmetic and quotation-expiry findings only — the two concrete
  * deterministic checks the M5 checkpoint instructions name explicitly.
- * Both are derived purely from each quote's own stable fields, so they are
- * safe to persist (QuoteComparisonSummary.deterministicFindings' own doc
- * comment). A GST mismatch is reported as a potential discrepancy, never
- * as a confirmed error — a contractor may legitimately quote a mixed
- * supply, or simply not be GST-registered.
+ * Both are derived purely from each quote's own stable fields plus the
+ * organisation's own confirmed jurisdiction, so they are safe to persist
+ * (QuoteComparisonSummary.deterministicFindings' own doc comment).
+ *
+ * M5 final-acceptance §3 reworks this from an unconditional "always
+ * assume standard 10% AU GST" check (the previous version of this
+ * function) to one that accounts for:
+ *  - A quote that states $0 GST (`gstAmount` is exactly zero) is treated
+ *    as the contractor's own explicit statement that no GST applies to
+ *    this supply — a GST-free supply, or a contractor not registered for
+ *    GST (ADR-018 D6 records that, as of today, no WaslProp scheme is
+ *    confirmed GST-registered). This is never flagged as a discrepancy;
+ *    GST registration/liability is never inferred from a businessNumber/
+ *    ABN being present, per this milestone's explicit instruction.
+ *  - Mixed taxable/non-taxable supplies and non-standard rates are not
+ *    separately modelled (there is no per-line tax treatment anywhere in
+ *    the schema today — introducing one is explicitly out of scope here
+ *    and belongs to ADR-018 D6's own, separately-tracked TaxCode/TaxLine
+ *    proposal) — a non-zero GST that doesn't match the standard 10% rate
+ *    is still only ever reported as a potential discrepancy to review,
+ *    never a confirmed error.
+ *  - The standard 10% rate is only ever applied as an expectation when
+ *    `context.isConfirmedAustralianJurisdiction` is true. Otherwise (an
+ *    organisation with no confirmed jurisdiction, or a confirmed non-AU
+ *    one) a non-zero GST amount is reported as GST_CLARIFICATION_REQUIRED
+ *    instead — there is no basis to say what rate should apply, so this
+ *    never asserts a discrepancy against an assumed rate.
  */
 export function computeDeterministicFindings(
   quotes: QuoteComparisonFactRow[],
   now: Date,
+  context: GstJurisdictionContext,
 ): DeterministicFinding[] {
   const findings: DeterministicFinding[] = [];
 
   for (const quote of quotes) {
-    if (quote.amountExclGst && quote.gstAmount) {
+    if (quote.amountExclGst !== null && quote.gstAmount !== null) {
       const exclGst = new Prisma.Decimal(quote.amountExclGst);
       const gst = new Prisma.Decimal(quote.gstAmount);
-      const expectedGst = exclGst.times(GST_RATE);
-      if (gst.minus(expectedGst).abs().greaterThan(GST_ROUNDING_TOLERANCE)) {
+
+      if (gst.isZero()) {
+        // The contractor's own explicit statement that no GST applies —
+        // trust it, never flag it as a discrepancy against an assumed rate.
+      } else if (!context.isConfirmedAustralianJurisdiction) {
         findings.push({
           quoteId: quote.quoteId,
-          type: 'GST_ARITHMETIC_MISMATCH',
-          description: `Quoted GST of ${gst.toFixed(2)} does not match the standard 10% rate on the stated GST-exclusive amount (expected approximately ${expectedGst.toFixed(2)}) — this may reflect a mixed supply, a non-standard rate, or a data-entry difference; it is not a confirmed error.`,
+          type: 'GST_CLARIFICATION_REQUIRED',
+          description: `This quote states GST of ${gst.toFixed(2)}, but this organisation's jurisdiction is not confirmed as Australia, so the applicable GST/tax rate could not be determined automatically. Confirm the correct tax treatment for this quote manually.`,
         });
+      } else {
+        const expectedGst = exclGst.times(AU_GST_RATE);
+        if (gst.minus(expectedGst).abs().greaterThan(GST_ROUNDING_TOLERANCE)) {
+          findings.push({
+            quoteId: quote.quoteId,
+            type: 'GST_ARITHMETIC_MISMATCH',
+            description: `Quoted GST of ${gst.toFixed(2)} does not match the standard 10% rate on the stated GST-exclusive amount (expected approximately ${expectedGst.toFixed(2)}) — this may reflect a mixed taxable/non-taxable supply, a non-standard rate, or a data-entry difference; it is not a confirmed error.`,
+          });
+        }
       }
     }
 
@@ -124,7 +174,16 @@ async function callComparisonAi(
 
   const auditService = new AiAuditService(prisma);
   const systemPrompt = `${comparisonAiContract.promptHints}\n\n${comparisonAiContract.schemaInstruction}`;
-  const baseUserMessage = `Here are the structured facts for every quote on this maintenance request:\n${JSON.stringify(input.facts, null, 2)}`;
+  // M5 final-acceptance §5 — input.facts can carry a human-ACCEPTED raw
+  // ABN (acceptedExtractedFields) or free-text inclusions/exclusions/
+  // warrantyInfo that happens to contain one typed in by a contractor or
+  // manager. Redact the same way ai-interpreter.ts's buildUserMessage
+  // does for extraction — the provider must never see a real ABN/TFN/
+  // card number here either, only a labelled placeholder.
+  const { redacted: redactedFacts, found: redactedTypes } = redactSensitiveIdentifiers(
+    JSON.stringify(input.facts, null, 2),
+  );
+  const baseUserMessage = `Here are the structured facts for every quote on this maintenance request:\n${redactedFacts}`;
 
   let lastError = '';
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -168,6 +227,10 @@ async function callComparisonAi(
         inputTokens: usage?.inputTokens,
         outputTokens: usage?.outputTokens,
         errorCode: success ? undefined : errorCode,
+        // Never the redacted values themselves — only that this call's
+        // input had something redacted, and which kinds (mirrors
+        // ai-interpreter.ts's own guardrailEvent).
+        guardrailEvent: redactedTypes.length > 0 ? `PII_REDACTED:${redactedTypes.join(',')}` : undefined,
       });
     }
   }
@@ -248,6 +311,12 @@ export async function generateComparisonSummary(
     throw new ConflictError('There are no quotes on this maintenance request to compare yet');
   }
 
+  const organisation = await prisma.organisation.findUniqueOrThrow({
+    where: { id: organisationId },
+    select: { countryCode: true },
+  });
+  const gstContext: GstJurisdictionContext = { isConfirmedAustralianJurisdiction: organisation.countryCode === 'AU' };
+
   const { sourceQuoteSnapshot, sourceExtractionSnapshot } = await buildSourceSnapshots(prisma, quoteIds);
 
   const existing = await prisma.quoteComparisonSummary.findFirst({
@@ -272,7 +341,7 @@ export async function generateComparisonSummary(
 
   const inputFacts = await buildComparisonInputFacts(prisma, baseFacts.data.quotes);
   const aiOutput = await callComparisonAi(prisma, { organisationId, actorUserId, maintenanceRequestId, facts: inputFacts });
-  const deterministicFindings = computeDeterministicFindings(baseFacts.data.quotes, new Date());
+  const deterministicFindings = computeDeterministicFindings(baseFacts.data.quotes, new Date(), gstContext);
 
   const commonData = {
     quoteIds,

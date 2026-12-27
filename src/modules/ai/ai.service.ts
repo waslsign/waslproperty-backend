@@ -16,6 +16,24 @@ export interface AiAvailability {
 }
 
 /**
+ * M5 final-acceptance §5 — the same three-way kill-switch check
+ * (AiService.getAvailability) used for the conversational assistant,
+ * reused as a guard for any other AI-calling entry point (quote
+ * extraction, quote comparison generation). getAiProvider('ANALYSIS') is
+ * deliberately platform-only (see provider-factory.ts's own doc comment)
+ * — it never checks organisation.aiEnabled or the caller's ai.use
+ * capability, so a caller that only checks for a provider is not
+ * actually gated by the organisation's AI feature config at all. Call
+ * this before any such call, instead of duplicating the three checks.
+ */
+export async function assertAiAvailable(prisma: PrismaClient, auth: AuthContext): Promise<void> {
+  const availability = await new AiService(prisma).getAvailability(auth);
+  if (!availability.available) {
+    throw new ForbiddenError(`Wasl AI is not available (${availability.reason})`);
+  }
+}
+
+/**
  * The single entry point every channel adapter calls (WEB today; see the
  * M14 report for why WHATSAPP/MOBILE/API only ever add adapters, never
  * touch this class). Owns the kill-switch check (all three of: platform

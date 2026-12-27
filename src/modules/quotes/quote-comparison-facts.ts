@@ -1,4 +1,4 @@
-import type { MaintenanceCategory, PrismaClient } from '@prisma/client';
+import type { ContractorQuote, MaintenanceCategory, PrismaClient } from '@prisma/client';
 import { NotFoundError } from '../../errors/AppError.js';
 import { ContractorEligibilityService } from '../contractors/compliance/eligibility.service.js';
 import { MaintenanceService } from '../maintenance/maintenance.service.js';
@@ -114,6 +114,32 @@ async function getQuoteDocumentSummaries(prisma: PrismaClient, quoteIds: string[
   return byQuoteId;
 }
 
+/**
+ * M5 final-acceptance §6 — `POST /quotes/:id/revise` is reachable for an
+ * RFQ-round quote exactly as for a Direct Work one (quotes.routes.ts has
+ * no quoteRoundId restriction), but `QuoteRoundInvitation.quoteId` is a
+ * fixed 1:1 FK set once at invitation creation (see its own doc comment)
+ * and is never repointed by `reviseQuote` — only `WorkOrder.
+ * selectedQuoteId` is. Left unresolved, `invitation.quote` would forever
+ * show the superseded original after any revision, and the actual
+ * current quote would never appear in a comparison at all. Walk the
+ * revision chain (`ContractorQuote.previousQuoteId`, set up by
+ * `reviseQuote` itself) forward to the current, non-superseded quote
+ * before building facts.
+ */
+async function resolveCurrentQuote(
+  prisma: PrismaClient,
+  quote: ContractorQuote,
+): Promise<ContractorQuote> {
+  let current = quote;
+  while (current.status === 'SUPERSEDED') {
+    const next = await prisma.contractorQuote.findUnique({ where: { previousQuoteId: current.id } });
+    if (!next) break;
+    current = next;
+  }
+  return current;
+}
+
 /** M2 budget-impact readout — null when the request has no approved
  * budget line at all (never defaults to zero, matching
  * BudgetAvailabilityService's own "noApprovedBudget" shape). */
@@ -149,8 +175,25 @@ export async function buildQuoteComparisonFacts(
     });
     if (!maintenanceRequest) throw new NotFoundError('Maintenance request not found');
 
+    // M5 final-acceptance §6 — a Direct Work quote that has been revised
+    // (QuotesService.reviseQuote) is replaced by a brand-new
+    // ContractorQuote row; the old one is marked SUPERSEDED and kept only
+    // as an immutable historical record (its own doc comment). A
+    // "current" comparison must only ever compare what a manager is
+    // actually choosing between today — including a superseded row
+    // alongside its own replacement would show the same contractor twice,
+    // one of them with stale commercial terms, which is never a genuine
+    // second option. There is no historical-comparison caller today (see
+    // this function's own doc comment); if one is added later, it should
+    // pass an explicit flag here rather than this function silently
+    // deciding to fetch superseded rows on its own.
     const directQuotes = await prisma.contractorQuote.findMany({
-      where: { organisationId, quoteRoundId: null, workOrder: { maintenanceRequestId } },
+      where: {
+        organisationId,
+        quoteRoundId: null,
+        workOrder: { maintenanceRequestId },
+        status: { not: 'SUPERSEDED' },
+      },
       include: { contractor: true },
       orderBy: { createdAt: 'asc' },
     });
@@ -228,12 +271,18 @@ export async function buildQuoteComparisonFacts(
     },
   ];
 
-  const documentsByQuoteId = await getQuoteDocumentSummaries(prisma, round.invitations.map((inv) => inv.quote.id));
+  const invitationsWithCurrentQuote = await Promise.all(
+    round.invitations.map(async (inv) => ({ inv, quote: await resolveCurrentQuote(prisma, inv.quote) })),
+  );
+  const documentsByQuoteId = await getQuoteDocumentSummaries(
+    prisma,
+    invitationsWithCurrentQuote.map(({ quote }) => quote.id),
+  );
 
-  const quotes: QuoteComparisonFactRow[] = round.invitations.map((inv) => {
+  const quotes: QuoteComparisonFactRow[] = invitationsWithCurrentQuote.map(({ inv, quote }) => {
     resources.push({
       type: 'CONTRACTOR_QUOTE',
-      id: inv.quote.id,
+      id: quote.id,
       publicReference: null,
       reference: `Quote from ${inv.contractor.companyName ?? inv.contractor.name}`,
       label: inv.contractor.companyName ?? inv.contractor.name,
@@ -248,25 +297,25 @@ export async function buildQuoteComparisonFacts(
     return {
       contractorId: inv.contractor.id,
       contractorName: inv.contractor.companyName ?? inv.contractor.name,
-      quoteId: inv.quote.id,
+      quoteId: quote.id,
       invitationId: inv.id,
-      status: inv.quote.status,
-      source: inv.quote.source,
-      amount: inv.quote.amount ? inv.quote.amount.toString() : null,
-      currencyCode: inv.quote.currencyCode,
-      proposedStartAt: inv.quote.proposedStartAt,
-      estimatedDuration: inv.quote.estimatedDuration,
-      inclusions: inv.quote.inclusions,
-      exclusions: inv.quote.exclusions,
-      warrantyInfo: inv.quote.warrantyInfo,
-      submittedAt: inv.quote.submittedAt,
-      validUntil: inv.quote.validUntil,
-      amountExclGst: inv.quote.amountExclGst ? inv.quote.amountExclGst.toString() : null,
-      gstAmount: inv.quote.gstAmount ? inv.quote.gstAmount.toString() : null,
+      status: quote.status,
+      source: quote.source,
+      amount: quote.amount ? quote.amount.toString() : null,
+      currencyCode: quote.currencyCode,
+      proposedStartAt: quote.proposedStartAt,
+      estimatedDuration: quote.estimatedDuration,
+      inclusions: quote.inclusions,
+      exclusions: quote.exclusions,
+      warrantyInfo: quote.warrantyInfo,
+      submittedAt: quote.submittedAt,
+      validUntil: quote.validUntil,
+      amountExclGst: quote.amountExclGst ? quote.amountExclGst.toString() : null,
+      gstAmount: quote.gstAmount ? quote.gstAmount.toString() : null,
       eligible: inv.eligibility.eligible,
       blockingIssueReasons: inv.eligibility.blockingIssues.map((i) => i.reason),
       warningIssueReasons: inv.eligibility.warnings.map((i) => i.reason),
-      documents: documentsByQuoteId.get(inv.quote.id) ?? [],
+      documents: documentsByQuoteId.get(quote.id) ?? [],
     };
   });
 

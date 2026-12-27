@@ -31,6 +31,7 @@ vi.mock('../../src/modules/property-documents/providers/pdf-ocr-extraction.provi
 
 vi.mock('../../src/modules/ai/providers/provider-factory.js', () => ({
   getAiProvider: getAiProviderMock,
+  isAiPlatformAvailable: () => true,
 }));
 
 const { createApp } = await import('../../src/app.js');
@@ -186,7 +187,13 @@ describe('M5 — AI quotation extraction', () => {
     await testPrisma.$disconnect();
   });
 
-  async function setUpQuoteWithAttachment(accessToken: string) {
+  async function setUpQuoteWithAttachment(accessToken: string, { enableAi = true }: { enableAi?: boolean } = {}) {
+    // M5 final-acceptance §5 — extraction is now also gated server-side by
+    // the organisation's AI feature config (AiService.getAvailability),
+    // not just the route's own quotes.manage capability.
+    if (enableAi) {
+      await request(app).patch('/api/v1/organisations/me').set(authHeader(accessToken)).send({ aiEnabled: true });
+    }
     const { maintenanceRequestId } = await setupPropertyAndRequest(accessToken);
     const contractorId = await createContractor(accessToken);
     const round = await createRound(accessToken, maintenanceRequestId, [contractorId]);
@@ -195,6 +202,21 @@ describe('M5 — AI quotation extraction', () => {
     const attachment = await presignAndRegister(accessToken, quoteId);
     return { quoteId, attachmentId: attachment.id };
   }
+
+  it('M5 final-acceptance §5 — rejects an extraction request when the organisation has not enabled AI, even though the caller holds quotes.manage', async () => {
+    const owner = await registerTestUser(app);
+    const { quoteId, attachmentId } = await setUpQuoteWithAttachment(owner.accessToken, { enableAi: false });
+
+    const res = await request(app)
+      .post(`/api/v1/quote-rounds/quotes/${quoteId}/attachments/${attachmentId}/extraction`)
+      .set(authHeader(owner.accessToken));
+    expect(res.status).toBe(403);
+
+    const extraction = await testPrisma.contractorQuoteExtraction.findUnique({
+      where: { contractorQuoteAttachmentId: attachmentId },
+    });
+    expect(extraction).toBeNull();
+  });
 
   it('requests extraction, runs the job, and persists AI-interpreted fields as COMPLETED', async () => {
     const owner = await registerTestUser(app);
@@ -325,6 +347,7 @@ describe('M5 — AI quotation extraction', () => {
 
   it('promotes only explicitly accepted fields onto a new quote revision, and invalidates a pending committee approval', async () => {
     const owner = await registerTestUser(app);
+    await request(app).patch('/api/v1/organisations/me').set(authHeader(owner.accessToken)).send({ aiEnabled: true });
     const { propertyId, maintenanceRequestId } = await setupPropertyAndRequest(owner.accessToken);
     await request(app)
       .put('/api/v1/organisations/me/approval-policy')
@@ -389,6 +412,63 @@ describe('M5 — AI quotation extraction', () => {
 
     const originalRequest = await testPrisma.committeeApprovalRequest.findUniqueOrThrow({ where: { id: originalRequestId } });
     expect(originalRequest.status).toBe('SUPERSEDED');
+  });
+
+  it('M5 final-acceptance — promoting extracted fields onto a new quote revision resolves and stamps a fresh Approval & Acceptance requirement (regression test D)', async () => {
+    const owner = await registerTestUser(app);
+    await request(app).patch('/api/v1/organisations/me').set(authHeader(owner.accessToken)).send({ aiEnabled: true });
+    const { maintenanceRequestId } = await setupPropertyAndRequest(owner.accessToken);
+    await request(app)
+      .put('/api/v1/organisations/me/approval-policy')
+      .set(authHeader(owner.accessToken))
+      .send({
+        currencyCode: 'AUD',
+        enabled: true,
+        rules: [{ maxAmount: null, workflowMode: 'APPROVAL_ONLY', requiresCommittee: true, requiredApprovalCount: 1 }],
+      });
+    const contractorId = await createContractor(owner.accessToken);
+    const round = await createRound(owner.accessToken, maintenanceRequestId, [contractorId]);
+    const quoteId = round.invitations[0].quoteId;
+    await request(app).patch(`/api/v1/quotes/${quoteId}/submit`).set(authHeader(owner.accessToken)).send({ amount: 100 });
+    const awardRes = await request(app)
+      .post(`/api/v1/quote-rounds/${round.id}/award`)
+      .set(authHeader(owner.accessToken))
+      .send({ quoteId });
+    expect(awardRes.status).toBe(200);
+
+    const attachment = await presignAndRegister(owner.accessToken, quoteId);
+    const extraction = await requestAndRunExtraction(owner.accessToken, quoteId, attachment.id);
+    const list = await request(app)
+      .get(`/api/v1/quote-rounds/quotes/${quoteId}/extractions/${extraction.id}`)
+      .set(authHeader(owner.accessToken));
+    const totalAmountField = list.body.fields.find((f: { fieldPath: string }) => f.fieldPath === 'totalAmount');
+    await request(app)
+      .post(`/api/v1/quote-rounds/quotes/${quoteId}/extractions/${extraction.id}/fields/${totalAmountField.id}/accept`)
+      .set(authHeader(owner.accessToken));
+
+    const promote = await request(app)
+      .post(`/api/v1/quote-rounds/quotes/${quoteId}/extractions/${extraction.id}/promote`)
+      .set(authHeader(owner.accessToken));
+    expect(promote.status).toBe(200);
+    expect(promote.body.promoted).toBe(true);
+
+    const revisedQuote = await testPrisma.contractorQuote.findUniqueOrThrow({ where: { id: promote.body.quote.id as string } });
+    expect(revisedQuote.requiredWorkflowMode).toBe('APPROVAL_ONLY');
+    const snapshot = revisedQuote.approvalPolicySnapshot as { committeeApprovalRequired?: boolean } | null;
+    expect(snapshot).not.toBeNull();
+    expect(snapshot?.committeeApprovalRequired).toBe(true);
+
+    // The revision must enforce the SAME committee gate server-side: a
+    // manager confirming APPROVAL_ONLY and then attempting a direct
+    // single-actor approve must still be rejected.
+    await request(app)
+      .patch(`/api/v1/quotes/${revisedQuote.id}/workflow-mode`)
+      .set(authHeader(owner.accessToken))
+      .send({ workflowMode: 'APPROVAL_ONLY' });
+    const directApprove = await request(app)
+      .post(`/api/v1/quotes/${revisedQuote.id}/approve`)
+      .set(authHeader(owner.accessToken));
+    expect(directApprove.status).toBe(409);
   });
 
   it("marks the replaced attachment's extraction SUPERSEDED, leaving the new attachment with none", async () => {
