@@ -224,6 +224,18 @@ function sameQuoteIdSet(a: string[], b: string[]): boolean {
   return a.every((id) => setB.has(id));
 }
 
+/** Read-only — the current (latest non-superseded) comparison summary for
+ * a maintenance request, or `null` if none has ever been generated. Never
+ * triggers generation itself (M5's own "never auto-reprocess on page
+ * refresh" rule) — the frontend calls generateComparisonSummary as an
+ * explicit, separate manager action. */
+export async function getComparisonSummary(prisma: PrismaClient, organisationId: string, maintenanceRequestId: string) {
+  return prisma.quoteComparisonSummary.findFirst({
+    where: { organisationId, maintenanceRequestId, supersededByComparisonId: null },
+    orderBy: { createdAt: 'desc' },
+  });
+}
+
 export async function generateComparisonSummary(
   prisma: PrismaClient,
   organisationId: string,
@@ -321,11 +333,12 @@ export async function updateComparisonSummary(
   prisma: PrismaClient,
   organisationId: string,
   actorUserId: string,
+  maintenanceRequestId: string,
   comparisonSummaryId: string,
   editedContent: unknown,
 ) {
   const summary = await prisma.quoteComparisonSummary.findFirst({
-    where: { id: comparisonSummaryId, organisationId },
+    where: { id: comparisonSummaryId, organisationId, maintenanceRequestId },
   });
   if (!summary) throw new NotFoundError('Comparison summary not found');
   if (summary.status === 'FINALISED') {
@@ -360,10 +373,11 @@ export async function markReviewed(
   prisma: PrismaClient,
   organisationId: string,
   actorUserId: string,
+  maintenanceRequestId: string,
   comparisonSummaryId: string,
 ) {
   const summary = await prisma.quoteComparisonSummary.findFirst({
-    where: { id: comparisonSummaryId, organisationId },
+    where: { id: comparisonSummaryId, organisationId, maintenanceRequestId },
   });
   if (!summary) throw new NotFoundError('Comparison summary not found');
   if (summary.status === 'STALE') {

@@ -755,6 +755,122 @@ registry.registerPath({
   },
 });
 
+// --- M5 §1/§2/§6 — structured quote comparison ---
+
+const comparisonSummarySchema = registry.register(
+  'QuoteComparisonSummary',
+  z.object({
+    id: z.string(),
+    maintenanceRequestId: z.string(),
+    quoteIds: z.array(z.string()),
+    aiGeneratedContent: z.unknown(),
+    editedContent: z.unknown().nullable(),
+    editedByUserId: z.string().nullable(),
+    editedAt: z.string().datetime().nullable(),
+    deterministicFindings: z.unknown(),
+    status: z.enum(['DRAFT', 'REVIEWED', 'STALE', 'FINALISED']),
+    staleAt: z.string().datetime().nullable(),
+    reviewedAt: z.string().datetime().nullable(),
+    reviewedByUserId: z.string().nullable(),
+    supersededByComparisonId: z.string().nullable(),
+    generatedByUserId: z.string(),
+    generatedAt: z.string().datetime(),
+    createdAt: z.string().datetime(),
+    updatedAt: z.string().datetime(),
+  }),
+);
+
+const comparisonMaintenanceRequestIdParam = registry.register(
+  'QuoteComparisonMaintenanceRequestIdParam',
+  z.object({ id: z.string() }),
+);
+const comparisonSummaryIdParam = registry.register(
+  'QuoteComparisonSummaryIdParam',
+  z.object({ id: z.string(), summaryId: z.string() }),
+);
+const updateComparisonSummaryBodySchema = registry.register(
+  'UpdateQuoteComparisonSummaryInput',
+  z.object({ content: z.record(z.unknown()) }),
+);
+
+registry.registerPath({
+  method: 'get',
+  path: '/maintenance-requests/{id}/comparison-summary',
+  operationId: 'getQuoteComparisonSummary',
+  tags: [TAG],
+  summary: 'Reads the current (latest non-superseded) AI comparison summary for this request, if any.',
+  description:
+    'Requires `quotes.view`. Never triggers generation — returns `null` if none has ever been generated. M5’s own "never auto-reprocess on page refresh" rule applies here too: a manager must explicitly POST to the same path to generate or regenerate one.',
+  security: SECURITY_CUSTOMER,
+  request: { params: comparisonMaintenanceRequestIdParam },
+  responses: {
+    200: jsonContent(comparisonSummarySchema.nullable(), 'The current comparison summary, or null.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/maintenance-requests/{id}/comparison-summary',
+  operationId: 'generateQuoteComparisonSummary',
+  tags: [TAG],
+  summary: 'Generates (or regenerates) the structured AI comparison summary for this request’s quotes.',
+  description:
+    'Requires `quotes.manage`. Skips the AI call entirely and returns the existing summary unchanged when nothing relevant (quotes, their documents, or extraction state) has changed since it was last generated. A summary already used in a committee submission (FINALISED) is never mutated in place — regenerating creates a fresh row and marks the old one superseded instead. Fails with 409 if there are no quotes on this request yet.',
+  security: SECURITY_CUSTOMER,
+  request: { params: comparisonMaintenanceRequestIdParam },
+  responses: {
+    201: jsonContent(comparisonSummarySchema, 'The generated (or unchanged, reused) comparison summary.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+  },
+});
+
+registry.registerPath({
+  method: 'patch',
+  path: '/maintenance-requests/{id}/comparison-summary/{summaryId}',
+  operationId: 'updateQuoteComparisonSummary',
+  tags: [TAG],
+  summary: 'Records a manager’s edited copy of the comparison summary content.',
+  description:
+    'Requires `quotes.manage`. The original AI-generated content is never overwritten — this sets `editedContent` alongside it. Rejected (409) once the summary has been FINALISED into a committee submission.',
+  security: SECURITY_CUSTOMER,
+  request: {
+    params: comparisonSummaryIdParam,
+    body: { content: { 'application/json': { schema: updateComparisonSummaryBodySchema } } },
+  },
+  responses: {
+    200: jsonContent(comparisonSummarySchema, 'Updated.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/maintenance-requests/{id}/comparison-summary/{summaryId}/review',
+  operationId: 'reviewQuoteComparisonSummary',
+  tags: [TAG],
+  summary: 'Marks a comparison summary as manager-reviewed.',
+  description:
+    'Requires `quotes.manage`. Rejected (409) if the summary is STALE (must be regenerated first) or already FINALISED.',
+  security: SECURITY_CUSTOMER,
+  request: { params: comparisonSummaryIdParam },
+  responses: {
+    200: jsonContent(comparisonSummarySchema, 'Reviewed.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+  },
+});
+
 // --- Public (token-based) RFQ contractor response ---
 
 registry.registerPath({

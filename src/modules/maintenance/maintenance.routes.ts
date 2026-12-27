@@ -14,6 +14,12 @@ import {
   registerMaintenanceAttachments,
 } from './attachments.controller.js';
 import {
+  generateQuoteComparisonSummary,
+  getQuoteComparisonSummary,
+  reviewQuoteComparisonSummary,
+  updateQuoteComparisonSummary,
+} from '../quotes/quote-comparison.controller.js';
+import {
   allocateMaintenanceRequestFinancials,
   assignMaintenanceRequest,
   createMaintenanceRequest,
@@ -113,4 +119,36 @@ maintenanceRouter.get(
   '/:id/attachments',
   resolveMaintenanceRequestReference('id'),
   asyncHandler(listMaintenanceAttachments),
+);
+
+// M5 §1/§2/§6 — structured quote comparison. quotes.view/quotes.manage
+// (never maintenance.view/maintenance.manage), matching
+// get_quote_comparison_facts' own requiredCapability and M2's own
+// financials.*-vs-maintenance.* precedent: viewing/generating a
+// comparison of commercial quote terms is a quotes capability, not a
+// maintenance-request capability, even though it is scoped by
+// maintenanceRequestId in the URL.
+maintenanceRouter.get(
+  '/:id/comparison-summary',
+  resolveMaintenanceRequestReference('id'),
+  requireCapability('quotes.view', fromMaintenanceRequestParam('id')),
+  asyncHandler(getQuoteComparisonSummary),
+);
+maintenanceRouter.post(
+  '/:id/comparison-summary',
+  resolveMaintenanceRequestReference('id'),
+  requireCapability('quotes.manage', fromMaintenanceRequestParam('id')),
+  asyncHandler(generateQuoteComparisonSummary),
+);
+maintenanceRouter.patch(
+  '/:id/comparison-summary/:summaryId',
+  resolveMaintenanceRequestReference('id'),
+  requireCapability('quotes.manage', fromMaintenanceRequestParam('id')),
+  asyncHandler(updateQuoteComparisonSummary),
+);
+maintenanceRouter.post(
+  '/:id/comparison-summary/:summaryId/review',
+  resolveMaintenanceRequestReference('id'),
+  requireCapability('quotes.manage', fromMaintenanceRequestParam('id')),
+  asyncHandler(reviewQuoteComparisonSummary),
 );

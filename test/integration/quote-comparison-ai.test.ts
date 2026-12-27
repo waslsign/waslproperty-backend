@@ -178,12 +178,12 @@ describe('M5 — structured quote comparison AI service', () => {
     chatMock.mockResolvedValueOnce(comparisonAiMessage());
     const summary = await generateComparisonSummary(testPrisma, owner.organisationId, owner.userId, maintenanceRequestId);
 
-    const edited = await updateComparisonSummary(testPrisma, owner.organisationId, owner.userId, summary.id, {
+    const edited = await updateComparisonSummary(testPrisma, owner.organisationId, owner.userId, maintenanceRequestId, summary.id, {
       summaryNarrative: 'Manager-edited narrative.',
     });
     expect(edited.editedContent).toEqual({ summaryNarrative: 'Manager-edited narrative.' });
 
-    const reviewed = await markReviewed(testPrisma, owner.organisationId, owner.userId, summary.id);
+    const reviewed = await markReviewed(testPrisma, owner.organisationId, owner.userId, maintenanceRequestId, summary.id);
     expect(reviewed.status).toBe('REVIEWED');
 
     // A material revision marks every DRAFT/REVIEWED comparison on this
@@ -197,7 +197,7 @@ describe('M5 — structured quote comparison AI service', () => {
     const stale = await testPrisma.quoteComparisonSummary.findUniqueOrThrow({ where: { id: summary.id } });
     expect(stale.status).toBe('STALE');
 
-    await expect(markReviewed(testPrisma, owner.organisationId, owner.userId, summary.id)).rejects.toThrow(ConflictError);
+    await expect(markReviewed(testPrisma, owner.organisationId, owner.userId, maintenanceRequestId, summary.id)).rejects.toThrow(ConflictError);
     await expect(freezeComparisonForSubmissionPack(testPrisma, owner.organisationId, maintenanceRequestId)).rejects.toThrow(
       ConflictError,
     );
@@ -212,7 +212,7 @@ describe('M5 — structured quote comparison AI service', () => {
       ConflictError,
     );
 
-    await markReviewed(testPrisma, owner.organisationId, owner.userId, summary.id);
+    await markReviewed(testPrisma, owner.organisationId, owner.userId, maintenanceRequestId, summary.id);
     const frozen = await freezeComparisonForSubmissionPack(testPrisma, owner.organisationId, maintenanceRequestId);
     expect(frozen?.comparisonSummaryId).toBe(summary.id);
     expect(frozen?.snapshot.status).toBe('FINALISED');
@@ -249,5 +249,82 @@ describe('M5 — structured quote comparison AI service', () => {
     const { owner, maintenanceRequestId } = await setupScenario();
     const frozen = await freezeComparisonForSubmissionPack(testPrisma, owner.organisationId, maintenanceRequestId);
     expect(frozen).toBeNull();
+  });
+});
+
+describe('M5 §6 — comparison summary REST routes', () => {
+  it('generates, fetches, edits, and reviews a comparison summary through the HTTP API', async () => {
+    const { owner, maintenanceRequestId } = await setupScenario();
+    chatMock.mockResolvedValueOnce(comparisonAiMessage());
+
+    const missing = await request(app)
+      .get(`/api/v1/maintenance-requests/${maintenanceRequestId}/comparison-summary`)
+      .set(authHeader(owner.accessToken));
+    expect(missing.status).toBe(200);
+    expect(missing.body).toBeNull();
+
+    const generated = await request(app)
+      .post(`/api/v1/maintenance-requests/${maintenanceRequestId}/comparison-summary`)
+      .set(authHeader(owner.accessToken));
+    expect(generated.status).toBe(201);
+    expect(generated.body.status).toBe('DRAFT');
+    const summaryId = generated.body.id as string;
+
+    const fetched = await request(app)
+      .get(`/api/v1/maintenance-requests/${maintenanceRequestId}/comparison-summary`)
+      .set(authHeader(owner.accessToken));
+    expect(fetched.body.id).toBe(summaryId);
+
+    const edited = await request(app)
+      .patch(`/api/v1/maintenance-requests/${maintenanceRequestId}/comparison-summary/${summaryId}`)
+      .set(authHeader(owner.accessToken))
+      .send({ content: { summaryNarrative: 'Edited via the API.' } });
+    expect(edited.status).toBe(200);
+    expect(edited.body.editedContent).toEqual({ summaryNarrative: 'Edited via the API.' });
+
+    const reviewed = await request(app)
+      .post(`/api/v1/maintenance-requests/${maintenanceRequestId}/comparison-summary/${summaryId}/review`)
+      .set(authHeader(owner.accessToken));
+    expect(reviewed.status).toBe(200);
+    expect(reviewed.body.status).toBe('REVIEWED');
+  });
+
+  it('rejects editing a comparison summary through a different maintenance request’s URL', async () => {
+    const scenarioA = await setupScenario();
+    chatMock.mockResolvedValueOnce(comparisonAiMessage());
+    const generated = await request(app)
+      .post(`/api/v1/maintenance-requests/${scenarioA.maintenanceRequestId}/comparison-summary`)
+      .set(authHeader(scenarioA.owner.accessToken));
+    const summaryId = generated.body.id as string;
+
+    const otherRequestRes = await request(app)
+      .post('/api/v1/maintenance-requests')
+      .set(authHeader(scenarioA.owner.accessToken))
+      .send({
+        title: 'Unrelated request',
+        description: 'A different maintenance request in the same organisation.',
+        category: 'OTHER',
+        priority: 'LOW',
+        propertyId: (
+          await request(app)
+            .post('/api/v1/properties')
+            .set(authHeader(scenarioA.owner.accessToken))
+            .send({
+              name: 'Another Property',
+              addressLine1: '2 Marina Blvd',
+              city: 'Dubai',
+              country: 'UAE',
+              propertyType: 'MIXED_USE',
+              code: `OTHER-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+            })
+        ).body.id,
+      });
+    const otherMaintenanceRequestId = otherRequestRes.body.id as string;
+
+    const crossRequestEdit = await request(app)
+      .patch(`/api/v1/maintenance-requests/${otherMaintenanceRequestId}/comparison-summary/${summaryId}`)
+      .set(authHeader(scenarioA.owner.accessToken))
+      .send({ content: { summaryNarrative: 'Should not apply.' } });
+    expect(crossRequestEdit.status).toBe(404);
   });
 });
