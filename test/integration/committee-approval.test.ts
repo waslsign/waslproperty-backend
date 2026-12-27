@@ -306,6 +306,64 @@ describe('M3: committee approval requests and decisions', () => {
     expect(maintenanceRequest.rejectionReason).toBe('Committee decision: JOB_REJECTED');
   });
 
+  it('M4 — resolves REJECT_ALL_QUOTES once quorum is met, cancelling the RFQ round itself', async () => {
+    const owner = await registerTestUser(app);
+    const { propertyId, maintenanceRequestId } = await setupPropertyAndRequest(owner.accessToken);
+    await setCommitteeOrgPolicy(owner.accessToken, 1);
+    const contractorId = await createContractor(owner.accessToken);
+    const round = await createRound(owner.accessToken, maintenanceRequestId, [contractorId]);
+    const invitation = round.invitations[0];
+    await submitQuoteManually(owner.accessToken, invitation.quoteId, 50000);
+
+    const awardRes = await request(app)
+      .post(`/api/v1/quote-rounds/${round.id}/award`)
+      .set(authHeader(owner.accessToken))
+      .send({ quoteId: invitation.quoteId });
+    expect(awardRes.status).toBe(200);
+    const quoteId = invitation.quoteId;
+
+    const quoteCheck = await testPrisma.contractorQuote.findUniqueOrThrow({ where: { id: quoteId } });
+    await request(app)
+      .patch(`/api/v1/quotes/${quoteId}/workflow-mode`)
+      .set(authHeader(owner.accessToken))
+      .send({ workflowMode: quoteCheck.workflowMode })
+      .expect(200);
+
+    const member = await addCommitteeMember(owner.accessToken, propertyId);
+    const createRes = await request(app)
+      .post(`/api/v1/maintenance-requests/${maintenanceRequestId}/committee-approval-requests`)
+      .set(authHeader(owner.accessToken))
+      .send({ scopeDescription: 'Replace storm-damaged lobby roof membrane.' });
+    expect(createRes.status).toBe(201);
+    const committeeRequestId = createRes.body.id as string;
+
+    const token = residentAccessToken(member.userId, owner.organisationId, member.contactId);
+    const decisionRes = await request(app)
+      .post(`/api/v1/committee/approval-requests/${committeeRequestId}/decide`)
+      .set(authHeader(token))
+      .send({ decisionType: 'REJECT_ALL_QUOTES' });
+    expect(decisionRes.status).toBe(201);
+    expect(decisionRes.body.resolved).toMatchObject({ status: 'REJECTED', outcome: 'ALL_QUOTES_REJECTED' });
+
+    // M4 — ALL_QUOTES_REJECTED dispatches to
+    // QuoteRoundsService.cancelViaCommitteeDecision, which only ever finds
+    // a round whose status is still DRAFT/OPEN for this maintenance
+    // request. By the time a committee approval request can exist at all
+    // (createRequest requires a governing quote with a commercial amount
+    // — see committee-approval-request.service.ts), the RFQ award path has
+    // already moved the round to AWARDED (QuoteRoundsService.award sets
+    // this unconditionally at award time, before any committee review of
+    // the awarded quote begins) — so this is the only reachable real-world
+    // scenario for an RFQ-sourced committee pack, not a contrived edge
+    // case.
+    const roundAfter = await testPrisma.quoteRound.findUniqueOrThrow({ where: { id: round.id } });
+    const quoteAfter = await testPrisma.contractorQuote.findUniqueOrThrow({ where: { id: quoteId } });
+    expect({ roundStatus: roundAfter.status, quoteStatus: quoteAfter.status }).toMatchObject({
+      roundStatus: 'CANCELLED',
+      quoteStatus: 'REJECTED',
+    });
+  });
+
   it('wires committee approval into the RFQ award path (chokepoint #2) exactly like Direct Work', async () => {
     const owner = await registerTestUser(app);
     const { propertyId, maintenanceRequestId } = await setupPropertyAndRequest(owner.accessToken);

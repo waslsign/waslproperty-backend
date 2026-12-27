@@ -401,21 +401,38 @@ export class QuoteRoundsService {
   /** Shared by the manager-initiated cancel() below and
    * cancelViaCommitteeDecision (M4, called exclusively by
    * CommitteeDecisionService once ALL_QUOTES_REJECTED resolves) — same
-   * guard, same cascade, actorUserId null for the committee path mirrors
-   * every other *ViaCommitteeDecision method's own null-actor convention.
-   * Cascades every still-live quote in the round to REJECTED (M4 client
+   * cascade, actorUserId null for the committee path mirrors every other
+   * *ViaCommitteeDecision method's own null-actor convention. Cascades
+   * every still-live quote in the round to REJECTED (M4 client
    * requirement: "record the rejection outcome," never leave a dangling
    * REQUESTED/SUBMITTED/UNDER_REVIEW quote once the round itself is
    * cancelled) while preserving every row and its history — no quote or
-   * response is ever deleted. */
+   * response is ever deleted.
+   *
+   * `blockedStatuses` differs per caller: a manager cancelling their own
+   * round (cancel()) can never touch an already-AWARDED one — that round
+   * already produced a work order through a decision the manager made
+   * deliberately, and this generic action isn't the path to undo it.
+   * cancelViaCommitteeDecision, however, is reached only once a committee
+   * approval request already exists for the round's awarded quote — and
+   * CommitteeApprovalRequestService.createRequest requires a governing
+   * quote with a commercial amount, which for an RFQ round is only ever
+   * true *after* award() has already moved it to AWARDED. So AWARDED is
+   * the only status this method is ever actually invoked against in
+   * practice; blocking it here would make REJECT_ALL_QUOTES a silent
+   * no-op for every real committee-reviewed RFQ quote (caught by a live
+   * integration test — see committee-approval.test.ts's "M4 — resolves
+   * REJECT_ALL_QUOTES..." test, which failed against the original
+   * DRAFT/OPEN-only guard). */
   private async cancelInternal(
     organisationId: string,
     actorUserId: string | null,
     quoteRoundId: string,
-    reason?: string,
+    reason: string | undefined,
+    blockedStatuses: Array<'AWARDED' | 'CANCELLED'>,
   ) {
     const round = await this.getOwnedRound(organisationId, quoteRoundId);
-    if (round.status === 'AWARDED' || round.status === 'CANCELLED') {
+    if (blockedStatuses.includes(round.status as 'AWARDED' | 'CANCELLED')) {
       throw new ConflictError(
         `Cannot cancel a round that is already ${round.status.toLowerCase()}`,
       );
@@ -450,15 +467,21 @@ export class QuoteRoundsService {
   }
 
   async cancel(organisationId: string, actorUserId: string, quoteRoundId: string, reason?: string) {
-    return this.cancelInternal(organisationId, actorUserId, quoteRoundId, reason);
+    return this.cancelInternal(organisationId, actorUserId, quoteRoundId, reason, [
+      'AWARDED',
+      'CANCELLED',
+    ]);
   }
 
   /**
    * The rejection counterpart wired into CommitteeDecisionService's
    * ALL_QUOTES_REJECTED dispatch (M4 §8/design doc §3) — resolves to
-   * whichever round is currently active (DRAFT/OPEN) for this maintenance
-   * request, since the committee decision is recorded against the
-   * maintenance request's committee history, not a specific round id.
+   * whichever round is currently active (DRAFT/OPEN/AWARDED) for this
+   * maintenance request, since the committee decision is recorded against
+   * the maintenance request's committee history, not a specific round id.
+   * Unlike the manager-facing cancel(), AWARDED is not blocked here — see
+   * cancelInternal's own doc comment for why that status is in fact the
+   * only one this path is ever reached against in real use.
    */
   async cancelViaCommitteeDecision(
     organisationId: string,
@@ -466,7 +489,7 @@ export class QuoteRoundsService {
     reason: string,
   ) {
     const round = await this.prisma.quoteRound.findFirst({
-      where: { organisationId, maintenanceRequestId, status: { in: ['DRAFT', 'OPEN'] } },
+      where: { organisationId, maintenanceRequestId, status: { in: ['DRAFT', 'OPEN', 'AWARDED'] } },
     });
     if (!round) {
       // Should not happen — a REJECT_ALL_QUOTES decision only ever exists
@@ -476,7 +499,7 @@ export class QuoteRoundsService {
       // no governing quote" no-op precedent).
       return null;
     }
-    return this.cancelInternal(organisationId, null, round.id, reason);
+    return this.cancelInternal(organisationId, null, round.id, reason, ['CANCELLED']);
   }
 
   /**
