@@ -213,6 +213,15 @@ describe('M5 — AI quotation extraction', () => {
 
     const activity = await testPrisma.activityEvent.findMany({ where: { eventType: 'QUOTE_EXTRACTION_COMPLETED' } });
     expect(activity).toHaveLength(1);
+
+    // M5 §6 — the attachments list carries extraction id/status (never
+    // field values) so the frontend can show per-document extraction
+    // state without a second lookup.
+    const list = await request(app)
+      .get(`/api/v1/quote-rounds/quotes/${quoteId}/attachments`)
+      .set(authHeader(owner.accessToken));
+    expect(list.body[0].extractionId).toBe(extraction.id);
+    expect(list.body[0].extractionStatus).toBe('COMPLETED');
   });
 
   it('never sends a raw ABN to the AI provider, but still captures it deterministically from the raw page text', async () => {

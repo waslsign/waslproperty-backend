@@ -1129,6 +1129,11 @@ export class QuoteRoundsService {
     if (!quote) throw new NotFoundError('Quote not found');
     const attachments = await this.prisma.contractorQuoteAttachment.findMany({
       where: { contractorQuoteId: quoteId, status: 'ACTIVE' },
+      // M5 §6 — extraction id/status only, never extracted field VALUES
+      // (an AI-interpreted/not-yet-human-confirmed figure has no place in
+      // a list response) — the frontend uses this to show "Analyse" vs.
+      // the current extraction's lifecycle state per document.
+      include: { extraction: { select: { id: true, status: true } } },
       orderBy: { createdAt: 'asc' },
     });
     return Promise.all(
@@ -1142,6 +1147,8 @@ export class QuoteRoundsService {
         replacesAttachmentId: a.replacesAttachmentId,
         createdAt: a.createdAt,
         url: await presignGet(a.storageKey),
+        extractionId: a.extraction?.id ?? null,
+        extractionStatus: a.extraction?.status ?? null,
       })),
     );
   }

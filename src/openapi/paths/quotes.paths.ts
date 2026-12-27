@@ -68,6 +68,11 @@ const attachmentSchema = registry.register(
     replacesAttachmentId: z.string().nullable().optional(),
     createdAt: z.string().datetime(),
     url: z.string().url().optional(),
+    extractionId: z.string().nullable().optional(),
+    extractionStatus: z
+      .enum(['PENDING', 'PROCESSING', 'COMPLETED', 'REQUIRES_REVIEW', 'FAILED', 'SUPERSEDED'])
+      .nullable()
+      .optional(),
   }),
 );
 
