@@ -4,10 +4,19 @@ import { createApp } from '../../src/app.js';
 import { resetDb, testPrisma } from '../helpers/db.js';
 import { authHeader, registerTestUser, residentAccessToken } from '../helpers/auth.js';
 
-const { sendMock } = vi.hoisted(() => ({ sendMock: vi.fn().mockResolvedValue(undefined) }));
+const { sendMock, presignPutMock, presignGetMock } = vi.hoisted(() => ({
+  sendMock: vi.fn().mockResolvedValue(undefined),
+  presignPutMock: vi.fn(async (key: string) => `https://s3.example.com/${key}?upload=1`),
+  presignGetMock: vi.fn(async (key: string) => `https://s3.example.com/${key}?download=1`),
+}));
 
 vi.mock('../../src/lib/email.js', () => ({
   emailService: { send: sendMock },
+}));
+
+vi.mock('../../src/lib/s3.js', () => ({
+  presignPut: presignPutMock,
+  presignGet: presignGetMock,
 }));
 
 /**
@@ -508,5 +517,67 @@ describe('M3: external committee approval access (token + OTP)', () => {
     expect(comments).toHaveLength(1);
     expect(comments[0]!.channel).toBe('EXTERNAL_LINK');
     expect(comments[0]!.propertyMembershipId).toBe(member.membershipId);
+  });
+
+  it('M5 §7 — resolves a governing document only after OTP verification, and only if it was in the pack at prepare time', async () => {
+    const owner = await registerTestUser(app);
+    const { propertyId, maintenanceRequestId } = await setupPropertyAndRequest(owner.accessToken);
+    await setCommitteeOrgPolicy(owner.accessToken, 1);
+    const contractorId = await createContractor(owner.accessToken);
+    const { quoteId } = await setUpGoverningQuote(owner.accessToken, maintenanceRequestId, contractorId, 50000);
+
+    const presign = await request(app)
+      .post(`/api/v1/quote-rounds/quotes/${quoteId}/attachments/presign`)
+      .set(authHeader(owner.accessToken))
+      .send({ fileName: 'quotation.pdf', contentType: 'application/pdf', fileSize: 1024, documentType: 'ORIGINAL_QUOTATION' });
+    const register = await request(app)
+      .post(`/api/v1/quote-rounds/quotes/${quoteId}/attachments`)
+      .set(authHeader(owner.accessToken))
+      .send({
+        fileName: 'quotation.pdf',
+        contentType: 'application/pdf',
+        fileSize: 1024,
+        documentType: 'ORIGINAL_QUOTATION',
+        storageKey: presign.body.storageKey,
+      });
+    expect(register.status).toBe(201);
+    const inPackAttachmentId = register.body.id as string;
+
+    const member = await addCommitteeMember(owner.accessToken, propertyId);
+    await createCommitteeRequest(owner.accessToken, maintenanceRequestId);
+    const token = tokenFromLastEmailTo(member.email);
+
+    // A document added after the pack was prepared is never reachable —
+    // even once OTP-verified.
+    const latePresign = await request(app)
+      .post(`/api/v1/quote-rounds/quotes/${quoteId}/attachments/presign`)
+      .set(authHeader(owner.accessToken))
+      .send({ fileName: 'late.pdf', contentType: 'application/pdf', fileSize: 512, documentType: 'SUPPORTING_DOCUMENT' });
+    const lateRegister = await request(app)
+      .post(`/api/v1/quote-rounds/quotes/${quoteId}/attachments`)
+      .set(authHeader(owner.accessToken))
+      .send({
+        fileName: 'late.pdf',
+        contentType: 'application/pdf',
+        fileSize: 512,
+        documentType: 'SUPPORTING_DOCUMENT',
+        storageKey: latePresign.body.storageKey,
+      });
+    const outOfPackAttachmentId = lateRegister.body.id as string;
+
+    const beforeVerify = await request(app).get(`/api/v1/committee-approval/${token}/attachments/${inPackAttachmentId}`);
+    expect(beforeVerify.status).toBe(401);
+
+    await request(app).post(`/api/v1/committee-approval/${token}/request-otp`).expect(201);
+    const otp = otpFromLastEmailTo(member.email);
+    await request(app).post(`/api/v1/committee-approval/${token}/verify-otp`).send({ otp }).expect(201);
+
+    const afterVerify = await request(app).get(`/api/v1/committee-approval/${token}/attachments/${inPackAttachmentId}`);
+    expect(afterVerify.status).toBe(200);
+    expect(afterVerify.body.fileName).toBe('quotation.pdf');
+    expect(afterVerify.body.url).toContain('download=1');
+
+    const outOfPack = await request(app).get(`/api/v1/committee-approval/${token}/attachments/${outOfPackAttachmentId}`);
+    expect(outOfPack.status).toBe(404);
   });
 });

@@ -12,7 +12,9 @@ import { ContractorEligibilityService } from '../contractors/compliance/eligibil
 import { ApprovalPolicyService, type ApprovalRequirement } from '../approval-policy/approval-policy.service.js';
 import { BudgetAvailabilityService } from '../financials/budget-availability.service.js';
 import { QuotesService } from './quotes.service.js';
-import { CommitteeApprovalRequestService } from '../committee/committee-approval-request.service.js';
+import { invalidatePendingApprovalIfGoverning } from './quote-approval-invalidation.js';
+import { supersedeExtractionIfExists } from './quote-extraction-lifecycle.js';
+import { markComparisonsStaleForMaintenanceRequest } from './quote-comparison-staleness.js';
 import { renderRfqAwardedEmail, renderRfqInvitationEmail } from './quote-rounds.email.js';
 import type {
   CreateQuoteRoundInput,
@@ -48,7 +50,7 @@ const ATTACHMENT_EXTENSION: Record<string, string> = {
  * quote in one of these states can never be added, removed or replaced;
  * whatever documents it already carries are exactly what the record must
  * keep showing. */
-const ATTACHMENT_MANAGEABLE_BLOCKED_STATUSES = new Set<ContractorQuoteStatus>([
+export const ATTACHMENT_MANAGEABLE_BLOCKED_STATUSES = new Set<ContractorQuoteStatus>([
   'SUPERSEDED',
   'DECLINED',
   'WITHDRAWN',
@@ -1152,44 +1154,6 @@ export class QuoteRoundsService {
     return attachment;
   }
 
-  /**
-   * M4 follow-up §1/§4 — "replacing an approval-relevant document" must
-   * re-raise the M3 committee-approval invalidation mechanism, exactly
-   * like QuotesService.reviseQuote does for a commercial-term change:
-   * only when this quote is the one actually governing a currently
-   * PENDING, quote-subject (never variation-subject) request for its
-   * maintenance request — never for an unrelated NOT_SELECTED/losing
-   * quote in the same round that happens to also have attachments.
-   */
-  private async invalidatePendingApprovalIfGoverning(
-    organisationId: string,
-    actorUserId: string,
-    quote: { id: string; workOrder: { maintenanceRequestId: string | null } | null },
-  ) {
-    const maintenanceRequestId = quote.workOrder?.maintenanceRequestId;
-    if (!maintenanceRequestId) return;
-
-    const pendingRequest = await this.prisma.committeeApprovalRequest.findFirst({
-      where: {
-        maintenanceRequestId,
-        status: 'PENDING',
-        submissionPack: { variationId: null, selectedQuoteId: quote.id },
-      },
-      include: { submissionPack: { select: { scopeDescription: true, managerNotes: true } } },
-    });
-    if (!pendingRequest) return;
-
-    // Constructed on demand, not in the constructor — see
-    // QuotesService.reviseQuote's identical comment for why (avoids an
-    // infinite construction cycle through CommitteeDecisionService, which
-    // itself constructs a QuotesService, which this class already holds).
-    const committeeApprovalRequests = new CommitteeApprovalRequestService(this.prisma);
-    await committeeApprovalRequests.createRequest(organisationId, actorUserId, maintenanceRequestId, {
-      scopeDescription: pendingRequest.submissionPack.scopeDescription,
-      managerNotes: pendingRequest.submissionPack.managerNotes,
-    });
-  }
-
   async replaceAttachment(
     organisationId: string,
     actorUserId: string,
@@ -1209,6 +1173,9 @@ export class QuoteRoundsService {
         where: { id: existing.id },
         data: { status: 'REMOVED', removedAt: new Date(), removedByUserId: actorUserId },
       });
+      // M5 §4 — the replaced attachment's own extraction (if any) is now
+      // historical, never the active one for this quote.
+      await supersedeExtractionIfExists(tx, existing.id);
 
       const attachment = await tx.contractorQuoteAttachment.create({
         data: {
@@ -1237,7 +1204,10 @@ export class QuoteRoundsService {
       return attachment;
     });
 
-    await this.invalidatePendingApprovalIfGoverning(organisationId, actorUserId, quote);
+    await invalidatePendingApprovalIfGoverning(this.prisma, organisationId, actorUserId, quote);
+    if (quote.workOrder?.maintenanceRequestId) {
+      await markComparisonsStaleForMaintenanceRequest(this.prisma, quote.workOrder.maintenanceRequestId);
+    }
 
     return created;
   }
@@ -1257,6 +1227,7 @@ export class QuoteRoundsService {
         where: { id: existing.id },
         data: { status: 'REMOVED', removedAt: new Date(), removedByUserId: actorUserId },
       });
+      await supersedeExtractionIfExists(tx, existing.id);
 
       await recordActivity(tx, {
         organisationId,
@@ -1272,7 +1243,10 @@ export class QuoteRoundsService {
       return attachment;
     });
 
-    await this.invalidatePendingApprovalIfGoverning(organisationId, actorUserId, quote);
+    await invalidatePendingApprovalIfGoverning(this.prisma, organisationId, actorUserId, quote);
+    if (quote.workOrder?.maintenanceRequestId) {
+      await markComparisonsStaleForMaintenanceRequest(this.prisma, quote.workOrder.maintenanceRequestId);
+    }
 
     return updated;
   }

@@ -8,6 +8,16 @@ import type { ExtractedPage } from '../../../property-documents/extraction-provi
 import { assertWithinExtractionBudget } from './budget.js';
 import { redactSensitiveIdentifiers } from '../../../../lib/pii-redaction.js';
 
+/** Who/what this interpretation call is for, and the resource `AiAuditService`
+ * should attribute it to. Generalised (M5) from the two onboarding-specific
+ * ids this function used to hardcode — callers outside onboarding (e.g.
+ * quote-attachment extraction) supply their own resourceType/resourceId and
+ * their own budget check instead. */
+export interface InterpretationTarget {
+  resourceType: string;
+  resourceId: string;
+}
+
 export class InterpretationFailedError extends Error {}
 export class InterpretationUnavailableError extends Error {}
 
@@ -50,14 +60,14 @@ export async function interpretDocument(
   prisma: PrismaClient,
   input: {
     organisationId: string;
-    onboardingSessionId: string;
-    onboardingDocumentId: string;
     uploadedByUserId: string;
     pages: ExtractedPage[];
     promptHints: string;
     schemaInstruction: string;
     rawSchema: z.ZodTypeAny;
     maxOutputTokens?: number;
+    targetResource: InterpretationTarget;
+    assertWithinBudget: () => Promise<void>;
   },
 ): Promise<unknown> {
   const provider = getAiProvider('ANALYSIS');
@@ -71,10 +81,7 @@ export async function interpretDocument(
 
   let lastError = '';
   for (let attempt = 0; attempt < 2; attempt++) {
-    await assertWithinExtractionBudget(prisma, {
-      onboardingSessionId: input.onboardingSessionId,
-      onboardingDocumentId: input.onboardingDocumentId,
-    });
+    await input.assertWithinBudget();
 
     const prompt =
       attempt === 0
@@ -112,7 +119,7 @@ export async function interpretDocument(
         provider: provider.name,
         model: provider.model,
         toolNames: [],
-        targetResource: { resourceType: 'OnboardingDocument', resourceId: input.onboardingDocumentId },
+        targetResource: input.targetResource,
         success,
         latencyMs: Date.now() - startedAt,
         inputTokens: usage?.inputTokens,

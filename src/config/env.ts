@@ -272,6 +272,20 @@ const envSchema = z.object({
   ONBOARDING_XLSX_MAX_ROWS_PER_SHEET: z.coerce.number().default(20000),
   ONBOARDING_XLSX_PARSE_TIMEOUT_MS: z.coerce.number().default(20000),
 
+  // M5 — AI Quotation Intelligence. Same job-timeout/lease and fail-closed,
+  // persisted-AiAuditEvent-counted budget pattern as the onboarding
+  // extraction pipeline above, scoped to one quote attachment / one quote
+  // instead of one onboarding document / one onboarding session — see
+  // quote-extraction.service.ts.
+  QUOTE_EXTRACTION_JOB_TIMEOUT_MS: z.coerce.number().default(240000),
+  QUOTE_EXTRACTION_JOB_LEASE_MS: z.coerce.number().default(300000),
+  QUOTE_EXTRACTION_MAX_AI_CALLS_PER_ATTACHMENT: z.coerce.number().default(6),
+  QUOTE_EXTRACTION_MAX_AI_CALLS_PER_QUOTE: z.coerce.number().default(20),
+  // Comparison-summary generation is a conversation-shaped (not
+  // document-shaped) AI call, budgeted per maintenance request per day
+  // rather than per-document/per-session.
+  QUOTE_COMPARISON_MAX_AI_CALLS_PER_REQUEST_PER_DAY: z.coerce.number().default(10),
+
   // --- Vision fallback (M15.1) ---
   // A SEPARATE kill switch from AI_ENABLED — OCR+text-interpretation
   // stays the default path even when general AI is on; vision only runs

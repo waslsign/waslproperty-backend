@@ -97,6 +97,15 @@ export async function resetDb() {
     testPrisma.committeeApprovalEligibleApprover.deleteMany(),
     testPrisma.committeeApprovalRequest.deleteMany(),
     testPrisma.committeeSubmissionPack.deleteMany(),
+    // M5 — AI Quotation Intelligence. ContractorQuoteExtraction has an
+    // ON DELETE RESTRICT FK to contractor_quote_attachments, and
+    // ContractorQuoteFieldCorrection the same to contractor_quote_extracted_
+    // fields, so both must be fully gone before the attachment/quote
+    // deletes below — same reasoning as the committee-tables block above.
+    testPrisma.contractorQuoteFieldCorrection.deleteMany(),
+    testPrisma.contractorQuoteExtractedField.deleteMany(),
+    testPrisma.contractorQuoteExtraction.deleteMany(),
+    testPrisma.quoteComparisonSummary.deleteMany(),
     testPrisma.contractorQuoteAttachment.deleteMany(),
     testPrisma.workOrderVariationAttachment.deleteMany(),
     testPrisma.workOrderVariation.deleteMany(),

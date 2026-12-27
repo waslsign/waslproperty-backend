@@ -117,6 +117,10 @@ model Organisation {
   quoteRounds                      QuoteRound[]
   quoteRoundInvitations            QuoteRoundInvitation[]
   contractorQuoteAttachments       ContractorQuoteAttachment[]
+  contractorQuoteExtractions       ContractorQuoteExtraction[]
+  contractorQuoteExtractedFields   ContractorQuoteExtractedField[]
+  contractorQuoteFieldCorrections  ContractorQuoteFieldCorrection[]
+  quoteComparisonSummaries         QuoteComparisonSummary[]
   quoteClarificationMessages       QuoteClarificationMessage[]
   workOrderVariations              WorkOrderVariation[]
   workOrderVariationAttachments    WorkOrderVariationAttachment[]
@@ -187,6 +191,12 @@ model User {
   selectedContractorQuotes              ContractorQuote[]                 @relation("ContractorQuoteSelectedBy")
   uploadedContractorQuoteAttachments    ContractorQuoteAttachment[]       @relation("ContractorQuoteAttachmentUploadedBy")
   removedContractorQuoteAttachments     ContractorQuoteAttachment[]       @relation("ContractorQuoteAttachmentRemovedBy")
+  requestedQuoteExtractions             ContractorQuoteExtraction[]       @relation("ContractorQuoteExtractionRequestedBy")
+  acceptedQuoteExtractedFields          ContractorQuoteExtractedField[]   @relation("ContractorQuoteExtractedFieldAcceptedBy")
+  correctedQuoteExtractedFields         ContractorQuoteFieldCorrection[]  @relation("ContractorQuoteFieldCorrectionCorrectedBy")
+  generatedQuoteComparisonSummaries     QuoteComparisonSummary[]          @relation("QuoteComparisonSummaryGeneratedBy")
+  editedQuoteComparisonSummaries        QuoteComparisonSummary[]          @relation("QuoteComparisonSummaryEditedBy")
+  reviewedQuoteComparisonSummaries      QuoteComparisonSummary[]          @relation("QuoteComparisonSummaryReviewedBy")
   comparisonNotesUpdatedQuoteRounds     QuoteRound[]                      @relation("QuoteRoundComparisonNotesUpdatedBy")
   quoteClarificationMessages            QuoteClarificationMessage[]
   recordedWorkOrderVariations           WorkOrderVariation[]              @relation("WorkOrderVariationRecordedBy")
@@ -3788,6 +3798,17 @@ enum ActivityEventType {
   QUOTE_ATTACHMENT_REPLACED
   QUOTE_ATTACHMENT_REMOVED
   MAINTENANCE_REQUEST_REJECTED
+  /// M5 — AI Quotation Intelligence.
+  QUOTE_EXTRACTION_STARTED
+  QUOTE_EXTRACTION_COMPLETED
+  QUOTE_EXTRACTION_FAILED
+  QUOTE_EXTRACTED_FIELD_CORRECTED
+  QUOTE_EXTRACTED_FIELD_ACCEPTED
+  QUOTE_EXTRACTED_FIELD_PROMOTED
+  QUOTE_COMPARISON_SUMMARY_GENERATED
+  QUOTE_COMPARISON_SUMMARY_EDITED
+  QUOTE_COMPARISON_SUMMARY_REVIEWED
+  QUOTE_COMPARISON_SUMMARY_FINALISED
 }
 
 // --- Resident invitations (Slice 2 / M6.5) ---
@@ -3919,6 +3940,9 @@ model MaintenanceRequest {
   /// M3 — Committee Management and Approval Policies.
   committeeSubmissionPacks  CommitteeSubmissionPack[]
   committeeApprovalRequests CommitteeApprovalRequest[]
+
+  /// M5 — AI Quotation Intelligence.
+  quoteComparisonSummaries QuoteComparisonSummary[]
 
   @@index([organisationId])
   @@index([propertyId])
@@ -4464,6 +4488,8 @@ model ContractorQuote {
   /// Reverse of QuoteRoundInvitation.quoteId — set only for an RFQ-originated quote.
   invitation           QuoteRoundInvitation?
   attachments          ContractorQuoteAttachment[]
+  /// M5 — AI Quotation Intelligence.
+  extractions          ContractorQuoteExtraction[]
   /// M3 — committee decisions that named this quote as the one being
   /// approved (CommitteeDecision.approvedQuoteId).
   committeeDecisions   CommitteeDecision[]
@@ -4989,10 +5015,219 @@ model ContractorQuoteAttachment {
   removedBy            User?                      @relation("ContractorQuoteAttachmentRemovedBy", fields: [removedByUserId], references: [id])
   replacesAttachment   ContractorQuoteAttachment? @relation("ContractorQuoteAttachmentReplacement", fields: [replacesAttachmentId], references: [id])
   replacedByAttachment ContractorQuoteAttachment? @relation("ContractorQuoteAttachmentReplacement")
+  /// M5 — AI Quotation Intelligence; at most one per attachment.
+  extraction           ContractorQuoteExtraction?
 
   @@index([organisationId])
   @@index([contractorQuoteId, status])
   @@map("contractor_quote_attachments")
+}
+
+/// M5 — AI Quotation Intelligence. RETRY is not a stored state — a retry is
+/// the job runner re-attempting the same ProcessingJob via its idempotency
+/// key; the row stays PENDING/PROCESSING until it either succeeds or the
+/// job's own maxAttempts is exhausted (FAILED). Mirrors
+/// OnboardingDocumentExtractionStatus's own NOT_APPLICABLE-less shape, since
+/// an extraction is always explicitly requested here — there is no
+/// not-yet-classified intermediate state to represent.
+enum ContractorQuoteExtractionStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  REQUIRES_REVIEW
+  FAILED
+  SUPERSEDED
+}
+
+/// One row per attempt lineage on one ContractorQuoteAttachment — unique on
+/// contractorQuoteAttachmentId, so re-triggering extraction on the same
+/// attachment updates/supersedes this row rather than accumulating
+/// duplicates. Re-extraction is always an explicit manager action (never
+/// automatic on page refresh/reopen).
+model ContractorQuoteExtraction {
+  id                          String @id @default(cuid())
+  organisationId              String
+  contractorQuoteAttachmentId String @unique
+  contractorQuoteId           String
+
+  status ContractorQuoteExtractionStatus @default(PENDING)
+
+  requestedByUserId String
+  requestedAt       DateTime  @default(now())
+  completedAt       DateTime?
+  failureReason     String?
+
+  /// Diagnostic only, by id — never a relation, to avoid coupling this
+  /// table's lifecycle to ProcessingJob's own retention/cleanup.
+  processingJobId String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  organisation    Organisation                    @relation(fields: [organisationId], references: [id])
+  attachment      ContractorQuoteAttachment       @relation(fields: [contractorQuoteAttachmentId], references: [id])
+  contractorQuote ContractorQuote                 @relation(fields: [contractorQuoteId], references: [id])
+  requestedBy     User                            @relation("ContractorQuoteExtractionRequestedBy", fields: [requestedByUserId], references: [id])
+  fields          ContractorQuoteExtractedField[]
+
+  @@index([organisationId])
+  @@index([contractorQuoteId])
+  @@map("contractor_quote_extractions")
+}
+
+/// Mirrors OnboardingExtractedField's shape exactly, scoped to quote
+/// extraction instead. contractorAbn may have multiple rows (one per
+/// distinct candidate found by the ABN pre-pass) — every other fieldPath is
+/// at most one row per extraction.
+model ContractorQuoteExtractedField {
+  id                          String @id @default(cuid())
+  organisationId              String
+  contractorQuoteExtractionId String
+
+  fieldPath String
+  value     Json
+
+  confidenceScore Decimal                   @db.Decimal(3, 2)
+  confidence      ExtractionConfidenceLevel
+
+  sourceType ExtractionSourceType
+  sourcePage Int?
+  evidence   String?
+
+  /// Free-text identifier of the specific parser/interpreter call that
+  /// produced this value (diagnostic only, never parsed/switched on).
+  extractionMethod String
+
+  /// Starts equal to `value`; updated only via a correction (never
+  /// overwritten in place without an accompanying ContractorQuoteFieldCorrection
+  /// row) or an acceptance (acceptedAt/acceptedByUserId stamped, value
+  /// unchanged).
+  currentValue Json
+
+  acceptedAt       DateTime?
+  acceptedByUserId String?
+
+  createdAt DateTime @default(now())
+
+  organisation Organisation                     @relation(fields: [organisationId], references: [id])
+  extraction   ContractorQuoteExtraction        @relation(fields: [contractorQuoteExtractionId], references: [id])
+  acceptedBy   User?                            @relation("ContractorQuoteExtractedFieldAcceptedBy", fields: [acceptedByUserId], references: [id])
+  corrections  ContractorQuoteFieldCorrection[]
+
+  @@index([organisationId])
+  @@index([contractorQuoteExtractionId, fieldPath])
+  @@map("contractor_quote_extracted_fields")
+}
+
+/// Append-only, never overwrites — mirrors OnboardingFieldCorrection exactly.
+model ContractorQuoteFieldCorrection {
+  id             String @id @default(cuid())
+  fieldId        String
+  organisationId String
+
+  previousValue Json
+  newValue      Json
+
+  correctedByUserId String
+  correctedAt       DateTime @default(now())
+  reason            String?
+
+  field        ContractorQuoteExtractedField @relation(fields: [fieldId], references: [id])
+  organisation Organisation                  @relation(fields: [organisationId], references: [id])
+  correctedBy  User                          @relation("ContractorQuoteFieldCorrectionCorrectedBy", fields: [correctedByUserId], references: [id])
+
+  @@index([fieldId])
+  @@map("contractor_quote_field_corrections")
+}
+
+/// DRAFT: freshly (re)generated, not yet human-reviewed. REVIEWED: a human
+/// has edited it or explicitly confirmed it needs no changes. STALE: the
+/// underlying quotes/documents/extractions changed since generation — must
+/// be regenerated before use in a NEW committee submission pack (an
+/// EXISTING pack already froze its own content copy and is unaffected, see
+/// CommitteeSubmissionPack.comparisonSummarySnapshot). FINALISED: frozen
+/// into a committee submission pack — immutable from this point; a later
+/// regeneration creates a new row (supersededByComparisonId) rather than
+/// mutating this one, mirroring CommitteeSubmissionPack's own supersession
+/// convention.
+enum QuoteComparisonSummaryStatus {
+  DRAFT
+  REVIEWED
+  STALE
+  FINALISED
+}
+
+/// The "editable comparison summary" (M5 spec §9) — an AI-generated draft,
+/// pinned to a specific set of quotes for one maintenance request, that a
+/// manager can edit before it is shared/finalised. Never stores a frozen
+/// financial/compliance figure (budget impact, contractor compliance) —
+/// those are always re-fetched live from the existing deterministic
+/// services at read time. deterministicFindings below is different: it
+/// holds findings derived purely from the quotes'/extractions' own stable
+/// data (GST arithmetic, quotation expiry), which cannot change
+/// independently of the quote itself, so persisting it is safe and lets a
+/// human review consistent findings without a live recompute every read.
+model QuoteComparisonSummary {
+  id                   String @id @default(cuid())
+  organisationId       String
+  maintenanceRequestId String
+
+  /// The specific quotes this summary compares — pinned at generation time,
+  /// since a request can have multiple rounds/revisions over time.
+  quoteIds String[]
+
+  /// Never mutated after generation — audit trail of what the AI actually
+  /// produced.
+  aiGeneratedContent Json
+  /// Nullable until the first manager edit. Whichever is non-null
+  /// (preferring editedContent) is what every consumer reads.
+  editedContent      Json?
+  editedByUserId     String?
+  editedAt           DateTime?
+
+  /// GST-arithmetic/expiry findings — see this model's own top comment.
+  deterministicFindings Json
+
+  /// [{quoteId, quoteStatus, quoteUpdatedAt}] for every id in quoteIds, at
+  /// generation/regeneration time — compared against the live quotes at
+  /// read time both to detect staleness and to avoid an unnecessary AI
+  /// regeneration when nothing has actually changed.
+  sourceQuoteSnapshot      Json
+  /// [{attachmentId, extractionId, extractionStatus, completedAt}] for
+  /// every ACTIVE attachment with an extraction across quoteIds, at
+  /// generation/regeneration time — same staleness/no-op-regeneration use.
+  sourceExtractionSnapshot Json
+
+  status  QuoteComparisonSummaryStatus @default(DRAFT)
+  staleAt DateTime?
+
+  reviewedAt       DateTime?
+  reviewedByUserId String?
+
+  /// Set only once this row has already been used in a committee
+  /// submission pack (FINALISED) and is then regenerated — the new row is
+  /// a fresh id, never an in-place mutation of a row a pack already froze
+  /// a copy of. A summary never used in a pack is simply updated in place
+  /// on regeneration instead; this stays null for those.
+  supersededByComparisonId String? @unique
+
+  generatedByUserId String
+  generatedAt       DateTime @default(now())
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  organisation       Organisation            @relation(fields: [organisationId], references: [id])
+  maintenanceRequest MaintenanceRequest      @relation(fields: [maintenanceRequestId], references: [id])
+  generatedBy        User                    @relation("QuoteComparisonSummaryGeneratedBy", fields: [generatedByUserId], references: [id])
+  editedBy           User?                   @relation("QuoteComparisonSummaryEditedBy", fields: [editedByUserId], references: [id])
+  reviewedBy         User?                   @relation("QuoteComparisonSummaryReviewedBy", fields: [reviewedByUserId], references: [id])
+  supersededBy       QuoteComparisonSummary? @relation("QuoteComparisonSummarySupersession", fields: [supersededByComparisonId], references: [id])
+  supersedes         QuoteComparisonSummary? @relation("QuoteComparisonSummarySupersession")
+
+  @@index([organisationId])
+  @@index([maintenanceRequestId])
+  @@map("quote_comparison_summaries")
 }
 
 enum WorkOrderVariationStatus {
@@ -5393,6 +5628,21 @@ model CommitteeSubmissionPack {
   /// can never bypass a threshold calibrated against total exposure.
   variationSnapshot           Json?
   propertyAndLocationSnapshot Json
+
+  /// M5 — id only (never a copy of content) of the FINALISED
+  /// QuoteComparisonSummary current at pack-preparation time, if any. Not a
+  /// Prisma relation — diagnostic/display pointer only, same convention as
+  /// ContractorQuoteExtraction.processingJobId. Never read by anything that
+  /// needs this pack's own frozen evidence — see comparisonSummarySnapshot.
+  comparisonSummaryId       String?
+  /// M5 — frozen content copy of the FINALISED QuoteComparisonSummary at
+  /// pack-preparation time ({content: the then-current editedContent or
+  /// aiGeneratedContent, deterministicFindings, status, generatedAt} — see
+  /// CommitteeSubmissionPackService.prepare*). Same "never rely solely on a
+  /// mutable reference" principle as quotesSnapshot above. A later edit or
+  /// regeneration of the live QuoteComparisonSummary row
+  /// (comparisonSummaryId) never alters this pack's own evidence.
+  comparisonSummarySnapshot Json?
 
   supersededByPackId String?  @unique
   preparedByUserId   String
@@ -6222,6 +6472,10 @@ enum ProcessingJobType {
   /// never run inline inside it (keeps each job's lease/retry/timeout
   /// accounting scoped to one real unit of work).
   ONBOARDING_DOCUMENT_EXTRACTION
+  /// M5 — AI Quotation Intelligence. Extracts structured fields from a
+  /// manually-recorded quote's own ORIGINAL_QUOTATION attachment, reusing
+  /// this same durable job runner rather than a second queue/infrastructure.
+  CONTRACTOR_QUOTE_ATTACHMENT_EXTRACTION
 }
 
 enum ProcessingJobStatus {

@@ -14,6 +14,7 @@ import {
 import { BudgetAvailabilityService } from '../financials/budget-availability.service.js';
 import { CommitteeApprovalRequestService } from '../committee/committee-approval-request.service.js';
 import { mapWaslSignEventToSignatureStatus } from './workflow-result.js';
+import { markComparisonsStaleForMaintenanceRequest } from './quote-comparison-staleness.js';
 import type {
   CreateQuoteInput,
   RejectQuoteInput,
@@ -982,6 +983,11 @@ export class QuotesService {
           },
         );
       }
+
+      // M5 §2 — a commercial-term revision is exactly a "material change
+      // to the underlying quotation"; any comparison already generated
+      // for this request no longer reflects it.
+      await markComparisonsStaleForMaintenanceRequest(this.prisma, maintenanceRequestId);
     }
 
     return revised;

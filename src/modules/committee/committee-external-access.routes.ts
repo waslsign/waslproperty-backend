@@ -5,6 +5,7 @@ import {
   addCommitteeApprovalCommentExternal,
   decideCommitteeApprovalExternal,
   getPublicCommitteeApproval,
+  getVerifiedCommitteeApprovalAttachment,
   getVerifiedCommitteeApprovalPack,
   requestCommitteeOtp,
   verifyCommitteeOtp,
@@ -29,6 +30,10 @@ const decideIpLimiter = createCommitteeExternalIpRateLimiter();
 
 committeeExternalAccessRouter.get('/:token', asyncHandler(getPublicCommitteeApproval));
 committeeExternalAccessRouter.get('/:token/details', asyncHandler(getVerifiedCommitteeApprovalPack));
+committeeExternalAccessRouter.get(
+  '/:token/attachments/:attachmentId',
+  asyncHandler(getVerifiedCommitteeApprovalAttachment),
+);
 committeeExternalAccessRouter.post(
   '/:token/request-otp',
   otpRequestIpLimiter,

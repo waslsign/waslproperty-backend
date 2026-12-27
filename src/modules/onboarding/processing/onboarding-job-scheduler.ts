@@ -3,6 +3,7 @@ import { env } from '../../../config/env.js';
 import { ProcessingJobRunner } from './job-runner.js';
 import { createClassificationJobHandler } from '../onboarding-document.service.js';
 import { createExtractionJobHandler } from '../onboarding-extraction.service.js';
+import { createQuoteExtractionJobHandler } from '../../quotes/quote-extraction.service.js';
 
 let instance: ProcessingJobRunner | undefined;
 
@@ -30,6 +31,15 @@ export function getOnboardingJobRunner(): ProcessingJobRunner {
         ...createExtractionJobHandler(prisma),
         timeoutMs: env.ONBOARDING_EXTRACTION_JOB_TIMEOUT_MS,
         leaseMs: env.ONBOARDING_EXTRACTION_JOB_LEASE_MS,
+      },
+      // M5 — AI Quotation Intelligence. Same OCR + AI-call shape/budget as
+      // onboarding's own document extraction, just its own env knobs
+      // (quotation attachments are scoped/limited independently of
+      // onboarding documents).
+      CONTRACTOR_QUOTE_ATTACHMENT_EXTRACTION: {
+        ...createQuoteExtractionJobHandler(prisma),
+        timeoutMs: env.QUOTE_EXTRACTION_JOB_TIMEOUT_MS,
+        leaseMs: env.QUOTE_EXTRACTION_JOB_LEASE_MS,
       },
     });
   }

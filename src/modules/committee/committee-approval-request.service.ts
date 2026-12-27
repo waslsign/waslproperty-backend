@@ -434,10 +434,11 @@ export class CommitteeApprovalRequestService {
    * ContractorQuote.attachments query), so a document added to the quote
    * after this pack was prepared — or belonging to a different quote in
    * the same round — is never reachable through this request, even once
-   * it's later folded into a newer, superseding pack. Scoped to the
-   * authenticated portal only; the unauthenticated OTP-token path
-   * deliberately never proxies document content at all (see
-   * CommitteeExternalAccessService.getVerifiedPack's own doc comment).
+   * it's later folded into a newer, superseding pack. Mirrored for the
+   * unauthenticated OTP-token path by
+   * CommitteeExternalAccessService.getVerifiedAttachment (M5 §7), which
+   * enforces the exact same frozen-snapshot allow-list behind its own
+   * OTP-verification gate.
    */
   async getAttachment(organisationId: string, requestId: string, attachmentId: string) {
     const request = await this.prisma.committeeApprovalRequest.findFirst({

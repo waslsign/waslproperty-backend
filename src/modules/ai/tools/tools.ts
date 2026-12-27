@@ -4,7 +4,7 @@ import { NotFoundError } from '../../../errors/AppError.js';
 import { AuthorizationService } from '../../authorization/authorization.service.js';
 import { ApprovalPolicyService } from '../../approval-policy/approval-policy.service.js';
 import { ContractorEligibilityService } from '../../contractors/compliance/eligibility.service.js';
-import { QuoteRoundsService } from '../../quotes/quote-rounds.service.js';
+import { buildQuoteComparisonFacts } from '../../quotes/quote-comparison-facts.js';
 import { StrataService } from '../../strata/strata.service.js';
 import { WorkOrderVariationsService } from '../../work-orders/work-order-variations.service.js';
 import type { AiResource } from '../ai.types.js';
@@ -326,7 +326,7 @@ const quoteComparisonParams = z.object({ maintenanceRequestId: z.string().min(1)
 const getQuoteComparisonFacts: AiToolDefinition<z.infer<typeof quoteComparisonParams>, unknown> = {
   name: 'get_quote_comparison_facts',
   description:
-    "Structured facts about every contractor quote submitted for a maintenance request's quote round — amount, currency, proposed start, estimated duration, inclusions/exclusions, warranty text, submission status, and each contractor's real compliance eligibility for this trade. Returned in invitation order, never sorted or ranked by price. Attachment CONTENT (PDFs/photos) is never analysed — only structured fields and the text above. Use this to explain differences between quotes; never choose, score, or recommend a winner.",
+    "Structured facts about every contractor quote for a maintenance request — whether received through an RFQ round or recorded directly (Direct Work) — amount, currency, proposed start, estimated duration, inclusions/exclusions, warranty text, submission status, each contractor's real compliance eligibility for this trade, which quote documents exist and their AI-extraction status, and the request's current budget impact (when an approved budget line is attached). Returned in invitation/creation order, never sorted or ranked by price. Document CONTENT is never analysed here — only structured fields, text fields, and extraction status; an extraction's own AI-interpreted field values are deliberately excluded from this tool (they are not yet confirmed facts). Use this to explain differences between quotes; never choose, score, or recommend a winner.",
   parameters: quoteComparisonParams,
   parametersJsonSchema: {
     type: 'object',
@@ -337,79 +337,8 @@ const getQuoteComparisonFacts: AiToolDefinition<z.infer<typeof quoteComparisonPa
   requiredCapability: 'quotes.view',
   resolvePropertyId: (prisma, organisationId, params) =>
     resolveMaintenanceRequestProperty(prisma, organisationId, params.maintenanceRequestId),
-  handler: async (prisma, organisationId, _auth, params) => {
-    const service = new QuoteRoundsService(prisma);
-    const round = await service.findByMaintenanceRequestId(
-      organisationId,
-      params.maintenanceRequestId,
-    );
-    if (!round) {
-      return {
-        resources: [] as AiResource[],
-        data: { hasQuoteRound: false, quotes: [] },
-      };
-    }
-
-    const resources: AiResource[] = [
-      {
-        type: 'QUOTE_ROUND',
-        id: round.id,
-        publicReference: round.publicReference,
-        reference: `Quote Round — ${round.title}`,
-        label: round.title,
-      },
-    ];
-
-    const quotes = round.invitations.map((inv) => {
-      resources.push({
-        type: 'CONTRACTOR_QUOTE',
-        id: inv.quote.id,
-        publicReference: null,
-        reference: `Quote from ${inv.contractor.companyName ?? inv.contractor.name}`,
-        label: inv.contractor.companyName ?? inv.contractor.name,
-      });
-      resources.push({
-        type: 'CONTRACTOR',
-        id: inv.contractor.id,
-        publicReference: null,
-        reference: inv.contractor.companyName ?? inv.contractor.name,
-        label: inv.contractor.companyName ?? inv.contractor.name,
-      });
-      return {
-        contractorId: inv.contractor.id,
-        contractorName: inv.contractor.companyName ?? inv.contractor.name,
-        quoteId: inv.quote.id,
-        status: inv.quote.status,
-        source: inv.quote.source,
-        amount: inv.quote.amount ? inv.quote.amount.toString() : null,
-        currencyCode: inv.quote.currencyCode,
-        proposedStartAt: inv.quote.proposedStartAt,
-        estimatedDuration: inv.quote.estimatedDuration,
-        inclusions: inv.quote.inclusions,
-        exclusions: inv.quote.exclusions,
-        warrantyInfo: inv.quote.warrantyInfo,
-        submittedAt: inv.quote.submittedAt,
-        eligible: inv.eligibility.eligible,
-        blockingIssueReasons: inv.eligibility.blockingIssues.map((i) => i.reason),
-        warningIssueReasons: inv.eligibility.warnings.map((i) => i.reason),
-      };
-    });
-
-    return {
-      resources,
-      data: {
-        hasQuoteRound: true,
-        roundStatus: round.status,
-        scopeDescription: round.scopeDescription,
-        currencyCode: round.currencyCode,
-        dueAt: round.dueAt,
-        quotes,
-        attachmentCount: round.attachments.length,
-        analysisNote:
-          'Attachment content (uploaded PDFs/photos) was not analysed — this comparison uses only the structured quote fields and text fields listed above.',
-      },
-    };
-  },
+  handler: (prisma, organisationId, _auth, params) =>
+    buildQuoteComparisonFacts(prisma, organisationId, params.maintenanceRequestId),
 };
 
 // ---------------------------------------------------------------------------

@@ -54,8 +54,9 @@ function isValidTfn(digits: string): boolean {
 
 /** ABR's published ABN check-digit algorithm: subtract 1 from the first
  * digit, weight all 11 digits (10,1,3,5,7,9,11,13,15,17,19), sum must be
- * divisible by 89. */
-function isValidAbn(digits: string): boolean {
+ * divisible by 89. Exported for quote-extraction's ABN pre-pass
+ * (`findAbnCandidates` below) — same checksum, reused, never reimplemented. */
+export function isValidAbn(digits: string): boolean {
   if (digits.length !== 11) return false;
   const weights = [10, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19];
   const adjusted = [Number(digits[0]) - 1, ...digits.slice(1).split('').map(Number)];
@@ -168,4 +169,64 @@ export function redactSensitiveIdentifiers(text: string): { redacted: string; fo
 export function redactSensitiveValue(value: unknown): unknown {
   if (typeof value !== 'string') return value;
   return redactSensitiveIdentifiers(value).redacted;
+}
+
+const ABN_LABEL = /\bA\.?B\.?N\.?\b|\baustralian\s*business\s*number\b/i;
+const BARE_ABN_PATTERN = /\b\d{2}[\s]?\d{3}[\s]?\d{3}[\s]?\d{3}\b/g;
+
+export interface AbnCandidate {
+  /** Normalised 11-digit ABN, formatted "NN NNN NNN NNN" for display. */
+  abn: string;
+  pageNumber: number;
+  /** The matched line, trimmed — never the surrounding document, and never
+   * anything beyond what's needed to show a reviewer where this came from. */
+  evidence: string;
+}
+
+/**
+ * M5 quotation-extraction ABN pre-pass — deliberately separate from (and
+ * run strictly BEFORE) redactSensitiveIdentifiers. Reuses this module's
+ * own isValidAbn checksum; this is additive only — redactSensitiveIdentifiers
+ * itself is completely unchanged, so every existing caller (onboarding's
+ * own document categories) keeps redacting ABNs with no extraction
+ * attempt, exactly as before.
+ *
+ * A bare checksum-valid 11-digit run is NOT enough on its own — plenty of
+ * unrelated numbers (invoice numbers, phone numbers) pass the ABN checksum
+ * by coincidence. Only a checksum-valid number sitting near an explicit
+ * "ABN"/"Australian Business Number" label (same line, or the line
+ * immediately after the label — mirroring redactLabelledLines's own
+ * line-adjacency window, since real-world OCR layouts routinely put a
+ * label on one line and its value on the next) is reported as a
+ * candidate. Checksum validity proves the number is a well-formed ABN,
+ * never that it is genuinely this contractor's own registered ABN, that
+ * the business is currently registered, or that the contractor's claimed
+ * identity is verified — callers must never present it as such.
+ */
+export function findAbnCandidates(pageText: string, pageNumber: number): AbnCandidate[] {
+  const lines = pageText.split('\n');
+  const candidates: AbnCandidate[] = [];
+  const seen = new Set<string>();
+
+  const scanLineForAbn = (lineIndex: number) => {
+    if (lineIndex < 0 || lineIndex >= lines.length) return;
+    const line = lines[lineIndex]!;
+    for (const match of line.matchAll(BARE_ABN_PATTERN)) {
+      const digits = match[0].replace(/\s/g, '');
+      if (digits.length !== 11 || !isValidAbn(digits)) continue;
+      const formatted = `${digits.slice(0, 2)} ${digits.slice(2, 5)} ${digits.slice(5, 8)} ${digits.slice(8, 11)}`;
+      const dedupeKey = `${pageNumber}:${digits}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      candidates.push({ abn: formatted, pageNumber, evidence: line.trim().slice(0, 200) });
+    }
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    if (!ABN_LABEL.test(lines[i]!)) continue;
+    scanLineForAbn(i);
+    scanLineForAbn(i + 1);
+  }
+
+  return candidates;
 }

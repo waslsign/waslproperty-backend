@@ -3,6 +3,7 @@ import { env } from '../../config/env.js';
 import { ConflictError, NotFoundError, UnauthorizedError } from '../../errors/AppError.js';
 import { emailService } from '../../lib/email.js';
 import { logger } from '../../lib/logger.js';
+import { presignGet } from '../../lib/s3.js';
 import {
   generateCommitteeApprovalToken,
   generateCommitteeOtp,
@@ -191,11 +192,10 @@ export class CommitteeExternalAccessService {
    * The full submission pack — scope, quotes/variation detail, budget
    * impact, financial allocation. Requires this token's OTP to have been
    * verified at least once (via verifyOtp, or implicitly by having already
-   * decided) — otherwise 403. Document CONTENT (not just attachment ids,
-   * which the snapshot already carries) is deliberately not proxied
-   * through this external, unauthenticated path at all in M3 — a member
-   * who needs to inspect an actual attached file uses the authenticated
-   * portal, which already has existing, capability-gated document access.
+   * decided) — otherwise 403. Document CONTENT was never proxied through
+   * this path in M3 (a member had to use the authenticated portal
+   * instead) — M5 §7 closed that gap with getVerifiedAttachment below,
+   * reusing this exact same OTP-verification gate.
    */
   async getVerifiedPack(rawToken: string) {
     const token = await this.getTokenByRawToken(rawToken);
@@ -214,6 +214,46 @@ export class CommitteeExternalAccessService {
       variationId: pack.variationId,
       variationSnapshot: pack.variationSnapshot,
       propertyAndLocationSnapshot: pack.propertyAndLocationSnapshot,
+    };
+  }
+
+  /**
+   * M5 §7 — resolves the M4-documented "external, unauthenticated OTP path
+   * never proxies document content at all" limitation, using the existing
+   * architecture with no material redesign: the same `otpVerifiedAt` gate
+   * `getVerifiedPack` already requires, plus the exact same frozen
+   * `quotesSnapshot[].attachmentIds` allow-list
+   * `CommitteeApprovalRequestService.getAttachment` already enforces for
+   * the authenticated portal (never a live `ContractorQuote.attachments`
+   * query — a document added to the quote after this pack was prepared
+   * stays unreachable here too). Never returns a presigned URL before the
+   * token's OTP has been verified at least once.
+   */
+  async getVerifiedAttachment(rawToken: string, attachmentId: string) {
+    const token = await this.getTokenByRawToken(rawToken);
+    if (!token.otpVerifiedAt) {
+      throw new UnauthorizedError('Verify a one-time code before viewing a submission pack document');
+    }
+
+    const quotesSnapshot = (token.request.submissionPack.quotesSnapshot ?? []) as Array<{
+      attachmentIds?: string[];
+    }>;
+    const allowedIds = new Set(quotesSnapshot.flatMap((q) => q.attachmentIds ?? []));
+    if (!allowedIds.has(attachmentId)) {
+      throw new NotFoundError('Attachment not found in this submission pack');
+    }
+
+    const attachment = await this.prisma.contractorQuoteAttachment.findFirst({
+      where: { id: attachmentId, organisationId: token.organisationId },
+    });
+    if (!attachment) throw new NotFoundError('Attachment not found');
+
+    return {
+      id: attachment.id,
+      fileName: attachment.fileName,
+      contentType: attachment.contentType,
+      documentType: attachment.documentType,
+      url: await presignGet(attachment.storageKey),
     };
   }
 

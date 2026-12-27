@@ -1,6 +1,38 @@
 import { Prisma, type PrismaClient } from '@prisma/client';
 import { ConflictError, NotFoundError } from '../../errors/AppError.js';
 import { BudgetAvailabilityService } from '../financials/budget-availability.service.js';
+import { freezeComparisonForSubmissionPack } from '../quotes/quote-comparison-ai.service.js';
+
+/**
+ * M5 §3 — best-effort, additive only: a STALE or DRAFT AI comparison, or
+ * no comparison at all, must never block preparing a committee submission
+ * pack (the manual workflow stays fully available when AI analysis is
+ * unavailable/unsuccessful/not yet reviewed — see M5 §6's own requirement).
+ * Any other error is a real bug and must propagate.
+ */
+async function tryFreezeComparison(
+  client: PrismaClient | Prisma.TransactionClient,
+  organisationId: string,
+  maintenanceRequestId: string,
+): Promise<{ comparisonSummaryId: string | null; comparisonSummarySnapshot: Prisma.InputJsonValue | typeof Prisma.JsonNull }> {
+  try {
+    const result = await freezeComparisonForSubmissionPack(
+      client as PrismaClient,
+      organisationId,
+      maintenanceRequestId,
+    );
+    if (!result) return { comparisonSummaryId: null, comparisonSummarySnapshot: Prisma.JsonNull };
+    return {
+      comparisonSummaryId: result.comparisonSummaryId,
+      comparisonSummarySnapshot: result.snapshot as unknown as Prisma.InputJsonValue,
+    };
+  } catch (err) {
+    if (err instanceof ConflictError) {
+      return { comparisonSummaryId: null, comparisonSummarySnapshot: Prisma.JsonNull };
+    }
+    throw err;
+  }
+}
 
 /**
  * M3 — builds the immutable, versioned record a committee actually reviews
@@ -100,6 +132,8 @@ export class CommitteeSubmissionPackService {
     });
     const version = (lastVersion?.version ?? 0) + 1;
 
+    const comparison = await tryFreezeComparison(client, organisationId, maintenanceRequestId);
+
     const pack = await client.committeeSubmissionPack.create({
       data: {
         organisationId,
@@ -114,6 +148,8 @@ export class CommitteeSubmissionPackService {
         selectedQuoteId,
         propertyAndLocationSnapshot: propertyAndLocationSnapshot as Prisma.InputJsonValue,
         preparedByUserId: actorUserId,
+        comparisonSummaryId: comparison.comparisonSummaryId,
+        comparisonSummarySnapshot: comparison.comparisonSummarySnapshot,
       },
     });
 
@@ -258,6 +294,8 @@ export class CommitteeSubmissionPackService {
     });
     const version = (lastVersion?.version ?? 0) + 1;
 
+    const comparison = await tryFreezeComparison(client, organisationId, maintenanceRequestId);
+
     const pack = await client.committeeSubmissionPack.create({
       data: {
         organisationId,
@@ -274,6 +312,8 @@ export class CommitteeSubmissionPackService {
         variationSnapshot: variationSnapshot as unknown as Prisma.InputJsonValue,
         propertyAndLocationSnapshot: propertyAndLocationSnapshot as Prisma.InputJsonValue,
         preparedByUserId: actorUserId,
+        comparisonSummaryId: comparison.comparisonSummaryId,
+        comparisonSummarySnapshot: comparison.comparisonSummarySnapshot,
       },
     });
 

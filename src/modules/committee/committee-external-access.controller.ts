@@ -19,6 +19,14 @@ export async function getVerifiedCommitteeApprovalPack(req: Request, res: Respon
   res.json(result);
 }
 
+export async function getVerifiedCommitteeApprovalAttachment(req: Request, res: Response) {
+  const result = await externalAccess.getVerifiedAttachment(
+    req.params.token as string,
+    req.params.attachmentId as string,
+  );
+  res.json(result);
+}
+
 export async function requestCommitteeOtp(req: Request, res: Response) {
   const result = await externalAccess.requestOtp(req.params.token as string);
   res.status(201).json(result);

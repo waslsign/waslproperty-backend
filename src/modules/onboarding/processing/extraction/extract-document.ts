@@ -12,6 +12,7 @@ import { flattenRawInterpretation, pageConfidence, type FlatExtractedValue } fro
 import { parseCsvAsRecords } from './csv-parser.js';
 import { readXlsxAsRecords } from './xlsx-reader.js';
 import { interpretDocument } from './ai-interpreter.js';
+import { assertWithinExtractionBudget } from './budget.js';
 import { validateExtractedFields } from './validate.js';
 import { detectDocumentSimilarities } from './duplicate-detection.js';
 import { redactSensitiveIdentifiers, redactSensitiveValue } from '../../../../lib/pii-redaction.js';
@@ -185,14 +186,18 @@ async function extractViaContract(
   const extraction = await extractionProvider.extract(fileBytes, env.DOCUMENT_ANALYSIS_MAX_PAGES);
   const raw = await interpretDocument(prisma, {
     organisationId: document.organisationId,
-    onboardingSessionId: document.onboardingSessionId,
-    onboardingDocumentId: document.id,
     uploadedByUserId: document.uploadedByUserId,
     pages: extraction.pages,
     promptHints: contract.aiInterpreter.promptHints,
     schemaInstruction: contract.aiInterpreter.schemaInstruction,
     rawSchema: contract.aiInterpreter.rawSchema,
     maxOutputTokens: contract.aiInterpreter.maxOutputTokens,
+    targetResource: { resourceType: 'OnboardingDocument', resourceId: document.id },
+    assertWithinBudget: () =>
+      assertWithinExtractionBudget(prisma, {
+        onboardingSessionId: document.onboardingSessionId,
+        onboardingDocumentId: document.id,
+      }),
   });
   const flat = flattenRawInterpretation(raw);
   return flat.map((f) => flatValueToWrittenField(f, extraction.pages, `ai-interpreter:${extraction.engine}`));

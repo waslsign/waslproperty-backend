@@ -21,6 +21,7 @@ import {
   updateComparisonNotesSchema,
 } from '../../modules/quotes/quote-rounds.schemas.js';
 import { createQuoteClarificationMessageSchema } from '../../modules/quotes/quote-clarification.schemas.js';
+import { correctExtractedFieldSchema } from '../../modules/quotes/quote-extraction.schemas.js';
 import { commonErrors, jsonContent } from '../components/common.schemas.js';
 import {
   contractorQuoteSchema,
@@ -602,6 +603,151 @@ registry.registerPath({
   },
   responses: {
     200: jsonContent(attachmentSchema, 'Removed.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+  },
+});
+
+// --- M5 — AI Quotation Intelligence ---
+
+const extractedFieldSchema = registry.register(
+  'QuoteExtractedField',
+  z.object({
+    id: z.string(),
+    fieldPath: z.string(),
+    value: z.unknown(),
+    currentValue: z.unknown(),
+    confidenceScore: z.union([z.number(), z.string()]),
+    confidence: z.enum(['HIGH', 'REVIEW', 'LOW']),
+    sourceType: z.enum(['PDF_TEXT', 'OCR', 'VISION', 'AI_INTERPRETATION', 'CSV_PARSE', 'XLSX_PARSE', 'DERIVED']),
+    sourcePage: z.number().int().nullable(),
+    evidence: z.string().nullable(),
+    extractionMethod: z.string(),
+    acceptedAt: z.string().datetime().nullable(),
+    acceptedByUserId: z.string().nullable(),
+    createdAt: z.string().datetime(),
+  }),
+);
+
+const quoteExtractionSchema = registry.register(
+  'QuoteExtraction',
+  z.object({
+    id: z.string(),
+    contractorQuoteAttachmentId: z.string(),
+    contractorQuoteId: z.string(),
+    status: z.enum(['PENDING', 'PROCESSING', 'COMPLETED', 'REQUIRES_REVIEW', 'FAILED', 'SUPERSEDED']),
+    requestedByUserId: z.string(),
+    requestedAt: z.string().datetime(),
+    completedAt: z.string().datetime().nullable(),
+    failureReason: z.string().nullable(),
+    fields: z.array(extractedFieldSchema).optional(),
+    createdAt: z.string().datetime(),
+    updatedAt: z.string().datetime(),
+  }),
+);
+
+const extractionIdParam = registry.register(
+  'QuoteExtractionIdParam',
+  z.object({ id: z.string(), extractionId: z.string() }),
+);
+const extractionFieldIdParam = registry.register(
+  'QuoteExtractionFieldIdParam',
+  z.object({ id: z.string(), extractionId: z.string(), fieldId: z.string() }),
+);
+
+registry.registerPath({
+  method: 'post',
+  path: '/quote-rounds/quotes/{id}/attachments/{attachmentId}/extraction',
+  operationId: 'requestQuoteExtraction',
+  tags: [TAG],
+  summary: 'Requests (or re-requests) AI extraction of a quotation document.',
+  description:
+    'Requires `quotes.manage`. Never automatic — always this explicit action. Rejected (409) while an extraction is already PENDING/PROCESSING for this attachment, or once any of its fields has already been reviewed (accepted or corrected) — replace the document to get a genuinely fresh extraction instead.',
+  security: SECURITY_CUSTOMER,
+  request: { params: attachmentIdParam },
+  responses: {
+    201: jsonContent(quoteExtractionSchema, 'Extraction requested/queued.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/quote-rounds/quotes/{id}/extractions/{extractionId}',
+  operationId: 'getQuoteExtraction',
+  tags: [TAG],
+  summary: 'Reads one extraction and its extracted fields.',
+  description: 'Requires `quotes.view`.',
+  security: SECURITY_CUSTOMER,
+  request: { params: extractionIdParam },
+  responses: {
+    200: jsonContent(quoteExtractionSchema, 'Extraction with fields.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/quote-rounds/quotes/{id}/extractions/{extractionId}/fields/{fieldId}/correct',
+  operationId: 'correctQuoteExtractedField',
+  tags: [TAG],
+  summary: 'Records a human correction to one extracted field.',
+  description:
+    'Requires `quotes.manage`. Appends a ContractorQuoteFieldCorrection audit row (previous → new value, who, when, optional reason) before updating the field’s own currentValue; confidence is forced to HIGH since a human has now explicitly confirmed this value.',
+  security: SECURITY_CUSTOMER,
+  request: {
+    params: extractionFieldIdParam,
+    body: { content: { 'application/json': { schema: correctExtractedFieldSchema } } },
+  },
+  responses: {
+    200: jsonContent(extractedFieldSchema, 'Corrected.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    422: commonErrors[422],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/quote-rounds/quotes/{id}/extractions/{extractionId}/fields/{fieldId}/accept',
+  operationId: 'acceptQuoteExtractedField',
+  tags: [TAG],
+  summary: 'Confirms an extracted field is correct as extracted, with no change needed.',
+  description:
+    'Requires `quotes.manage`. Only a field with acceptedAt set (or a correction history) is ever eligible for promoteToQuote — an AI-only, never-reviewed value is never promoted.',
+  security: SECURITY_CUSTOMER,
+  request: { params: extractionFieldIdParam },
+  responses: {
+    200: jsonContent(extractedFieldSchema, 'Accepted.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/quote-rounds/quotes/{id}/extractions/{extractionId}/promote',
+  operationId: 'promoteQuoteExtraction',
+  tags: [TAG],
+  summary: 'Promotes every accepted extracted field onto a new quote revision.',
+  description:
+    'Requires `quotes.manage`. Reuses QuotesService.reviseQuote wholesale — never mutates the quote in place — so this carries the exact same supersede-and-repoint-the-work-order and M3 approval-invalidation behaviour as a manual revision. Every non-promoted field is carried forward unchanged. A no-op (`promoted: false`, quote unchanged) when the accepted fields exactly match the quote’s existing values — an AI analysis alone never invalidates an approval.',
+  security: SECURITY_CUSTOMER,
+  request: { params: extractionIdParam },
+  responses: {
+    200: jsonContent(
+      z.object({ promoted: z.boolean(), quote: contractorQuoteSchema }),
+      'Promotion result.',
+    ),
     401: commonErrors[401],
     403: commonErrors[403],
     404: commonErrors[404],

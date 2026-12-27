@@ -285,8 +285,9 @@ registry.registerPath({
     'the request’s own frozen submissionPack.quotesSnapshot attachmentIds — never a live query of the ' +
     'underlying quote’s current attachments — so a document added after this pack was prepared, or ' +
     'belonging to a different quote, is never reachable here even if it later appears in a newer, ' +
-    'superseding pack. The unauthenticated OTP-token path never exposes document content at all; only ' +
-    'this authenticated portal route does.',
+    'superseding pack. The unauthenticated OTP-token path has the equivalent GET ' +
+    '/committee-approval/{token}/attachments/{attachmentId} (M5 §7), gated by that token’s own OTP ' +
+    'verification instead of a logged-in session.',
   security: SECURITY_CUSTOMER,
   request: { params: committeeAttachmentIdParam },
   responses: {
@@ -421,12 +422,47 @@ registry.registerPath({
   summary: 'Public, unauthenticated, OTP-gated — the full submission pack (scope, quotes/variation, budget impact, financial allocation).',
   description:
     'M3 §9.2/§11.5 — requires this token’s OTP to have already been verified (POST .../verify-otp); ' +
-    'otherwise 401. Document CONTENT is not exposed through this path at all in M3 — only the ' +
-    'attachment ids the snapshot already carries; a member needing the actual files uses the ' +
-    'authenticated portal.',
+    'otherwise 401. Document CONTENT is not inlined in this response — only the attachment ids the ' +
+    'snapshot already carries; see GET .../attachments/{attachmentId} (M5 §7) for the documents ' +
+    'themselves, gated by this same OTP verification.',
   request: { params: committeeTokenParam },
   responses: {
     200: jsonContent(committeeExternalFullPackSchema, 'The full submission pack this token is scoped to.'),
+    401: commonErrors[401],
+    404: commonErrors[404],
+  },
+});
+
+const committeeTokenAttachmentParam = registry.register(
+  'CommitteeExternalTokenAttachmentIdParam',
+  z.object({ token: z.string(), attachmentId: z.string() }),
+);
+
+registry.registerPath({
+  method: 'get',
+  path: '/committee-approval/{token}/attachments/{attachmentId}',
+  operationId: 'getVerifiedCommitteeApprovalAttachment',
+  tags: [TAG],
+  summary: 'Public, unauthenticated, OTP-gated — one document from this token’s own submission pack.',
+  description:
+    'M5 §7 — closes the M3/M4 limitation where the external OTP path never exposed document content ' +
+    'at all. Requires this token’s OTP to have already been verified (POST .../verify-otp), exactly ' +
+    'like GET .../details; authorised purely against the frozen submissionPack.quotesSnapshot ' +
+    'attachmentIds the same way the authenticated portal’s own ' +
+    'GET /committee/approval-requests/{id}/attachments/{attachmentId} is — a document added to the ' +
+    'quote after this pack was prepared is never reachable here either.',
+  request: { params: committeeTokenAttachmentParam },
+  responses: {
+    200: jsonContent(
+      z.object({
+        id: z.string(),
+        fileName: z.string(),
+        contentType: z.string(),
+        documentType: z.string(),
+        url: z.string().url(),
+      }),
+      'The document’s metadata and a freshly presigned, short-lived download URL.',
+    ),
     401: commonErrors[401],
     404: commonErrors[404],
   },

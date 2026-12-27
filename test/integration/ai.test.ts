@@ -296,6 +296,64 @@ describe('Wasl AI — investigation value', () => {
     expect(historyContents).toContain('It is still open.');
     void maintenanceRequestId;
   });
+
+  it('M5 fix — get_quote_comparison_facts now covers a Direct Work quote, not just RFQ rounds', async () => {
+    const owner = await setupOrgWithAi();
+    const { maintenanceRequestId } = await createPropertySpaceRequest(owner.accessToken);
+
+    const workOrderRes = await request(app)
+      .post('/api/v1/work-orders')
+      .set(authHeader(owner.accessToken))
+      .send({
+        maintenanceRequestId,
+        title: 'Fix leaking AC',
+        description: 'Replace the faulty valve.',
+        priority: 'HIGH',
+      });
+    expect(workOrderRes.status).toBe(201);
+
+    const contractorRes = await request(app)
+      .post('/api/v1/contractors')
+      .set(authHeader(owner.accessToken))
+      .send({ name: 'Cool Air HVAC', email: `ops+${Date.now()}@coolair.com`, tradeTypes: ['HVAC'] });
+    expect(contractorRes.status).toBe(201);
+
+    const quoteRes = await request(app)
+      .post('/api/v1/quotes')
+      .set(authHeader(owner.accessToken))
+      .send({ workOrderId: workOrderRes.body.id, contractorId: contractorRes.body.id, amount: 450 });
+    expect(quoteRes.status).toBe(201);
+
+    chatMock
+      .mockResolvedValueOnce(toolCallMessage('get_quote_comparison_facts', { maintenanceRequestId }))
+      .mockResolvedValueOnce(
+        finalMessage({
+          answer: 'There is one Direct Work quote recorded.',
+          sections: [],
+          findings: [],
+          resources: [],
+          suggestedActions: [],
+        }),
+      );
+
+    const res = await request(app)
+      .post('/api/v1/ai/conversations')
+      .set(authHeader(owner.accessToken))
+      .send({ message: 'What quotes exist for this request?' });
+    expect(res.status).toBe(201);
+
+    const secondCallParams = chatMock.mock.calls[1]![0];
+    const toolResultMessage = secondCallParams.messages.find(
+      (m: { role: string; name?: string }) => m.role === 'tool' && m.name === 'get_quote_comparison_facts',
+    );
+    const toolResult = JSON.parse(toolResultMessage.content);
+    expect(toolResult.hasQuoteRound).toBe(false);
+    expect(toolResult.procurementPath).toBe('DIRECT_WORK');
+    expect(toolResult.quotes).toHaveLength(1);
+    expect(toolResult.quotes[0].quoteId).toBe(quoteRes.body.id);
+    expect(toolResult.quotes[0].amount).toBe('450');
+    expect(toolResult.quotes[0].contractorName).toBe('Cool Air HVAC');
+  });
 });
 
 describe('Wasl AI — security guardrails', () => {

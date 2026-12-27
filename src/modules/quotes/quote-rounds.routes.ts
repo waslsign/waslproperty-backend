@@ -32,6 +32,13 @@ import {
   sendQuoteRoundReminder,
   updateComparisonNotes,
 } from './quote-rounds.controller.js';
+import {
+  acceptQuoteExtractedField,
+  correctQuoteExtractedField,
+  getQuoteExtraction,
+  promoteQuoteExtraction,
+  requestQuoteExtraction,
+} from './quote-extraction.controller.js';
 
 export const quoteRoundsRouter = Router();
 
@@ -142,4 +149,34 @@ quoteRoundsRouter.delete(
   '/quotes/:id/attachments/:attachmentId',
   requireCapability('quotes.manage', fromQuoteParam('id')),
   asyncHandler(removeQuoteAttachment),
+);
+
+// M5 — AI Quotation Intelligence. Same quotes.view/quotes.manage gating as
+// the attachments above — no separate AI-specific capability, mirroring
+// onboarding's own single onboarding.manage gate for its extraction
+// trigger.
+quoteRoundsRouter.post(
+  '/quotes/:id/attachments/:attachmentId/extraction',
+  requireCapability('quotes.manage', fromQuoteParam('id')),
+  asyncHandler(requestQuoteExtraction),
+);
+quoteRoundsRouter.get(
+  '/quotes/:id/extractions/:extractionId',
+  requireCapability('quotes.view', fromQuoteParam('id')),
+  asyncHandler(getQuoteExtraction),
+);
+quoteRoundsRouter.post(
+  '/quotes/:id/extractions/:extractionId/fields/:fieldId/correct',
+  requireCapability('quotes.manage', fromQuoteParam('id')),
+  asyncHandler(correctQuoteExtractedField),
+);
+quoteRoundsRouter.post(
+  '/quotes/:id/extractions/:extractionId/fields/:fieldId/accept',
+  requireCapability('quotes.manage', fromQuoteParam('id')),
+  asyncHandler(acceptQuoteExtractedField),
+);
+quoteRoundsRouter.post(
+  '/quotes/:id/extractions/:extractionId/promote',
+  requireCapability('quotes.manage', fromQuoteParam('id')),
+  asyncHandler(promoteQuoteExtraction),
 );
