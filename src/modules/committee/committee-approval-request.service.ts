@@ -4,6 +4,7 @@ import { recordActivity } from '../activity/activity.js';
 import { notifyUsers } from '../notifications/notifications.js';
 import { effectiveMembershipWhere } from '../authorization/authorization.service.js';
 import { ApprovalPolicyService } from '../approval-policy/approval-policy.service.js';
+import { presignGet } from '../../lib/s3.js';
 import { CommitteeExternalAccessService } from './committee-external-access.service.js';
 import { CommitteeSubmissionPackService } from './committee-submission-pack.service.js';
 import type { CreateCommitteeApprovalRequestInput } from './committee.schemas.js';
@@ -424,6 +425,47 @@ export class CommitteeApprovalRequestService {
     });
     if (!request) throw new NotFoundError('Committee approval request not found');
     return request;
+  }
+
+  /**
+   * §4 — "committee members can access only documents included in their
+   * authorised submission pack." Authorisation here is entirely the
+   * frozen quotesSnapshot's own attachmentIds list (never a live
+   * ContractorQuote.attachments query), so a document added to the quote
+   * after this pack was prepared — or belonging to a different quote in
+   * the same round — is never reachable through this request, even once
+   * it's later folded into a newer, superseding pack. Scoped to the
+   * authenticated portal only; the unauthenticated OTP-token path
+   * deliberately never proxies document content at all (see
+   * CommitteeExternalAccessService.getVerifiedPack's own doc comment).
+   */
+  async getAttachment(organisationId: string, requestId: string, attachmentId: string) {
+    const request = await this.prisma.committeeApprovalRequest.findFirst({
+      where: { id: requestId, organisationId },
+      include: { submissionPack: { select: { quotesSnapshot: true } } },
+    });
+    if (!request) throw new NotFoundError('Committee approval request not found');
+
+    const quotesSnapshot = (request.submissionPack.quotesSnapshot ?? []) as Array<{
+      attachmentIds?: string[];
+    }>;
+    const allowedIds = new Set(quotesSnapshot.flatMap((q) => q.attachmentIds ?? []));
+    if (!allowedIds.has(attachmentId)) {
+      throw new NotFoundError('Attachment not found in this submission pack');
+    }
+
+    const attachment = await this.prisma.contractorQuoteAttachment.findFirst({
+      where: { id: attachmentId, organisationId },
+    });
+    if (!attachment) throw new NotFoundError('Attachment not found');
+
+    return {
+      id: attachment.id,
+      fileName: attachment.fileName,
+      contentType: attachment.contentType,
+      documentType: attachment.documentType,
+      url: await presignGet(attachment.storageKey),
+    };
   }
 
   async listForMaintenanceRequest(organisationId: string, maintenanceRequestId: string) {

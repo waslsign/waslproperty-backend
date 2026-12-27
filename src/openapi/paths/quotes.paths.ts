@@ -13,6 +13,10 @@ import {
   createQuoteRoundSchema,
   inviteContractorsSchema,
   presignQuoteAttachmentSchema,
+  quoteAttachmentDocumentTypes,
+  registerQuoteAttachmentSchema,
+  removeQuoteAttachmentSchema,
+  replaceQuoteAttachmentSchema,
   rfqPublicSubmitSchema,
   updateComparisonNotesSchema,
 } from '../../modules/quotes/quote-rounds.schemas.js';
@@ -58,7 +62,11 @@ const attachmentSchema = registry.register(
     fileName: z.string(),
     contentType: z.string(),
     fileSize: z.number().int(),
+    documentType: z.enum(quoteAttachmentDocumentTypes),
+    uploadedByUserId: z.string().nullable().optional(),
+    replacesAttachmentId: z.string().nullable().optional(),
     createdAt: z.string().datetime(),
+    url: z.string().url().optional(),
   }),
 );
 
@@ -517,14 +525,20 @@ registry.registerPath({
   operationId: 'registerQuoteAttachment',
   tags: [TAG],
   summary: 'Registers a quote attachment after upload.',
-  description: 'Requires `quotes.manage`.',
+  description:
+    'Requires `quotes.manage`. Refused (409) once the quote reaches a terminal status (SUPERSEDED/DECLINED/WITHDRAWN/EXPIRED/NOT_SELECTED), or once the quote already holds the maximum number of active documents.',
   security: SECURITY_CUSTOMER,
-  request: { params: quoteIdParam },
+  request: {
+    params: quoteIdParam,
+    body: { content: { 'application/json': { schema: registerQuoteAttachmentSchema } } },
+  },
   responses: {
     201: jsonContent(attachmentSchema, 'Registered.'),
     401: commonErrors[401],
     403: commonErrors[403],
     404: commonErrors[404],
+    409: commonErrors[409],
+    422: commonErrors[422],
   },
 });
 
@@ -533,7 +547,7 @@ registry.registerPath({
   path: '/quote-rounds/quotes/{id}/attachments',
   operationId: 'listQuoteAttachments',
   tags: [TAG],
-  summary: 'Lists a quote’s attachments.',
+  summary: 'Lists a quote’s active (non-removed) attachments.',
   description: 'Requires `quotes.view`.',
   security: SECURITY_CUSTOMER,
   request: { params: quoteIdParam },
@@ -542,6 +556,56 @@ registry.registerPath({
     401: commonErrors[401],
     403: commonErrors[403],
     404: commonErrors[404],
+  },
+});
+
+const attachmentIdParam = registry.register(
+  'QuoteAttachmentIdParam',
+  z.object({ id: z.string(), attachmentId: z.string() }),
+);
+
+registry.registerPath({
+  method: 'post',
+  path: '/quote-rounds/quotes/{id}/attachments/{attachmentId}/replace',
+  operationId: 'replaceQuoteAttachment',
+  tags: [TAG],
+  summary: 'Replaces a document, soft-deleting the one it supersedes.',
+  description:
+    'Requires `quotes.manage`. The replaced document is marked REMOVED, never deleted — its history stays available for audit. If this quote currently governs a PENDING committee approval request, replacing one of its documents re-raises that request via the same M3 material-change-resubmission mechanism `revise` uses.',
+  security: SECURITY_CUSTOMER,
+  request: {
+    params: attachmentIdParam,
+    body: { content: { 'application/json': { schema: replaceQuoteAttachmentSchema } } },
+  },
+  responses: {
+    201: jsonContent(attachmentSchema, 'Replaced.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+    422: commonErrors[422],
+  },
+});
+
+registry.registerPath({
+  method: 'delete',
+  path: '/quote-rounds/quotes/{id}/attachments/{attachmentId}',
+  operationId: 'removeQuoteAttachment',
+  tags: [TAG],
+  summary: 'Removes (soft-deletes) a document from a quote.',
+  description:
+    'Requires `quotes.manage`. Soft-delete only — the row and its S3 object are preserved for audit. If this quote currently governs a PENDING committee approval request, removing one of its documents re-raises that request.',
+  security: SECURITY_CUSTOMER,
+  request: {
+    params: attachmentIdParam,
+    body: { content: { 'application/json': { schema: removeQuoteAttachmentSchema } } },
+  },
+  responses: {
+    200: jsonContent(attachmentSchema, 'Removed.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
   },
 });
 
@@ -631,10 +695,15 @@ registry.registerPath({
   tags: [TAG],
   summary: 'Public — registers a quote attachment after upload, via the secure link.',
   security: SECURITY_PUBLIC,
-  request: { params: rfqTokenParam },
+  request: {
+    params: rfqTokenParam,
+    body: { content: { 'application/json': { schema: registerQuoteAttachmentSchema } } },
+  },
   responses: {
     201: jsonContent(attachmentSchema, 'Registered.'),
+    403: commonErrors[403],
     404: commonErrors[404],
+    422: commonErrors[422],
   },
 });
 

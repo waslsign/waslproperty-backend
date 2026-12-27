@@ -6,6 +6,7 @@ import { fromCommitteeApprovalRequestParam } from '../../middlewares/resolveProp
 import {
   addCommitteeApprovalCommentPortal,
   getCommitteeApprovalRequest,
+  getCommitteeApprovalRequestAttachment,
   listCommitteeApprovalComments,
   listMyCommitteeApprovalRequests,
   recordCommitteeDecision,
@@ -34,6 +35,11 @@ committeePortalRouter.get(
   '/:id',
   requireCapability('committee.view', fromCommitteeApprovalRequestParam('id')),
   asyncHandler(getCommitteeApprovalRequest),
+);
+committeePortalRouter.get(
+  '/:id/attachments/:attachmentId',
+  requireCapability('committee.view', fromCommitteeApprovalRequestParam('id')),
+  asyncHandler(getCommitteeApprovalRequestAttachment),
 );
 committeePortalRouter.post(
   '/:id/decide',

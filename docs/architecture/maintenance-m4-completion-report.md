@@ -288,81 +288,206 @@ behaviour — every new field/action is conditioned only on ordinary `maintenanc
   from every other status's generic transition array, even though the backend's own transition table
   would technically allow it, so a manager can never reach it through the plain status dropdown.
 
-## 12. Known limitations and outstanding items
+## 12. M4 conditional approval follow-up: manual quotation attachments
 
-- **Manual-quotation attachment upload was not implemented.** The architecture design doc's own §5
-  described extending `ManualRecordForm` with an attachment-upload step (wiring the already-existing
-  `presignAttachment`/`registerAttachment` hooks). This was not built this pass — confirmed by
-  inspection, no such wiring exists anywhere in the quotes module's frontend. Flagged here rather
-  than built hastily now, since the user explicitly asked this session to minimise S3 bucket usage
-  during testing to avoid cost; building and then live-testing a file-upload flow would have worked
-  against that instruction. Open for a follow-up pass.
+M4 was conditionally approved subject to completing manual-quotation attachment upload (the gap
+flagged in the original §12, now resolved — see below) as a direct dependency for M5's AI quotation
+extraction. This section covers that follow-up pass in full: attachment upload/view/replace/remove on
+a manually-recorded `ContractorQuote`, their exposure to the comparison page and committee submission
+pack, authenticated committee-portal document retrieval, and approval-invalidation on material
+document changes. No M5 work (AI extraction) was started.
+
+### 12.1 Architecture — reuse, not a parallel system
+
+A full presign/register/list implementation for quote attachments already existed, unused by the
+frontend, in `quote-rounds.service.ts`/`.controller.ts`/`.routes.ts` (mounted under
+`/api/v1/quote-rounds/quotes/:id/attachments...`) — an initial attempt to build a second, parallel
+attachment service on `quotesRouter` was caught by the TypeScript compiler surfacing pre-existing
+call sites with the same shape, deleted before being wired into any route, and the existing module
+was extended in place instead. This is exactly the "inspect existing implementations before making
+changes" instruction's own purpose.
+
+### 12.2 Schema
+
+`ContractorQuoteAttachment` extended (migration
+`20261227070541_quote_attachment_lifecycle`, applied to both the dev and test databases): new
+`documentType` (`ORIGINAL_QUOTATION | SUPPORTING_DOCUMENT`, required), `status`
+(`ACTIVE | REMOVED`, default `ACTIVE`), `removedAt`, `removedByUserId`, `replacesAttachmentId`
+(unique self-relation, mirroring `ContractorQuote.previousQuoteId`'s own revision-history
+convention). Three additive `ActivityEventType` values
+(`QUOTE_ATTACHMENTS_ADDED`/`QUOTE_ATTACHMENT_REPLACED`/`QUOTE_ATTACHMENT_REMOVED`). No destructive
+changes, no new tables beyond what the feature needed, no new storage infrastructure.
+
+### 12.3 Backend services and security
+
+- A quote in a terminal/historical status (`SUPERSEDED`, `DECLINED`, `WITHDRAWN`, `EXPIRED`,
+  `NOT_SELECTED`) refuses all document changes (`ConflictError`, 409) — this is what satisfies
+  "preserving historical documents associated with approved or superseded quotation versions": once a
+  quote is frozen, its attachments are frozen with it.
+- Per-quote document-count (`QUOTE_ATTACHMENT_MAX_FILES`, default 10) and per-file size
+  (`QUOTE_ATTACHMENT_MAX_SIZE_MB`, default 15) limits, enforced server-side, not just in the UI —
+  replacing the feature's prior, borrowed `CREDENTIAL_DOCUMENT_MAX_SIZE_MB` env var with its own.
+  `registerAttachment`/`registerPublicAttachment` (the contractor-facing RFQ path) both had a real,
+  pre-existing gap where the request body was never validated by zod at all — fixed on both paths.
+- Replace is a soft-delete-and-relink (old row → `REMOVED` + `removedAt`/`removedByUserId`; new row
+  created with `replacesAttachmentId` pointing at it) — no S3 object is ever physically deleted,
+  consistent with the rest of the codebase's document features.
+- Replacing or removing a document on a quote that currently governs a `PENDING`
+  `CommitteeApprovalRequest` automatically re-raises that approval via the exact same M3
+  resubmission-supersedes-prior-request mechanism already used for commercial-term revisions — a
+  material document change can never ride on approval granted before it existed. Scoped precisely to
+  `selectedQuoteId` so a change to a losing (not-yet-awarded) quote's documents never falsely
+  invalidates an unrelated approval.
+- Cross-organisation/property/contractor access is rejected the same way every other module in this
+  codebase rejects it (404, never a 403 that would confirm existence) — verified in both the new
+  integration tests and the live walkthrough (§12.6).
+
+### 12.4 Committee access to document content
+
+`CommitteeSubmissionPack`'s pre-existing `quotesSnapshot[].attachmentIds` (it already had this field
+before this pass — the pack-building code had anticipated the feature) is now populated from
+`ACTIVE`-only attachments at prepare time, frozen for the life of the pack. A new authenticated
+committee-portal endpoint, `GET /api/v1/committee/approval-requests/:id/attachments/:attachmentId`
+(gated `committee.view`), resolves a document only if its id is in that frozen snapshot — denying
+access to a document added to the quote *after* the pack was prepared, or belonging to an unrelated
+quote, even for a legitimate committee member on a legitimate request. The existing **external,
+unauthenticated OTP path was deliberately left untouched** — its own pre-existing design comment
+already states document content is never exposed there; that remains true.
+
+### 12.5 OpenAPI and frontend
+
+OpenAPI updated for every new/changed route (`src/openapi/paths/quotes.paths.ts`,
+`committee.paths.ts`) with real request/response schemas, including the two previously-bodyless
+register endpoints. New `QuoteAttachments.tsx` component (list, add, replace, remove — visual
+vocabulary matches the existing `CredentialDocumentPicker`, since this is additive to existing
+screens, not a new one, so the Stitch-unavailable-fallback carve-out applies), wired into both
+existing places a manually-recorded quote is shown: `QuoteComparisonPage.tsx`'s `QuoteCard` and
+`QuoteWorkflowSection.tsx` (Work Order detail page) — covering both "new" and "existing" manually
+recorded quotations without needing to touch `ManualRecordForm`/`CreateQuoteForm` directly, since
+both immediately render into one of these two panels.
+
+### 12.6 Live browser/API walkthrough
+
+All 7 scenarios from the governing instruction demonstrated against the dev servers (backend
+`:4201`, frontend `:5174`), using a freshly-seeded demo organisation and manually-created fixtures —
+no RFQ invitation was ever sent, no real contractor was ever emailed:
+
+1. **Manager records a quotation received externally** — PASS. Created manually (`source: MANUAL`),
+   submitted.
+2. **Uploads a synthetic contractor quotation PDF** — PASS. Verified through the actual browser UI:
+   uploaded via the "Add document" control, listed with its "Original quotation" badge, no console
+   errors.
+3. **Quotation saved successfully** — PASS. Attachment persisted and reloaded cleanly.
+4. **Original PDF retrievable/viewable** — PASS. The presigned GET URL returned by
+   `GET /quote-rounds/quotes/:id/attachments` resolved HTTP 200.
+5. **Available in the comparison listing and the committee submission pack** — PASS. After creating a
+   `CommitteeApprovalRequest`, the new authenticated endpoint
+   `GET /committee/approval-requests/:id/attachments/:attachmentId`, called with a genuine committee
+   member session, returned 200 with the file metadata and a presigned URL.
+6. **Unauthorised access denied** — PASS, three ways: no auth header → 401; a user in a completely
+   unrelated organisation → 404; a committee member on the same request trying to reach an attachment
+   uploaded *after* their pack was prepared (out-of-pack) → 404.
+7. **Replacing an approval-relevant document triggers invalidation** — PASS. Replacing the governing
+   `ORIGINAL_QUOTATION` document flipped the prior `PENDING` `CommitteeApprovalRequest` to
+   `SUPERSEDED` (`outcome: SUPERSEDED_BY_MATERIAL_CHANGE`) with a new `PENDING` request created in its
+   place — confirmed again independently for a remove of a `SUPPORTING_DOCUMENT`, showing the
+   invalidation is correctly not gated on document type.
+
+No bugs were found during this pass (the backend/frontend implementation was already covered by the
+new automated tests below before the walkthrough ran). All synthetic attachments created for the
+walkthrough (two small PDFs, used across three attachment rows total) were removed via the existing
+soft-delete endpoint before finishing — `GET` on the quote's attachments now returns `[]`. No S3
+bytes were, or needed to be, hard-deleted (by design, matching every other document feature in this
+codebase); no new bucket or storage infrastructure was created. The synthetic demo organisation,
+users, and the resulting 4-request committee-approval history were left in the dev database
+deliberately (not production data, not cleanup-worthy, and may be reusable for a later pass).
+
+### 12.7 M5 readiness
+
+Everything M5's AI document-extraction pipeline will need to consume is already in place and was not
+built further than this: original document identity (`id`, `storageKey` server-side,
+`replacesAttachmentId` chain), quotation/quotation-version association (`contractorQuoteId`, plus the
+same chain), organisation/property isolation (enforced the same way as every read/write path above),
+document type and metadata (`documentType`, `fileName`, `contentType`, `fileSize`), upload provenance
+(`uploadedByUserId`, `createdAt`), and full lifecycle/audit history (`status`, `removedAt`/
+`removedByUserId`, the three new `ActivityEventType` entries). **No AI extraction logic of any kind
+was implemented — M5 has not been started.**
+
+## 13. Known limitations and outstanding items
+
 - **Activity-feed cache staleness after a quote mutation** (§10) — the Work Order/Request detail
   pages' activity feed is not invalidated by `useReviseQuote`/`useApproveQuote`/`useRejectQuote`/etc.,
   so a fresh mutation's own activity entry only appears after a reload, not immediately. Pre-existing
   across the whole quotes module (confirmed: the same `invalidateForQuote` helper is shared by every
-  quote mutation, none of which touch the activity query), not introduced or worsened by M4. Low
-  priority, cosmetic only — the underlying activity record is always correct immediately, as
-  confirmed live.
+  quote mutation, none of which touch the activity query), not introduced or worsened by M4 or this
+  follow-up. Low priority, cosmetic only — the underlying activity record is always correct
+  immediately, as confirmed live.
 - **Test-infrastructure connection-pool instability** (carried forward from M1–M3,
-  `docs/architecture/test-infrastructure-connection-pool-debt.md`) — still open, reconfirmed this
-  pass: the full-suite run's 6 failures (none in maintenance/quotes/committee/contractor-compliance
-  logic, all in unrelated financial/approval-policy/contractor-compliance files) all passed cleanly
-  when their files were re-run in isolation (133/133 across both isolation runs), matching the
-  established non-deterministic, different-file-each-run signature. Not a M4 regression.
+  `docs/architecture/test-infrastructure-connection-pool-debt.md`) — still open, reconfirmed again in
+  this follow-up pass (see §14). Not a regression from this milestone or its follow-up; the specific
+  files involved vary non-deterministically run to run and are never the same maintenance/quotes/
+  committee files this work touched.
 - **REQ-05-07's "the agent" vs. "team member" naming** — unresolved, non-blocking, carried forward
-  unchanged from M3/M1.
-- **RFQ-invitation-dependent live acceptance** (§10) — documented as automated-test-only coverage by
-  explicit instruction this session, for the same real-communication reason M3's external-OTP
-  channel was.
+  unchanged from M1–M4.
+- **RFQ-invitation-dependent live acceptance is deferred to M8, not implemented as a workaround here.**
+  Actually sending a live "Request for Quotes" invitation, a clarification, a reminder, or a follow-up
+  round to a real contractor would trigger a real email — blocked by this project's standing rule
+  against unsanctioned test communications. These scenarios (GST capture at submission,
+  clarifications, reminders, reject-all-quotations, follow-up rounds — and, from this follow-up pass,
+  nothing new, since attachment upload itself needed no RFQ invitation to validate) remain covered by
+  automated tests only (`quote-m4-enhancements.test.ts`, `quote-comparison.test.tsx`) until M8, at
+  which point they must be validated live using **controlled test recipients only — never a real
+  contractor.**
 
-## 13. Automated test results (final, reconciled)
+## 14. Automated test results
 
-**Backend** (`npx tsc --noEmit`: clean; `npx eslint src test`: clean; `npx prisma migrate status`:
-up to date, no drift):
+Per explicit instruction, initial full-suite results and isolated-rerun results are reported
+**separately** below — never combined into one "reconciled" passing total.
 
-```
-Test Files  4 failed | 83 passed | 1 skipped (88)
-     Tests  6 failed | 1269 passed | 1 skipped (1276)
-```
+### 14.1 Original M4 pass (quotation/communication enhancements, §1–§11)
 
-All 6 failures (`approval-policy.test.ts`, `contractor-compliance.test.ts`,
-`financial-banking.test.ts` ×3, `financial-reminder-delivery.test.ts`) are outside
-maintenance/quotes/committee code. **Confirmed, not assumed:** every failing file was re-run fully
-isolated immediately afterward — `contractor-compliance.test.ts` + `approval-policy.test.ts`:
-**64/64 passing**; `financial-banking.test.ts` + `financial-reminder-delivery.test.ts`: **69/69
-passing** — **133/133 across both, 0 failures.** Reconciled total: **1275/1276 backend tests
-passing**, 1 pre-existing/intentional skip, zero real regressions. New tests added this milestone:
-11 in `quote-m4-enhancements.test.ts`, 1 in `committee-approval.test.ts` (the REJECT_ALL_QUOTES
-dispatch fix's own regression test), plus the pre-existing-test fixes in `committee-approval.test.ts`
-(§6) and `dashboard.test.ts` (REJECTED status enum count).
+**Backend** — initial full-suite run: 4 files / 6 tests failed
+(`approval-policy.test.ts`, `contractor-compliance.test.ts`, `financial-banking.test.ts` ×3,
+`financial-reminder-delivery.test.ts` — all outside maintenance/quotes/committee code), 83 files /
+1269 tests passed, 1 skipped (88 files / 1276 tests total). Isolated rerun of the 4 failing files: 2
+runs, 133/133 tests passed, 0 failures.
 
-**Frontend** (`npx tsc --noEmit`: clean; `npm run lint`: 0 errors, 6 pre-existing warnings unrelated
-to any file touched this milestone; `npm run build`: clean, one pre-existing unrelated chunk-size
-advisory):
+**Frontend** — initial full-suite run: 65/65 files, 363/363 tests passed, no failures (no isolated
+rerun needed).
 
-```
-Test Files  65 passed (65)
-     Tests  363 passed (363)
-```
+### 14.2 This follow-up pass (manual quotation attachments, §12)
 
-New/extended this milestone: `test/manager-request-detail.test.tsx` (13/13, +2 tests: job rejection,
-+1 this pass: the cancelled-round reachability fix), `test/quote-comparison.test.tsx` (13/13, +7
-tests), `test/work-order-detail.test.tsx` (26/26, +1 test this pass: revise-quote from the Work Order
-page).
+**Backend** — initial full-suite run: 3 files / 3 tests failed (`financial-ledger.test.ts`,
+`financial-levies.test.ts`, `financial-reports.test.ts` — all unrelated to quotes/committee/
+maintenance code, none touched by this pass), 85 files / 1283 tests passed, 1 skipped (89 files /
+1287 tests total). Isolated rerun of the 3 failing files: 3/3 files, 93/93 tests passed, 0 failures —
+same established non-deterministic, different-file-each-run connection-pool signature as the
+original M4 pass, not a regression introduced by this work. New: 11 tests in
+`test/integration/quote-attachments.test.ts` (all passing in both the combined full-suite run and
+isolation); `npx tsc --noEmit` clean; `npx eslint src test` clean; `npx prisma migrate status`: up to
+date on both dev and test databases.
 
-## 14. Local commits and readiness for M5
+**Frontend** — initial full-suite run: 65/65 files, **369/369 tests** passed, no failures (no
+isolated rerun needed). New: 5 tests added to `test/quote-comparison.test.tsx` (18/18), 1 test added
+to `test/work-order-detail.test.tsx` (27/27). `npx tsc --noEmit` clean; `npx eslint src --max-
+warnings=999`: 0 errors, the same 6 pre-existing warnings unrelated to any file touched this pass;
+`npm run build`: clean, the same pre-existing chunk-size advisory.
+
+## 15. Local commits and readiness for M5
 
 All work described in this report is committed locally only, in each repository's own working tree:
 
 **Backend** (branch `feature/scheme-onboarding-phase1-foundation`):
 - `ad1bc9e` — M4 implementation (schema, services, routes, OpenAPI, 11 new integration tests)
 - `a29cbf6` — fix: `REJECT_ALL_QUOTES` dispatch no-op (§6)
+- `f3a2849` — M4 follow-up: manual quotation attachments (§12, this commit's own hash as of its last
+  amend — self-referential, see `git log` for the true current hash if this file is amended again)
 
 **Frontend** (same branch):
 - `67c58c2` — M4 frontend implementation
 - `144728b` — fix: revise-quote action missing from the Work Order view (§1 item 1)
 - `bfcf26b` — fix: cancelled-round reachability (§1 item 3 / §6)
+- `097d329` — M4 follow-up: manual quotation attachments frontend (§12)
 
 Per explicit instruction: **do not push, merge, or deploy.** This report is the stopping point for
-the M4 completion gate — **M5 has not been started.**
+the final M4 approval gate — **M5 has not been started.**

@@ -39,7 +39,7 @@ export class CommitteeSubmissionPackService {
             quotes: {
               include: {
                 contractor: { select: { id: true, name: true } },
-                attachments: { select: { id: true } },
+                attachments: { where: { status: 'ACTIVE' }, select: { id: true } },
               },
             },
           },
@@ -149,7 +149,7 @@ export class CommitteeSubmissionPackService {
             quotes: {
               include: {
                 contractor: { select: { id: true, name: true } },
-                attachments: { select: { id: true } },
+                attachments: { where: { status: 'ACTIVE' }, select: { id: true } },
               },
             },
           },

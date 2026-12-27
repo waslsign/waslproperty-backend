@@ -269,6 +269,43 @@ registry.registerPath({
   },
 });
 
+const committeeAttachmentIdParam = registry.register(
+  'CommitteeApprovalRequestAttachmentIdParam',
+  z.object({ id: z.string(), attachmentId: z.string() }),
+);
+
+registry.registerPath({
+  method: 'get',
+  path: '/committee/approval-requests/{id}/attachments/{attachmentId}',
+  operationId: 'getCommitteeApprovalRequestAttachment',
+  tags: [TAG],
+  summary: 'Retrieves one document from a committee approval request’s own submission pack.',
+  description:
+    'M4 follow-up — requires `committee.view` on the request’s property. Authorised purely against ' +
+    'the request’s own frozen submissionPack.quotesSnapshot attachmentIds — never a live query of the ' +
+    'underlying quote’s current attachments — so a document added after this pack was prepared, or ' +
+    'belonging to a different quote, is never reachable here even if it later appears in a newer, ' +
+    'superseding pack. The unauthenticated OTP-token path never exposes document content at all; only ' +
+    'this authenticated portal route does.',
+  security: SECURITY_CUSTOMER,
+  request: { params: committeeAttachmentIdParam },
+  responses: {
+    200: jsonContent(
+      z.object({
+        id: z.string(),
+        fileName: z.string(),
+        contentType: z.string(),
+        documentType: z.string(),
+        url: z.string().url(),
+      }),
+      'The document’s metadata and a freshly presigned, short-lived download URL.',
+    ),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+  },
+});
+
 registry.registerPath({
   method: 'post',
   path: '/committee/approval-requests/{id}/decide',

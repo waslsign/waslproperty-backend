@@ -59,9 +59,34 @@ export const rfqPublicSubmitSchema = z.object({
 });
 export type RfqPublicSubmitInput = z.infer<typeof rfqPublicSubmitSchema>;
 
+export const quoteAttachmentDocumentTypes = ['ORIGINAL_QUOTATION', 'SUPPORTING_DOCUMENT'] as const;
+
+/** Original contractor quotation PDFs default here since that's what this
+ * flow was first built for — a manager/contractor explicitly marks
+ * anything else as SUPPORTING_DOCUMENT rather than it being required on
+ * every call site (see rfq-public.controller.ts's own contractor-facing
+ * upload, which never asks the contractor to classify their own file). */
 export const presignQuoteAttachmentSchema = z.object({
   fileName: z.string().trim().min(1).max(255),
   contentType: z.enum(['application/pdf', 'image/jpeg', 'image/png', 'image/webp']),
   fileSize: z.coerce.number().positive(),
+  documentType: z.enum(quoteAttachmentDocumentTypes).default('ORIGINAL_QUOTATION'),
 });
 export type PresignQuoteAttachmentInput = z.infer<typeof presignQuoteAttachmentSchema>;
+
+export const registerQuoteAttachmentSchema = z.object({
+  storageKey: z.string().trim().min(1),
+  fileName: z.string().trim().min(1).max(255),
+  contentType: z.enum(['application/pdf', 'image/jpeg', 'image/png', 'image/webp']),
+  fileSize: z.coerce.number().positive(),
+  documentType: z.enum(quoteAttachmentDocumentTypes).default('ORIGINAL_QUOTATION'),
+});
+export type RegisterQuoteAttachmentInput = z.infer<typeof registerQuoteAttachmentSchema>;
+
+export const replaceQuoteAttachmentSchema = registerQuoteAttachmentSchema;
+export type ReplaceQuoteAttachmentInput = z.infer<typeof replaceQuoteAttachmentSchema>;
+
+export const removeQuoteAttachmentSchema = z.object({
+  reason: z.string().trim().min(1).max(500).optional(),
+});
+export type RemoveQuoteAttachmentInput = z.infer<typeof removeQuoteAttachmentSchema>;

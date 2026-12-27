@@ -9,6 +9,9 @@ import {
   createQuoteRoundSchema,
   inviteContractorsSchema,
   presignQuoteAttachmentSchema,
+  registerQuoteAttachmentSchema,
+  removeQuoteAttachmentSchema,
+  replaceQuoteAttachmentSchema,
   updateComparisonNotesSchema,
 } from './quote-rounds.schemas.js';
 import { QuoteClarificationService } from './quote-clarification.service.js';
@@ -158,13 +161,40 @@ export async function presignQuoteAttachment(req: Request, res: Response) {
 
 export async function registerQuoteAttachment(req: Request, res: Response) {
   const auth = requireAuth(req);
+  const input = registerQuoteAttachmentSchema.parse(req.body);
   const result = await quoteRoundsService.registerAttachment(
     auth.organisationId,
     auth.userId,
     req.params.id as string,
-    req.body,
+    input,
   );
   res.status(201).json(result);
+}
+
+export async function replaceQuoteAttachment(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const input = replaceQuoteAttachmentSchema.parse(req.body);
+  const result = await quoteRoundsService.replaceAttachment(
+    auth.organisationId,
+    auth.userId,
+    req.params.id as string,
+    req.params.attachmentId as string,
+    input,
+  );
+  res.status(201).json(result);
+}
+
+export async function removeQuoteAttachment(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const input = removeQuoteAttachmentSchema.parse(req.body);
+  const result = await quoteRoundsService.removeAttachment(
+    auth.organisationId,
+    auth.userId,
+    req.params.id as string,
+    req.params.attachmentId as string,
+    input,
+  );
+  res.json(result);
 }
 
 export async function listQuoteAttachments(req: Request, res: Response) {

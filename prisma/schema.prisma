@@ -185,7 +185,8 @@ model User {
   createdQuoteRounds                    QuoteRound[]                      @relation("QuoteRoundCreatedBy")
   sentQuoteRoundInvitations             QuoteRoundInvitation[]            @relation("QuoteRoundInvitationInvitedBy")
   selectedContractorQuotes              ContractorQuote[]                 @relation("ContractorQuoteSelectedBy")
-  uploadedContractorQuoteAttachments    ContractorQuoteAttachment[]
+  uploadedContractorQuoteAttachments    ContractorQuoteAttachment[]       @relation("ContractorQuoteAttachmentUploadedBy")
+  removedContractorQuoteAttachments     ContractorQuoteAttachment[]       @relation("ContractorQuoteAttachmentRemovedBy")
   comparisonNotesUpdatedQuoteRounds     QuoteRound[]                      @relation("QuoteRoundComparisonNotesUpdatedBy")
   quoteClarificationMessages            QuoteClarificationMessage[]
   recordedWorkOrderVariations           WorkOrderVariation[]              @relation("WorkOrderVariationRecordedBy")
@@ -3782,6 +3783,10 @@ enum ActivityEventType {
   QUOTE_CLARIFICATION_REPLIED
   QUOTE_ROUND_REMINDER_SENT
   QUOTE_ROUND_FOLLOW_UP_CREATED
+  /// M4 follow-up — manual quotation attachment lifecycle.
+  QUOTE_ATTACHMENTS_ADDED
+  QUOTE_ATTACHMENT_REPLACED
+  QUOTE_ATTACHMENT_REMOVED
   MAINTENANCE_REQUEST_REJECTED
 }
 
@@ -4927,6 +4932,26 @@ model QuoteClarificationMessage {
   @@map("quote_clarification_messages")
 }
 
+/// Distinguishes the contractor's own original quotation document from any
+/// other supporting material (photos, specifications, prior correspondence)
+/// attached alongside it — surfaced to the committee pack and, later, to
+/// M5's AI extraction pipeline, which only ever reads ORIGINAL_QUOTATION
+/// documents.
+enum ContractorQuoteDocumentType {
+  ORIGINAL_QUOTATION
+  SUPPORTING_DOCUMENT
+}
+
+/// REMOVED is a soft-delete only — the row (and its S3 object) is never
+/// physically deleted, so a document that was once part of an approved or
+/// superseded quote's history stays retrievable for audit even after a
+/// manager removes or replaces it. Mirrors ContractorQuoteStatus.SUPERSEDED's
+/// own "never mutate history, only flag it" convention.
+enum ContractorQuoteAttachmentStatus {
+  ACTIVE
+  REMOVED
+}
+
 /// A contractor's own quote document (PDF, photos of a handwritten quote,
 /// etc.) — distinct from the RFQ's own scope attachments (which are simply
 /// the originating MaintenanceRequest's existing attachments, never
@@ -4944,14 +4969,29 @@ model ContractorQuoteAttachment {
   contentType String
   fileSize    Int
 
+  documentType ContractorQuoteDocumentType
+  status       ContractorQuoteAttachmentStatus @default(ACTIVE)
+
+  /// Set only on a REMOVED row, mirroring ContractorQuote.supersededAt.
+  removedAt            DateTime?
+  removedByUserId      String?
+  /// Set only on the new row created by QuoteAttachmentsService.replace —
+  /// points back at the (now REMOVED) row it replaces, the same
+  /// never-mutate-the-old-row-except-its-own-status shape as
+  /// ContractorQuote.previousQuoteId / revisedByQuote.
+  replacesAttachmentId String?   @unique
+
   createdAt DateTime @default(now())
 
-  organisation    Organisation    @relation(fields: [organisationId], references: [id])
-  contractorQuote ContractorQuote @relation(fields: [contractorQuoteId], references: [id])
-  uploadedBy      User?           @relation(fields: [uploadedByUserId], references: [id])
+  organisation         Organisation               @relation(fields: [organisationId], references: [id])
+  contractorQuote      ContractorQuote            @relation(fields: [contractorQuoteId], references: [id])
+  uploadedBy           User?                      @relation("ContractorQuoteAttachmentUploadedBy", fields: [uploadedByUserId], references: [id])
+  removedBy            User?                      @relation("ContractorQuoteAttachmentRemovedBy", fields: [removedByUserId], references: [id])
+  replacesAttachment   ContractorQuoteAttachment? @relation("ContractorQuoteAttachmentReplacement", fields: [replacesAttachmentId], references: [id])
+  replacedByAttachment ContractorQuoteAttachment? @relation("ContractorQuoteAttachmentReplacement")
 
   @@index([organisationId])
-  @@index([contractorQuoteId])
+  @@index([contractorQuoteId, status])
   @@map("contractor_quote_attachments")
 }
 

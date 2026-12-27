@@ -1,4 +1,4 @@
-import { Prisma, type PrismaClient } from '@prisma/client';
+import { Prisma, type ContractorQuoteStatus, type PrismaClient } from '@prisma/client';
 import { recordActivity } from '../activity/activity.js';
 import { ConflictError, ForbiddenError, NotFoundError } from '../../errors/AppError.js';
 import { env } from '../../config/env.js';
@@ -12,10 +12,14 @@ import { ContractorEligibilityService } from '../contractors/compliance/eligibil
 import { ApprovalPolicyService, type ApprovalRequirement } from '../approval-policy/approval-policy.service.js';
 import { BudgetAvailabilityService } from '../financials/budget-availability.service.js';
 import { QuotesService } from './quotes.service.js';
+import { CommitteeApprovalRequestService } from '../committee/committee-approval-request.service.js';
 import { renderRfqAwardedEmail, renderRfqInvitationEmail } from './quote-rounds.email.js';
 import type {
   CreateQuoteRoundInput,
   PresignQuoteAttachmentInput,
+  RegisterQuoteAttachmentInput,
+  RemoveQuoteAttachmentInput,
+  ReplaceQuoteAttachmentInput,
   RfqPublicSubmitInput,
 } from './quote-rounds.schemas.js';
 
@@ -38,6 +42,19 @@ const ATTACHMENT_EXTENSION: Record<string, string> = {
   'image/png': 'png',
   'image/webp': 'webp',
 };
+
+/** Historical/terminal quote states — never mutated once reached (mirrors
+ * ContractorQuoteStatus.SUPERSEDED's own doc comment). Attachments on a
+ * quote in one of these states can never be added, removed or replaced;
+ * whatever documents it already carries are exactly what the record must
+ * keep showing. */
+const ATTACHMENT_MANAGEABLE_BLOCKED_STATUSES = new Set<ContractorQuoteStatus>([
+  'SUPERSEDED',
+  'DECLINED',
+  'WITHDRAWN',
+  'EXPIRED',
+  'NOT_SELECTED',
+]);
 
 /**
  * The RFQ/procurement side of M11 — everything from "define a scope and
@@ -961,22 +978,26 @@ export class QuoteRoundsService {
 
   async presignPublicAttachment(rawToken: string, input: PresignQuoteAttachmentInput) {
     const invitation = await this.getInvitationByRawToken(rawToken);
-    const maxBytes = env.CREDENTIAL_DOCUMENT_MAX_SIZE_MB * 1024 * 1024;
+    const maxBytes = env.QUOTE_ATTACHMENT_MAX_SIZE_MB * 1024 * 1024;
     if (input.fileSize > maxBytes) {
       throw new ConflictError(
-        `The document must be ${env.CREDENTIAL_DOCUMENT_MAX_SIZE_MB} MB or smaller`,
+        `The document must be ${env.QUOTE_ATTACHMENT_MAX_SIZE_MB} MB or smaller`,
       );
     }
+    await this.assertAttachmentCountWithinLimit(invitation.organisationId, invitation.quoteId, 1);
     const extension = ATTACHMENT_EXTENSION[input.contentType];
     const storageKey = `organisations/${invitation.organisationId}/quotes/${invitation.quoteId}/${Date.now()}-${Math.random().toString(36).slice(2)}.${extension}`;
     const uploadUrl = await presignPut(storageKey, input.contentType);
-    return { storageKey, uploadUrl, fileName: input.fileName, contentType: input.contentType };
+    return {
+      storageKey,
+      uploadUrl,
+      fileName: input.fileName,
+      contentType: input.contentType,
+      documentType: input.documentType,
+    };
   }
 
-  async registerPublicAttachment(
-    rawToken: string,
-    input: { storageKey: string; fileName: string; contentType: string; fileSize: number },
-  ) {
+  async registerPublicAttachment(rawToken: string, input: RegisterQuoteAttachmentInput) {
     const invitation = await this.getInvitationByRawToken(rawToken);
     const prefix = `organisations/${invitation.organisationId}/quotes/${invitation.quoteId}/`;
     if (!input.storageKey.startsWith(prefix)) {
@@ -990,8 +1011,43 @@ export class QuoteRoundsService {
         fileName: input.fileName,
         contentType: input.contentType,
         fileSize: input.fileSize,
+        documentType: input.documentType,
       },
     });
+  }
+
+  private async getManageableOwnedQuote(organisationId: string, quoteId: string) {
+    const quote = await this.prisma.contractorQuote.findFirst({
+      where: { id: quoteId, organisationId },
+      select: {
+        id: true,
+        status: true,
+        workOrderId: true,
+        workOrder: { select: { maintenanceRequestId: true } },
+      },
+    });
+    if (!quote) throw new NotFoundError('Quote not found');
+    if (ATTACHMENT_MANAGEABLE_BLOCKED_STATUSES.has(quote.status)) {
+      throw new ConflictError(
+        `Cannot change documents on a quote in ${quote.status} status — its historical record is frozen`,
+      );
+    }
+    return quote;
+  }
+
+  private async assertAttachmentCountWithinLimit(
+    organisationId: string,
+    quoteId: string,
+    addingCount: number,
+  ) {
+    const activeCount = await this.prisma.contractorQuoteAttachment.count({
+      where: { organisationId, contractorQuoteId: quoteId, status: 'ACTIVE' },
+    });
+    if (activeCount + addingCount > env.QUOTE_ATTACHMENT_MAX_FILES) {
+      throw new ConflictError(
+        `A quote can have at most ${env.QUOTE_ATTACHMENT_MAX_FILES} documents attached`,
+      );
+    }
   }
 
   /** Authenticated (manager) counterpart of presignPublicAttachment — used
@@ -1001,47 +1057,67 @@ export class QuoteRoundsService {
     quoteId: string,
     input: PresignQuoteAttachmentInput,
   ) {
-    const quote = await this.prisma.contractorQuote.findFirst({
-      where: { id: quoteId, organisationId },
-    });
-    if (!quote) throw new NotFoundError('Quote not found');
-    const maxBytes = env.CREDENTIAL_DOCUMENT_MAX_SIZE_MB * 1024 * 1024;
+    await this.getManageableOwnedQuote(organisationId, quoteId);
+    await this.assertAttachmentCountWithinLimit(organisationId, quoteId, 1);
+    const maxBytes = env.QUOTE_ATTACHMENT_MAX_SIZE_MB * 1024 * 1024;
     if (input.fileSize > maxBytes) {
       throw new ConflictError(
-        `The document must be ${env.CREDENTIAL_DOCUMENT_MAX_SIZE_MB} MB or smaller`,
+        `The document must be ${env.QUOTE_ATTACHMENT_MAX_SIZE_MB} MB or smaller`,
       );
     }
     const extension = ATTACHMENT_EXTENSION[input.contentType];
     const storageKey = `organisations/${organisationId}/quotes/${quoteId}/${Date.now()}-${Math.random().toString(36).slice(2)}.${extension}`;
     const uploadUrl = await presignPut(storageKey, input.contentType);
-    return { storageKey, uploadUrl, fileName: input.fileName, contentType: input.contentType };
+    return {
+      storageKey,
+      uploadUrl,
+      fileName: input.fileName,
+      contentType: input.contentType,
+      documentType: input.documentType,
+    };
   }
 
   async registerAttachment(
     organisationId: string,
     actorUserId: string,
     quoteId: string,
-    input: { storageKey: string; fileName: string; contentType: string; fileSize: number },
+    input: RegisterQuoteAttachmentInput,
   ) {
-    const quote = await this.prisma.contractorQuote.findFirst({
-      where: { id: quoteId, organisationId },
-    });
-    if (!quote) throw new NotFoundError('Quote not found');
+    await this.getManageableOwnedQuote(organisationId, quoteId);
+    await this.assertAttachmentCountWithinLimit(organisationId, quoteId, 1);
     const prefix = `organisations/${organisationId}/quotes/${quoteId}/`;
     if (!input.storageKey.startsWith(prefix)) {
       throw new ForbiddenError('This document was not issued for this quote');
     }
-    return this.prisma.contractorQuoteAttachment.create({
-      data: {
+
+    const created = await this.prisma.$transaction(async (tx) => {
+      const attachment = await tx.contractorQuoteAttachment.create({
+        data: {
+          organisationId,
+          contractorQuoteId: quoteId,
+          uploadedByUserId: actorUserId,
+          storageKey: input.storageKey,
+          fileName: input.fileName,
+          contentType: input.contentType,
+          fileSize: input.fileSize,
+          documentType: input.documentType,
+        },
+      });
+
+      await recordActivity(tx, {
         organisationId,
-        contractorQuoteId: quoteId,
-        uploadedByUserId: actorUserId,
-        storageKey: input.storageKey,
-        fileName: input.fileName,
-        contentType: input.contentType,
-        fileSize: input.fileSize,
-      },
+        actorUserId,
+        eventType: 'QUOTE_ATTACHMENTS_ADDED',
+        entityType: 'ContractorQuote',
+        entityId: quoteId,
+        title: `Document attached to quote: ${attachment.fileName}`,
+        metadata: { attachmentId: attachment.id },
+      });
+
+      return attachment;
     });
+
+    return created;
   }
 
   async listAttachments(organisationId: string, quoteId: string) {
@@ -1050,8 +1126,8 @@ export class QuoteRoundsService {
     });
     if (!quote) throw new NotFoundError('Quote not found');
     const attachments = await this.prisma.contractorQuoteAttachment.findMany({
-      where: { contractorQuoteId: quoteId },
-      orderBy: { createdAt: 'desc' },
+      where: { contractorQuoteId: quoteId, status: 'ACTIVE' },
+      orderBy: { createdAt: 'asc' },
     });
     return Promise.all(
       attachments.map(async (a) => ({
@@ -1059,9 +1135,145 @@ export class QuoteRoundsService {
         fileName: a.fileName,
         contentType: a.contentType,
         fileSize: a.fileSize,
+        documentType: a.documentType,
+        uploadedByUserId: a.uploadedByUserId,
+        replacesAttachmentId: a.replacesAttachmentId,
         createdAt: a.createdAt,
         url: await presignGet(a.storageKey),
       })),
     );
+  }
+
+  private async getOwnedActiveAttachment(organisationId: string, quoteId: string, attachmentId: string) {
+    const attachment = await this.prisma.contractorQuoteAttachment.findFirst({
+      where: { id: attachmentId, organisationId, contractorQuoteId: quoteId, status: 'ACTIVE' },
+    });
+    if (!attachment) throw new NotFoundError('Attachment not found');
+    return attachment;
+  }
+
+  /**
+   * M4 follow-up §1/§4 — "replacing an approval-relevant document" must
+   * re-raise the M3 committee-approval invalidation mechanism, exactly
+   * like QuotesService.reviseQuote does for a commercial-term change:
+   * only when this quote is the one actually governing a currently
+   * PENDING, quote-subject (never variation-subject) request for its
+   * maintenance request — never for an unrelated NOT_SELECTED/losing
+   * quote in the same round that happens to also have attachments.
+   */
+  private async invalidatePendingApprovalIfGoverning(
+    organisationId: string,
+    actorUserId: string,
+    quote: { id: string; workOrder: { maintenanceRequestId: string | null } | null },
+  ) {
+    const maintenanceRequestId = quote.workOrder?.maintenanceRequestId;
+    if (!maintenanceRequestId) return;
+
+    const pendingRequest = await this.prisma.committeeApprovalRequest.findFirst({
+      where: {
+        maintenanceRequestId,
+        status: 'PENDING',
+        submissionPack: { variationId: null, selectedQuoteId: quote.id },
+      },
+      include: { submissionPack: { select: { scopeDescription: true, managerNotes: true } } },
+    });
+    if (!pendingRequest) return;
+
+    // Constructed on demand, not in the constructor — see
+    // QuotesService.reviseQuote's identical comment for why (avoids an
+    // infinite construction cycle through CommitteeDecisionService, which
+    // itself constructs a QuotesService, which this class already holds).
+    const committeeApprovalRequests = new CommitteeApprovalRequestService(this.prisma);
+    await committeeApprovalRequests.createRequest(organisationId, actorUserId, maintenanceRequestId, {
+      scopeDescription: pendingRequest.submissionPack.scopeDescription,
+      managerNotes: pendingRequest.submissionPack.managerNotes,
+    });
+  }
+
+  async replaceAttachment(
+    organisationId: string,
+    actorUserId: string,
+    quoteId: string,
+    attachmentId: string,
+    input: ReplaceQuoteAttachmentInput,
+  ) {
+    const quote = await this.getManageableOwnedQuote(organisationId, quoteId);
+    const existing = await this.getOwnedActiveAttachment(organisationId, quoteId, attachmentId);
+    const prefix = `organisations/${organisationId}/quotes/${quoteId}/`;
+    if (!input.storageKey.startsWith(prefix)) {
+      throw new ForbiddenError('This document was not issued for this quote');
+    }
+
+    const created = await this.prisma.$transaction(async (tx) => {
+      await tx.contractorQuoteAttachment.update({
+        where: { id: existing.id },
+        data: { status: 'REMOVED', removedAt: new Date(), removedByUserId: actorUserId },
+      });
+
+      const attachment = await tx.contractorQuoteAttachment.create({
+        data: {
+          organisationId,
+          contractorQuoteId: quoteId,
+          uploadedByUserId: actorUserId,
+          storageKey: input.storageKey,
+          fileName: input.fileName,
+          contentType: input.contentType,
+          fileSize: input.fileSize,
+          documentType: input.documentType,
+          replacesAttachmentId: existing.id,
+        },
+      });
+
+      await recordActivity(tx, {
+        organisationId,
+        actorUserId,
+        eventType: 'QUOTE_ATTACHMENT_REPLACED',
+        entityType: 'ContractorQuote',
+        entityId: quoteId,
+        title: `Document replaced on quote: ${existing.fileName} → ${attachment.fileName}`,
+        metadata: { previousAttachmentId: existing.id, newAttachmentId: attachment.id },
+      });
+
+      return attachment;
+    });
+
+    await this.invalidatePendingApprovalIfGoverning(organisationId, actorUserId, quote);
+
+    return created;
+  }
+
+  async removeAttachment(
+    organisationId: string,
+    actorUserId: string,
+    quoteId: string,
+    attachmentId: string,
+    input: RemoveQuoteAttachmentInput,
+  ) {
+    const quote = await this.getManageableOwnedQuote(organisationId, quoteId);
+    const existing = await this.getOwnedActiveAttachment(organisationId, quoteId, attachmentId);
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const attachment = await tx.contractorQuoteAttachment.update({
+        where: { id: existing.id },
+        data: { status: 'REMOVED', removedAt: new Date(), removedByUserId: actorUserId },
+      });
+
+      await recordActivity(tx, {
+        organisationId,
+        actorUserId,
+        eventType: 'QUOTE_ATTACHMENT_REMOVED',
+        entityType: 'ContractorQuote',
+        entityId: quoteId,
+        title: `Document removed from quote: ${existing.fileName}`,
+        description: input.reason ?? null,
+        metadata: { attachmentId: existing.id },
+      });
+
+      return attachment;
+    });
+
+    await this.invalidatePendingApprovalIfGoverning(organisationId, actorUserId, quote);
+
+    return updated;
   }
 }

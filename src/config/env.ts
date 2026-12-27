@@ -48,6 +48,12 @@ const envSchema = z.object({
   // separate limit from maintenance photos since these are commonly
   // multi-page PDF scans, not single photos.
   CREDENTIAL_DOCUMENT_MAX_SIZE_MB: z.coerce.number().default(15),
+  // M4 follow-up — manual quotation attachments (original quotation PDFs +
+  // supporting documents). A separate limit from both of the above: more
+  // files than a single maintenance photo batch (original + supporting
+  // docs together), same per-file ceiling as credential PDFs.
+  QUOTE_ATTACHMENT_MAX_FILES: z.coerce.number().default(10),
+  QUOTE_ATTACHMENT_MAX_SIZE_MB: z.coerce.number().default(15),
   // Days out from expiry a VERIFIED credential is considered
   // EXPIRING_SOON rather than CURRENT — a sensible central default, not
   // organisation-configurable this milestone (see the compliance

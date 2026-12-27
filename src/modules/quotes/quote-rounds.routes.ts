@@ -27,6 +27,8 @@ import {
   listQuoteClarifications,
   presignQuoteAttachment,
   registerQuoteAttachment,
+  removeQuoteAttachment,
+  replaceQuoteAttachment,
   sendQuoteRoundReminder,
   updateComparisonNotes,
 } from './quote-rounds.controller.js';
@@ -130,4 +132,14 @@ quoteRoundsRouter.get(
   '/quotes/:id/attachments',
   requireCapability('quotes.view', fromQuoteParam('id')),
   asyncHandler(listQuoteAttachments),
+);
+quoteRoundsRouter.post(
+  '/quotes/:id/attachments/:attachmentId/replace',
+  requireCapability('quotes.manage', fromQuoteParam('id')),
+  asyncHandler(replaceQuoteAttachment),
+);
+quoteRoundsRouter.delete(
+  '/quotes/:id/attachments/:attachmentId',
+  requireCapability('quotes.manage', fromQuoteParam('id')),
+  asyncHandler(removeQuoteAttachment),
 );

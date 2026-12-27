@@ -67,6 +67,16 @@ export async function getCommitteeApprovalRequest(req: Request, res: Response) {
   res.json(request);
 }
 
+export async function getCommitteeApprovalRequestAttachment(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const attachment = await requestsService.getAttachment(
+    auth.organisationId,
+    req.params.id as string,
+    req.params.attachmentId as string,
+  );
+  res.json(attachment);
+}
+
 export async function listMyCommitteeApprovalRequests(req: Request, res: Response) {
   const auth = requireAuth(req);
   if (!auth.propertyContactId) {
