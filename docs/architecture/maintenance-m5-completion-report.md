@@ -412,9 +412,10 @@ to delete it manually at their convenience.
 
 ## 11. Local commits and readiness for M6
 
-Backend: `1a1e9e7`, `ba9d499`, `0f106a7`, `a77fa58` (prior passes), `2fec6ae` — "M5 final acceptance:
-close external-access/OTP-session gaps and fix critical approval-policy revision bypass" (this
-pass). Frontend: `0a20ec6` (prior pass) — **no frontend file was changed in this pass**. Nothing has
-been pushed, merged, or deployed, and M6 has not been started, per the standing constraint. This
-report, together with §9/§10 above, is the final M5 approval gate — awaiting review before any
-further milestone work begins.
+Backend: `1a1e9e7`, `ba9d499`, `0f106a7`, `a77fa58` (prior passes), `2fec6ae`/`2072e89` — "M5 final
+acceptance: close external-access/OTP-session gaps and fix critical approval-policy revision
+bypass" (this pass). Frontend: `0a20ec6` (prior pass), `9852af6` — "M5 final acceptance: per-browser
+verification-session binding for external committee access" (this pass; full suite 369/369,
+`tsc`/`eslint`/`npm run build` all clean). Nothing has been pushed, merged, or deployed, and M6 has
+not been started, per the standing constraint. This report, together with §9/§10 above, is the final
+M5 approval gate — awaiting review before any further milestone work begins.
