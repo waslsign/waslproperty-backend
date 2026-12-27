@@ -1,0 +1,368 @@
+# Maintenance Workflow — M4 Completion Report: Quotation and Communication Enhancements
+
+M3 is approved (backend `b96b9bd` + reconciliation `83522ee`, frontend `98a2523`). This report
+covers M4 in full — manual quotation GST breakout, quote revision/supersession, contractor
+clarification threads, reject-all-quotations plus follow-up rounds, maintenance job rejection, and
+the completion of the `REJECT_JOB`/`REJECT_ALL_QUOTES` committee-decision dispatch M3 left as
+"unchanged from pre-M3" — per `docs/architecture/maintenance-m4-architecture-design.md`, as
+actually implemented and as corrected by this pass's own live acceptance testing.
+
+## 1. Executive summary
+
+M4 closes the remaining quotation-and-communication gaps the client's gap analysis flagged:
+contractors can now be asked and can answer clarifying questions before or after quoting; a manual
+or revised quotation carries GST breakout, reference, validity, and manager-provenance fields; a
+quote can be formally revised (superseding its prior commercial terms, repointing the work order,
+and automatically re-raising any pending committee review so a revised offer can never inherit
+approval granted to different numbers); an RFQ round can be rejected outright with a structured
+reason and followed by a fresh round; and a maintenance request itself can now be rejected as a
+terminal outcome, distinct from "cancelled."
+
+Three genuine defects were found and fixed only by actually exercising the feature end to end — not
+by code review alone, which is exactly the discipline this milestone's own testing strategy called
+for:
+
+1. **"Revise quote" was wired into the RFQ comparison page but not into the Work Order detail page**
+   (`QuoteWorkflowSection.tsx`) — the architecture design doc's own §5 named this file as the
+   target, but implementation only reached `QuoteComparisonPage.tsx`'s `QuoteCard`. A quote recorded
+   directly on a Work Order (no RFQ round — the majority of this demo organisation's existing jobs)
+   had no revision path at all. **Fixed**: extracted the shared form into
+   `src/modules/quotes/ReviseQuoteForm.tsx` and wired it into both screens.
+2. **`REJECT_ALL_QUOTES` was dead code for every real committee decision.**
+   `cancelViaCommitteeDecision` only matched a round still `DRAFT`/`OPEN`, but a committee approval
+   request can only ever exist once a quote has a commercial amount — for an RFQ round that is only
+   true *after* `award()`, which unconditionally moves the round to `AWARDED` first. So the one round
+   state this dispatch was ever actually invoked against was exactly the one state it refused to
+   touch, making the whole feature a silent no-op. Caught by a new integration test, not by review.
+   **Fixed**: the committee-dispatch path now explicitly allows cancelling an `AWARDED` round
+   (the manager-facing `cancel()` action is unchanged and still refuses one).
+3. **Once a work order exists, the maintenance request detail page had no way back to a cancelled
+   round's comparison page** — "Request new quotes" became unreachable in-app the moment fix #2
+   above actually started firing. **Fixed**: a small "Quotation round cancelled" card now appears
+   alongside the Work Order card whenever this happens.
+
+All three are genuine M4 defects (not pre-existing regressions), found during this pass's own live
+browser acceptance and backend test-writing, fixed, regression-tested, and committed locally as
+part of this milestone — not deferred.
+
+## 2. Implemented requirements
+
+Against the maintenance-workflow gap analysis's own REQ IDs:
+
+| REQ | Description | M4 status |
+|---|---|---|
+| REQ-06-11 | Send clarification questions to contractors | **Implemented** — `QuoteClarificationMessage` thread, staff + public token-authenticated sides |
+| REQ-06-12 | Q&A deliverable via email | **Implemented** — email notification on both directions (manager→contractor, contractor→manager) |
+| REQ-06-13 | Q&A deliverable via mobile notification | **Out of scope** — no native app, unchanged from M3's own exclusion |
+| REQ-06-14 | Contractor replies logged against quote | **Implemented** — scoped to `QuoteRoundInvitation`, visible on the staff clarification panel and the contractor's own RFQ page |
+| REQ-07-06 | Committee approves a specific quotation | **Unchanged from M3** — already implemented |
+| REQ-07-07 | Committee rejects all quotations → re-quote | **Implemented** — `QuoteRoundsService.cancelViaCommitteeDecision` + `createFollowUpRound`, including the dispatch fix in §1 item 2 |
+| REQ-07-08 | Committee rejects entire job, with reason | **Implemented** — `MaintenanceService.rejectViaCommitteeDecision`, `MaintenanceRequest.REJECTED` |
+| REQ-08-01 | Triggered by committee (or manager) rejection | **Implemented** — both actors now reach the same terminal `REJECTED` status via `reject()`/`rejectViaCommitteeDecision` |
+| REQ-08-02 | Pre-built communication template to notify reporter | **Implemented** — dedicated rejection template interpolating the reason, replacing the generic status-change message for this case |
+| REQ-08-03 | Notification states specific rejection reason(s) | **Implemented with a working default** — free-text `reason` only (the client's own gap-analysis doc left this a literal placeholder, "XYZ reasons," with no taxonomy supplied; a structured taxonomy can layer on later without a breaking change) |
+| REQ-08-04 | Job closes with status "Rejected" | **Implemented** — additive `REJECTED` enum value, reachable only via the dedicated reject action, never the generic status transition |
+| REQ-05-07 | "The agent" vs. "team member" naming | **Unresolved, non-blocking** — carried forward unchanged from M3; manual quotation capture works regardless of which term is used for the role |
+
+## 3. Architecture and schema changes
+
+One migration pair, both forward-only, no destructive changes:
+`20261226103630_m4_quotation_communication_enhancements` and `20261226104037_m4_activity_event_types`
+(a third, empty folder from an earlier iteration, `20261226103625_...`, is a harmless no-op —
+`npx prisma migrate status` confirms the database schema is up to date with no pending migrations
+or drift).
+
+New fields (all additive, nullable): `ContractorQuote.{quotationReference, quotationDate,
+validUntil, amountExclGst, gstAmount, managerNotes, previousQuoteId, supersededAt}` plus
+`'SUPERSEDED'` added to `ContractorQuoteStatus`; `QuoteRound.{cancelledReason, comparisonNotes,
+comparisonNotesUpdatedAt, comparisonNotesUpdatedByUserId, followUpOfRoundId}`;
+`QuoteRoundInvitation.lastReminderSentAt`; `Contractor.serviceArea`;
+`MaintenanceRequest.{rejectionReason, rejectedAt, rejectedByUserId}` plus `'REJECTED'` added to
+`MaintenanceRequestStatus`. New model `QuoteClarificationMessage` (flat per-invitation thread,
+mirrors `CommitteeApprovalComment`'s established shape: `id, organisationId,
+quoteRoundInvitationId, senderType (MANAGER | CONTRACTOR), senderUserId, body, createdAt`).
+
+New backend modules: `src/modules/quotes/{quote-clarification.service,quote-clarification.schemas}.ts`.
+Extended: `quotes.service.ts` (`reviseQuote`), `quote-rounds.service.ts`
+(`cancelViaCommitteeDecision`, `createFollowUpRound`, `sendReminder`, structured `cancel` reason),
+`maintenance.service.ts` (`reject`, `rejectViaCommitteeDecision`), `committee-decision.service.ts`
+(dispatch fix), `contractors.service.ts`/`contractors.schemas.ts` (`tradeType`/`serviceArea` query
+params).
+
+## 4. Backend services — quotation lifecycle and revision handling
+
+`QuotesService.reviseQuote(organisationId, actorUserId, quoteId, input)` is allowed only from
+`SUBMITTED | UNDER_REVIEW | APPROVED | REJECTED` (a quote with real commercial content already);
+`REQUESTED` still uses the plain `submit()` path, and `DECLINED/WITHDRAWN/NOT_SELECTED/EXPIRED/
+SUPERSEDED` are refused as terminal. Inside one transaction: creates a new `ContractorQuote` row
+(same contractor/round/work-order/organisation/source, fresh commercial fields, `status:
+SUBMITTED`, `previousQuoteId` pointing at the old row, `workflowMode`/`approvalStatus`/
+`signatureStatus` all reset to null — **a revision always starts its own workflow decision from
+scratch, never inherits one**); marks the old row `SUPERSEDED` (its historical commercial fields are
+never mutated — full before/after history is preserved); if the work order's `selectedQuoteId`
+currently points at the old quote, repoints it to the new one in the same transaction (the single
+mechanism that keeps the Work Order release gate from ever reading a stale, already-decided quote
+again). If a `CommitteeApprovalRequest` for this maintenance request is currently `PENDING`,
+automatically re-raises it via the exact same M3 resubmission-supersedes-prior-request mechanism
+already used for material changes — satisfying this milestone's own requirement that "a revised
+quotation cannot inherit approval granted to materially different commercial terms" without
+inventing a second supersession mechanism.
+
+Live-verified end to end (see §10): revising a rejected Direct Work quote produced a new `SUBMITTED`
+quote at the new amount, the old quote correctly shown as `Rejected`/superseded, the Work Order's
+Approval & Acceptance tile reset to a fresh workflow-mode picker, and the Activity log recording
+"Quote revised: Acme Roofing · 4500 AUD" (confirmed present after a page reload — see §9's note on
+the activity-feed cache-invalidation gap).
+
+## 5. Contractor communication architecture (clarification threads)
+
+`src/modules/quotes/quote-clarification.service.ts`: `ask()` (staff, `quotes.manage`-gated) and
+`reply()` (public, resolved via the exact same long-lived, non-consuming RFQ token already used for
+submit/decline — no new credential type). Both append to the flat `QuoteClarificationMessage` list
+and notify the other side (manager→contractor via a new minimal email template reusing the RFQ
+email's fire-after-commit pattern; contractor→manager via the existing `notifyOrgStaff` wiring). A
+contractor can never see another contractor's thread — the only lookup path is
+token→invitation→thread, never an id a contractor could guess or enumerate. A new
+`createContractorClarificationRateLimiter()` (token-keyed, 20/hour/token, mirrors the committee OTP
+limiter's shape) bounds the public endpoint.
+
+Frontend: a `ClarificationPanel` modal on each `QuoteCard` in `QuoteComparisonPage.tsx` (staff side)
+and a `ClarificationSection` on `RfqResponsePage.tsx` (public contractor side, shown regardless of
+quote status since a contractor may ask before ever submitting).
+
+## 6. Committee integration (and the dispatch bug found/fixed this pass)
+
+Before M4, both `REJECT_ALL_QUOTES` and `REJECT_JOB` committee decisions resolved by calling
+`quotes.rejectViaCommitteeDecision` on the pack's single governing quote — identical behaviour
+despite the names promising different scopes (this is exactly what M3's own report flagged as
+"unchanged from pre-M3"). M4 changes the dispatch in `committee-decision.service.ts`:
+`ALL_QUOTES_REJECTED` now calls `QuoteRoundsService.cancelViaCommitteeDecision` (cancels the entire
+round, cascading every still-live quote in it to `REJECTED`); `JOB_REJECTED` now calls
+`MaintenanceService.rejectViaCommitteeDecision` (sets the maintenance request's own terminal
+`REJECTED` status). Both pass `'Committee decision: ${outcome}'` as the reason.
+
+**The bug** (§1 item 2): `cancelViaCommitteeDecision`'s original lookup only matched a round still
+`DRAFT`/`OPEN`. But `CommitteeApprovalRequestService.createRequest` requires a governing quote with
+a commercial amount — for an RFQ round, the work order's `selectedQuoteId` (and therefore a
+commercial amount) only exists *after* `award()`, which unconditionally transitions the round to
+`AWARDED` in the same operation. So every reachable real-world committee decision against an
+RFQ-sourced quote is made against an already-`AWARDED` round — the one state the original guard
+refused, making the feature silently do nothing (the round stayed `AWARDED`, the quote stayed
+`UNDER_REVIEW`) every single time. A new integration test
+(`committee-approval.test.ts`, "M4 — resolves REJECT_ALL_QUOTES once quorum is met, cancelling the
+RFQ round itself") caught this by asserting the round's and quote's actual post-decision database
+state, not just the committee request's own resolved outcome.
+
+**The fix**: `cancelInternal` now takes an explicit per-caller `blockedStatuses` list rather than a
+single hard-coded guard — the manager-facing `cancel()` keeps refusing to touch an already-`AWARDED`
+round (that round was awarded through a deliberate manager decision; this generic action was never
+meant to undo it), while `cancelViaCommitteeDecision` is allowed to cancel one, since that is in fact
+the only status it is ever invoked against. Verified: the quote cascades correctly from
+`UNDER_REVIEW` (its state while a committee reviews it) to `REJECTED`, exactly like the pre-existing
+cascade already handled `REQUESTED`/`SUBMITTED`.
+
+A second, related gap (§1 item 3) was found while verifying the fix's user-facing reachability: once
+a work order exists, `ManagerRequestDetailPage.tsx` always rendered the Work Order card instead of
+the quote-round card, with no branch at all for "a round behind this work order was cancelled" —
+meaning the newly-functional `REJECT_ALL_QUOTES` path had no in-app way to reach
+`QuoteComparisonPage.tsx`'s "Request new quotes" action. Fixed with a small additional card, verified
+by a new frontend test.
+
+## 7. Financial integration boundary (unchanged, verified)
+
+Confirmed by code inspection: `PurchaseCommitmentService.createCommitment` is not called from any
+quote/quote-round/committee/clarification/rejection path added or touched this milestone. Budget
+impact continues to be shown read-only (M2) without creating a commitment anywhere in this surface.
+Formal work-order-issuance commitment-lifecycle integration remains M6/M7, per this milestone's own
+explicit exclusion.
+
+## 8. OpenAPI documentation
+
+All 9 new/changed routes registered with full path entries, including required capability,
+guard/behaviour description, and realistic response codes:
+`POST /quotes/:id/revise`, `POST /quote-rounds/:id/follow-up`,
+`PUT /quote-rounds/:id/comparison-notes`, `POST /quote-rounds/invitations/:id/remind`,
+`GET/POST /quote-rounds/invitations/:id/clarifications`, `GET/POST /rfq/:token/clarifications`,
+`PATCH /maintenance-requests/:id/reject`. Four entity/component schemas updated with the new M4
+response fields (`maintenanceRequestSchema`, `contractorSchema`, `contractorQuoteSchema`,
+`quoteRoundSchema`), scoped only to fields M4 itself introduced — pre-existing, unrelated
+documentation drift (e.g. `contractorQuoteSchema`'s status enum already missing `UNDER_REVIEW`/
+`EXPIRED`/`NOT_SELECTED` before M4) was deliberately left untouched, per the standing "no broad
+unrelated refactors" rule. `test/unit/openapi-route-coverage.test.ts` (a real, deterministic gate —
+fails if any registered route lacks an OpenAPI entry) and `test/unit/openapi-validation.test.ts` both
+pass.
+
+## 9. Frontend implementation
+
+No new screens — every addition extends an existing page, per this milestone's own §12 reuse
+mandate and the same Stitch-unavailable fallback already used for M2/M3 (`ToolSearch` for
+`mcp__stitch__*` confirmed unavailable twice this pass).
+
+- **`ContractorsListPage.tsx` / `RequestQuotesPage.tsx`**: trade-type and service-area filter inputs
+  (client-side, over the already-fully-fetched eligible-contractor list — a small, justified backend
+  addition extended `listContractorEligibilityForRequest`'s own `select` to also return
+  `tradeTypes`/`serviceArea`, rather than adding a new filtered endpoint, preserving the invariant
+  that an eligible contractor is never silently hidden from the manager).
+- **`QuoteComparisonPage.tsx`**: GST breakdown fields (`GstBreakdownFields`, shared component, with a
+  client-side data-entry mismatch warning only — never a tolerance band, per ADR-018's own
+  documented caution); comparison notes (`ComparisonNotesCard`); a clarification thread per quote
+  card (`ClarificationPanel`); a reminder action per pending invitation (`RemindButton`); "Reject all
+  quotations" (`CancelRoundModal`) and "Request new quotes" (`FollowUpRoundPanel`) round-level
+  actions.
+- **`QuoteWorkflowSection.tsx`** (Work Order detail page): a "Revise quote" action, added this pass
+  after the gap in §1 item 1 was found live — shares `ReviseQuoteForm`/`GstBreakdownFields` with the
+  comparison page via a new `src/modules/quotes/ReviseQuoteForm.tsx` module rather than duplicating
+  the form.
+- **`RfqResponsePage.tsx`** (public): a clarification section, shown across every quote-status
+  branch.
+- **`ManagerRequestDetailPage.tsx`**: a "Reject job" action (mandatory reason, hidden once a linked
+  work order reaches `READY`, mirroring the backend's own guard) plus the cancelled-round
+  reachability fix from §6/§1 item 3.
+- **`ContractorDetailPage.tsx` / `AddContractorPage.tsx`**: inline-editable / create-time service-area
+  field.
+
+## 10. End-to-end browser acceptance
+
+Run against the restarted dev backend (port 4201, confirmed picking up all M4 code via a fresh
+`tsx watch` process after discovering the previously-running one predated this milestone's changes)
+and the already-running dev frontend (port 5174), reusing the existing "M3 Committee Acceptance Co"
+demo organisation and its seeded maintenance requests/work orders/quotes rather than constructing new
+fixtures from scratch.
+
+**Maintenance job rejection — fully verified.** Opened a fresh, unassigned "Garden irrigation repair"
+request, clicked "Reject job," confirmed the mandatory-reason modal, submitted a reason. The page
+correctly updated: status badge "Rejected," a card showing the exact reason, an Activity entry with
+timestamp, and both "Reject job" and "Update status" controls correctly disappearing (the terminal
+state has no further transitions).
+
+**Quote revision — fully verified, on both entry points.** On the Work Order page for a
+previously-committee-rejected quote ("Replace lift motor," rejected via an M3-era `JOB_REJECTED`
+decision), clicked the newly-added "Revise quote," changed the amount (4,200 → 4,500 AUD) and GST
+breakdown fields, and saved. The page correctly showed: Quote Amount tile updated to 4,500.00/
+Submitted, Approval & Acceptance reset to a fresh workflow-mode picker (confirming the revision
+starts its own decision from scratch), the Commercial Summary's Original Award unchanged at 4,200.00
+(a revision is not a variation), and — after a reload — an Activity entry "Quote revised: Acme
+Roofing · 4500 AUD" (the activity feed itself is not invalidated by the mutation's own query-cache
+update, a pre-existing pattern shared by every quote mutation in this module, not an M4 regression —
+noted in §12 as a minor, low-priority, pre-existing limitation).
+
+**Contractor trade-type/service-area filtering — verified live.** On a fresh "Clubhouse AC compressor
+replacement" request's Request Quotes screen, filtering the eligible-contractor list by a
+non-matching trade type ("Electrical" against an HVAC-ineligible roofing contractor) correctly
+produced "No contractors match these filters," and clearing the filter correctly restored the
+eligible list.
+
+**RFQ-invitation-dependent features (GST capture at submission, clarifications, reminders,
+reject-all-quotations, follow-up rounds) — automated-test-only coverage, by explicit instruction.**
+Actually sending a "Request for Quotes" invitation to a contractor during this live pass would have
+emailed a real contractor address, which the permission system correctly blocked as an unsanctioned
+communication — consistent with this project's standing "never trigger a real test email/
+communication" rule (the exact same constraint M3's own report documented for the external-OTP
+channel, §17 there). Per explicit instruction, these flows are documented as covered by automated
+tests only: `quote-m4-enhancements.test.ts` (11/11, email mocked via the existing
+`test/setup.ts` mock) and `quote-comparison.test.tsx` (13/13, API layer mocked). The synthetic test
+request created for this attempt ("Clubhouse AC compressor replacement") was rejected afterward as
+cleanup, with no RFQ ever sent and no real side effect produced.
+
+**Not separately walked live this pass, covered by automated tests instead:** cross-contractor
+clarification-thread isolation, cross-org/cross-property isolation (unchanged from M1–M3, not
+re-touched by M4), and general property management without strata (M4 adds no strata-specific
+behaviour — every new field/action is conditioned only on ordinary `maintenance.manage`/
+`quotes.manage` capabilities, never on `Property.isStrataManaged`).
+
+## 11. Security and audit validation
+
+- Every new write route re-derives organisation/property scope server-side exactly as existing ones
+  do; no new "visibility only enforced by hiding a button" pattern introduced.
+- The public clarification-reply endpoint is reachable only via the existing long-lived,
+  non-consuming RFQ token (no new credential type, no weakening of that token's existing semantics —
+  still revoked via the invitation's own `revokedAt`, still scoped to exactly one invitation row).
+- A contractor can never see another contractor's thread (token→invitation→thread is the only lookup
+  path).
+- New activity-log entries for every new mutation (quote revision, round cancellation with reason,
+  follow-up round creation, reminder sent, clarification posted both directions, comparison-notes
+  edit, job rejection with reason) — all via the existing `recordActivity`, no new audit mechanism.
+- No raw RFQ/clarification token is ever logged.
+- `REJECTED` is reachable on `MaintenanceRequest` only via the dedicated `reject()` action (mandatory
+  reason) — the frontend's `validStatusTransitions` deliberately excludes `REJECTED` as a *target*
+  from every other status's generic transition array, even though the backend's own transition table
+  would technically allow it, so a manager can never reach it through the plain status dropdown.
+
+## 12. Known limitations and outstanding items
+
+- **Manual-quotation attachment upload was not implemented.** The architecture design doc's own §5
+  described extending `ManualRecordForm` with an attachment-upload step (wiring the already-existing
+  `presignAttachment`/`registerAttachment` hooks). This was not built this pass — confirmed by
+  inspection, no such wiring exists anywhere in the quotes module's frontend. Flagged here rather
+  than built hastily now, since the user explicitly asked this session to minimise S3 bucket usage
+  during testing to avoid cost; building and then live-testing a file-upload flow would have worked
+  against that instruction. Open for a follow-up pass.
+- **Activity-feed cache staleness after a quote mutation** (§10) — the Work Order/Request detail
+  pages' activity feed is not invalidated by `useReviseQuote`/`useApproveQuote`/`useRejectQuote`/etc.,
+  so a fresh mutation's own activity entry only appears after a reload, not immediately. Pre-existing
+  across the whole quotes module (confirmed: the same `invalidateForQuote` helper is shared by every
+  quote mutation, none of which touch the activity query), not introduced or worsened by M4. Low
+  priority, cosmetic only — the underlying activity record is always correct immediately, as
+  confirmed live.
+- **Test-infrastructure connection-pool instability** (carried forward from M1–M3,
+  `docs/architecture/test-infrastructure-connection-pool-debt.md`) — still open, reconfirmed this
+  pass: the full-suite run's 6 failures (none in maintenance/quotes/committee/contractor-compliance
+  logic, all in unrelated financial/approval-policy/contractor-compliance files) all passed cleanly
+  when their files were re-run in isolation (133/133 across both isolation runs), matching the
+  established non-deterministic, different-file-each-run signature. Not a M4 regression.
+- **REQ-05-07's "the agent" vs. "team member" naming** — unresolved, non-blocking, carried forward
+  unchanged from M3/M1.
+- **RFQ-invitation-dependent live acceptance** (§10) — documented as automated-test-only coverage by
+  explicit instruction this session, for the same real-communication reason M3's external-OTP
+  channel was.
+
+## 13. Automated test results (final, reconciled)
+
+**Backend** (`npx tsc --noEmit`: clean; `npx eslint src test`: clean; `npx prisma migrate status`:
+up to date, no drift):
+
+```
+Test Files  4 failed | 83 passed | 1 skipped (88)
+     Tests  6 failed | 1269 passed | 1 skipped (1276)
+```
+
+All 6 failures (`approval-policy.test.ts`, `contractor-compliance.test.ts`,
+`financial-banking.test.ts` ×3, `financial-reminder-delivery.test.ts`) are outside
+maintenance/quotes/committee code. **Confirmed, not assumed:** every failing file was re-run fully
+isolated immediately afterward — `contractor-compliance.test.ts` + `approval-policy.test.ts`:
+**64/64 passing**; `financial-banking.test.ts` + `financial-reminder-delivery.test.ts`: **69/69
+passing** — **133/133 across both, 0 failures.** Reconciled total: **1275/1276 backend tests
+passing**, 1 pre-existing/intentional skip, zero real regressions. New tests added this milestone:
+11 in `quote-m4-enhancements.test.ts`, 1 in `committee-approval.test.ts` (the REJECT_ALL_QUOTES
+dispatch fix's own regression test), plus the pre-existing-test fixes in `committee-approval.test.ts`
+(§6) and `dashboard.test.ts` (REJECTED status enum count).
+
+**Frontend** (`npx tsc --noEmit`: clean; `npm run lint`: 0 errors, 6 pre-existing warnings unrelated
+to any file touched this milestone; `npm run build`: clean, one pre-existing unrelated chunk-size
+advisory):
+
+```
+Test Files  65 passed (65)
+     Tests  363 passed (363)
+```
+
+New/extended this milestone: `test/manager-request-detail.test.tsx` (13/13, +2 tests: job rejection,
++1 this pass: the cancelled-round reachability fix), `test/quote-comparison.test.tsx` (13/13, +7
+tests), `test/work-order-detail.test.tsx` (26/26, +1 test this pass: revise-quote from the Work Order
+page).
+
+## 14. Local commits and readiness for M5
+
+All work described in this report is committed locally only, in each repository's own working tree:
+
+**Backend** (branch `feature/scheme-onboarding-phase1-foundation`):
+- `ad1bc9e` — M4 implementation (schema, services, routes, OpenAPI, 11 new integration tests)
+- `a29cbf6` — fix: `REJECT_ALL_QUOTES` dispatch no-op (§6)
+
+**Frontend** (same branch):
+- `67c58c2` — M4 frontend implementation
+- `144728b` — fix: revise-quote action missing from the Work Order view (§1 item 1)
+- `bfcf26b` — fix: cancelled-round reachability (§1 item 3 / §6)
+
+Per explicit instruction: **do not push, merge, or deploy.** This report is the stopping point for
+the M4 completion gate — **M5 has not been started.**
