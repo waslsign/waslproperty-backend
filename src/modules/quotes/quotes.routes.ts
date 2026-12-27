@@ -10,6 +10,7 @@ import {
   declineQuote,
   getQuote,
   rejectQuote,
+  reviseQuote,
   setQuoteWorkflowMode,
   submitQuote,
   withdrawQuote,
@@ -59,6 +60,11 @@ quotesRouter.patch(
   '/:id/withdraw',
   requireCapability('quotes.manage', fromQuoteParam('id')),
   asyncHandler(withdrawQuote),
+);
+quotesRouter.post(
+  '/:id/revise',
+  requireCapability('quotes.manage', fromQuoteParam('id')),
+  asyncHandler(reviseQuote),
 );
 quotesRouter.post(
   '/:id/approve',

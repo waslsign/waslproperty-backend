@@ -5,6 +5,7 @@ import { QuotesService } from './quotes.service.js';
 import {
   createQuoteSchema,
   rejectQuoteSchema,
+  reviseQuoteSchema,
   setWorkflowModeSchema,
   submitQuoteSchema,
 } from './quotes.schemas.js';
@@ -85,6 +86,18 @@ export async function declineQuote(req: Request, res: Response) {
     req.params.id as string,
   );
   res.json(quote);
+}
+
+export async function reviseQuote(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const input = reviseQuoteSchema.parse(req.body);
+  const quote = await quotesService.reviseQuote(
+    auth.organisationId,
+    auth.userId,
+    req.params.id as string,
+    input,
+  );
+  res.status(201).json(quote);
 }
 
 export async function withdrawQuote(req: Request, res: Response) {

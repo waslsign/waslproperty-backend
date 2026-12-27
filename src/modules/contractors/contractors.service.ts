@@ -37,6 +37,10 @@ export class ContractorsService {
         { email: { contains: query.search, mode: 'insensitive' } },
       ];
     }
+    // M4 — tradeType matches an exact element of the tradeTypes array;
+    // serviceArea is a best-effort substring match (see schema doc comment).
+    if (query.tradeType) where.tradeTypes = { has: query.tradeType };
+    if (query.serviceArea) where.serviceArea = { contains: query.serviceArea, mode: 'insensitive' };
 
     const [items, total] = await this.prisma.$transaction([
       this.prisma.contractor.findMany({

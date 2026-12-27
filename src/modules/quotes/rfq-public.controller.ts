@@ -2,8 +2,11 @@ import type { Request, Response } from 'express';
 import { getPrismaClient } from '../../lib/prisma.js';
 import { QuoteRoundsService } from './quote-rounds.service.js';
 import { presignQuoteAttachmentSchema, rfqPublicSubmitSchema } from './quote-rounds.schemas.js';
+import { QuoteClarificationService } from './quote-clarification.service.js';
+import { createQuoteClarificationMessageSchema } from './quote-clarification.schemas.js';
 
 const quoteRoundsService = new QuoteRoundsService(getPrismaClient());
+const quoteClarificationService = new QuoteClarificationService(getPrismaClient());
 
 export async function getRfqInvitation(req: Request, res: Response) {
   const result = await quoteRoundsService.getPublicInvitation(req.params.token as string);
@@ -36,4 +39,15 @@ export async function registerRfqAttachment(req: Request, res: Response) {
     req.body,
   );
   res.status(201).json(result);
+}
+
+export async function listRfqClarifications(req: Request, res: Response) {
+  const messages = await quoteClarificationService.listPublic(req.params.token as string);
+  res.json(messages);
+}
+
+export async function replyToRfqClarification(req: Request, res: Response) {
+  const input = createQuoteClarificationMessageSchema.parse(req.body);
+  const message = await quoteClarificationService.reply(req.params.token as string, input.body);
+  res.status(201).json(message);
 }

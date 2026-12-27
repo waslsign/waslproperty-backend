@@ -32,6 +32,20 @@ export const cancelQuoteRoundSchema = z.object({
 });
 export type CancelQuoteRoundInput = z.infer<typeof cancelQuoteRoundSchema>;
 
+/** M4 §8 — "reject all quotations and request new quotations." */
+export const createFollowUpQuoteRoundSchema = z.object({
+  contractorIds: z.array(z.string().trim().min(1)).min(1, 'Invite at least one contractor'),
+});
+export type CreateFollowUpQuoteRoundInput = z.infer<typeof createFollowUpQuoteRoundSchema>;
+
+/** M4 §5 — the manager's own editable, pre-submission comparison
+ * commentary, kept entirely separate from the original contractor
+ * quotations (which this never touches). */
+export const updateComparisonNotesSchema = z.object({
+  comparisonNotes: z.string().trim().max(4000),
+});
+export type UpdateComparisonNotesInput = z.infer<typeof updateComparisonNotesSchema>;
+
 // --- Public (token-based) contractor response ---
 
 export const rfqPublicSubmitSchema = z.object({

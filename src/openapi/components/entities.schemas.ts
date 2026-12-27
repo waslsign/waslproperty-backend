@@ -1132,7 +1132,7 @@ export const maintenanceRequestSchema = registry.register(
     category: z.string().openapi({ example: 'PLUMBING' }),
     priority: z.enum(['LOW', 'MEDIUM', 'HIGH', 'URGENT']),
     status: z
-      .enum(['NEW', 'UNDER_REVIEW', 'IN_PROGRESS', 'RESOLVED', 'CLOSED', 'CANCELLED'])
+      .enum(['NEW', 'UNDER_REVIEW', 'IN_PROGRESS', 'RESOLVED', 'CLOSED', 'CANCELLED', 'REJECTED'])
       .openapi({ description: 'See User & Operational Workflows → Maintenance Management.' }),
     procurementPath: z
       .enum(['DIRECT_WORK', 'REQUEST_QUOTES', 'EMERGENCY_WORK'])
@@ -1152,6 +1152,11 @@ export const maintenanceRequestSchema = registry.register(
     financialBudgetLineId: z.string().nullable().openapi({
       description: 'Null when allocated to a bare fund/account with no approved budget yet.',
     }),
+    rejectionReason: z.string().nullable().openapi({
+      description: 'M4 — set only via the dedicated reject action; null otherwise.',
+    }),
+    rejectedAt: z.string().datetime().nullable(),
+    rejectedByUserId: z.string().nullable(),
     estimatedExpenditure: z.string().nullable().openapi({ example: '450.00' }),
     ...timestamps,
   }),
@@ -1240,6 +1245,9 @@ export const contractorSchema = registry.register(
     tradeCategories: z.array(z.string()).openapi({
       description: 'MaintenanceCategory values this contractor is classified under.',
     }),
+    serviceArea: z.string().nullable().openapi({
+      description: 'M4 — free text; filtering is a best-effort substring match, not a geo system.',
+    }),
     businessNumber: z.string().nullable(),
   }),
 );
@@ -1267,6 +1275,20 @@ export const contractorQuoteSchema = registry.register(
     quoteRoundId: z.string().nullable(),
     contractorId: z.string(),
     amount: z.string().nullable().openapi({ example: '1250.00' }),
+    amountExclGst: z.string().nullable().openapi({
+      description: 'M4 — additive breakout; amount keeps its existing (total) meaning.',
+    }),
+    gstAmount: z.string().nullable(),
+    quotationReference: z.string().nullable(),
+    quotationDate: z.string().datetime().nullable().openapi({
+      description: 'M4 — the date the contractor’s own document is dated, distinct from submittedAt.',
+    }),
+    validUntil: z.string().datetime().nullable(),
+    managerNotes: z.string().nullable(),
+    previousQuoteId: z.string().nullable().openapi({
+      description: 'M4 — set on a revision row, pointing back at the quote it superseded.',
+    }),
+    supersededAt: z.string().datetime().nullable(),
     currencyCode: z.string().openapi({ example: 'AUD' }),
     description: z.string().nullable(),
     status: z.enum([
@@ -1277,6 +1299,7 @@ export const contractorQuoteSchema = registry.register(
       'SELECTED',
       'APPROVED',
       'REJECTED',
+      'SUPERSEDED',
     ]),
     source: z.enum(['MANUAL', 'CONTRACTOR_PORTAL']),
     workflowMode: z
@@ -1309,12 +1332,25 @@ export const quoteRoundSchema = registry.register(
     status: z.enum(['OPEN', 'CLOSED', 'AWARDED', 'CANCELLED']),
     awardedQuoteId: z.string().nullable(),
     awardedAt: z.string().datetime().nullable(),
+    cancelledReason: z.string().nullable().openapi({
+      description: 'M4 — structured reason, kept alongside the existing activity-log description.',
+    }),
+    comparisonNotes: z.string().nullable().openapi({
+      description: 'M4 — the manager’s editable, pre-submission commentary draft.',
+    }),
+    comparisonNotesUpdatedAt: z.string().datetime().nullable(),
+    comparisonNotesUpdatedByUserId: z.string().nullable(),
+    followUpOfRoundId: z.string().nullable().openapi({
+      description: 'M4 — set when this round was created via “request new quotes” after a prior ' +
+        'round’s rejection; traceability only.',
+    }),
     invitations: z
       .array(
         z.object({
           id: z.string(),
           contractorId: z.string(),
           quoteId: z.string().nullable(),
+          lastReminderSentAt: z.string().datetime().nullable().optional(),
         }),
       )
       .optional(),

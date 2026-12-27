@@ -1,12 +1,17 @@
 import { Router } from 'express';
 import { asyncHandler } from '../../middlewares/asyncHandler.js';
+import { createContractorClarificationRateLimiter } from '../../middlewares/authRateLimit.js';
 import {
   declineRfqResponse,
   getRfqInvitation,
+  listRfqClarifications,
   presignRfqAttachment,
   registerRfqAttachment,
+  replyToRfqClarification,
   submitRfqResponse,
 } from './rfq-public.controller.js';
+
+const clarificationRateLimiter = createContractorClarificationRateLimiter();
 
 /**
  * Public — a contractor responding to an RFQ has no WaslProp account and
@@ -22,3 +27,9 @@ rfqPublicRouter.post('/:token/submit', asyncHandler(submitRfqResponse));
 rfqPublicRouter.post('/:token/decline', asyncHandler(declineRfqResponse));
 rfqPublicRouter.post('/:token/attachments/presign', asyncHandler(presignRfqAttachment));
 rfqPublicRouter.post('/:token/attachments', asyncHandler(registerRfqAttachment));
+rfqPublicRouter.get('/:token/clarifications', asyncHandler(listRfqClarifications));
+rfqPublicRouter.post(
+  '/:token/clarifications',
+  clarificationRateLimiter,
+  asyncHandler(replyToRfqClarification),
+);

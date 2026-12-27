@@ -285,17 +285,25 @@ describe('M3: committee approval requests and decisions', () => {
       .patch(`/api/v1/work-orders/${workOrderId}/status`)
       .set(authHeader(owner.accessToken))
       .send({ status: 'READY' });
-    // A rejected quote is no longer "governing" (see WorkOrdersService.
-    // governingQuote's own doc comment — the same pre-existing, documented
-    // ambiguity applies whether a quote was rejected by a single approver
-    // or, as here, by a resolved committee decision), so release is
-    // blocked with the existing "no contractor assigned" guard rather than
-    // a committee-specific message — the important guarantee is that
-    // release stays blocked, not the exact wording.
+    // M4 — JOB_REJECTED now dispatches to MaintenanceService.
+    // rejectViaCommitteeDecision (sets the maintenance request's own
+    // terminal REJECTED status), completing the dispatch fix that used
+    // to just reject the governing quote alone — see
+    // committee-decision.service.ts. The quote's own approvalStatus is
+    // left PENDING (never finalised, since the job itself was rejected,
+    // not this specific quote), so release stays blocked for that reason
+    // instead — the important guarantee is that release stays blocked,
+    // not the exact wording.
     expect(releaseRes.status).toBe(409);
 
     const quote = await testPrisma.contractorQuote.findFirst({ where: { workOrderId } });
-    expect(quote!.approvalStatus).toBe('REJECTED');
+    expect(quote!.approvalStatus).toBe('PENDING');
+
+    const maintenanceRequest = await testPrisma.maintenanceRequest.findUniqueOrThrow({
+      where: { id: maintenanceRequestId },
+    });
+    expect(maintenanceRequest.status).toBe('REJECTED');
+    expect(maintenanceRequest.rejectionReason).toBe('Committee decision: JOB_REJECTED');
   });
 
   it('wires committee approval into the RFQ award path (chokepoint #2) exactly like Direct Work', async () => {

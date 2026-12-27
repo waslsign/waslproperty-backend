@@ -374,7 +374,13 @@ export class QuoteRoundsService {
 
     const contractors = await this.prisma.contractor.findMany({
       where: { organisationId, status: 'ACTIVE' },
-      select: { id: true, name: true, companyName: true, email: true },
+      // M4 — tradeTypes/serviceArea included so the invite step can filter
+      // this already-fetched eligible list client-side (no server-side
+      // filter param needed; every eligible contractor for the category is
+      // always returned, since filtering further than eligibility would
+      // risk hiding someone genuinely eligible from a manager who just
+      // wants to narrow the list visually).
+      select: { id: true, name: true, companyName: true, email: true, tradeTypes: true, serviceArea: true },
       orderBy: { name: 'asc' },
     });
 
@@ -392,7 +398,22 @@ export class QuoteRoundsService {
     return { category: request.category, contractors: results };
   }
 
-  async cancel(organisationId: string, actorUserId: string, quoteRoundId: string, reason?: string) {
+  /** Shared by the manager-initiated cancel() below and
+   * cancelViaCommitteeDecision (M4, called exclusively by
+   * CommitteeDecisionService once ALL_QUOTES_REJECTED resolves) — same
+   * guard, same cascade, actorUserId null for the committee path mirrors
+   * every other *ViaCommitteeDecision method's own null-actor convention.
+   * Cascades every still-live quote in the round to REJECTED (M4 client
+   * requirement: "record the rejection outcome," never leave a dangling
+   * REQUESTED/SUBMITTED/UNDER_REVIEW quote once the round itself is
+   * cancelled) while preserving every row and its history — no quote or
+   * response is ever deleted. */
+  private async cancelInternal(
+    organisationId: string,
+    actorUserId: string | null,
+    quoteRoundId: string,
+    reason?: string,
+  ) {
     const round = await this.getOwnedRound(organisationId, quoteRoundId);
     if (round.status === 'AWARDED' || round.status === 'CANCELLED') {
       throw new ConflictError(
@@ -403,8 +424,13 @@ export class QuoteRoundsService {
     return this.prisma.$transaction(async (tx) => {
       const updated = await tx.quoteRound.update({
         where: { id: quoteRoundId },
-        data: { status: 'CANCELLED', cancelledAt: new Date() },
+        data: { status: 'CANCELLED', cancelledAt: new Date(), cancelledReason: reason ?? undefined },
         include: roundInclude,
+      });
+
+      await tx.contractorQuote.updateMany({
+        where: { quoteRoundId, status: { in: ['REQUESTED', 'SUBMITTED', 'UNDER_REVIEW'] } },
+        data: { status: 'REJECTED', rejectedAt: new Date() },
       });
 
       await recordActivity(tx, {
@@ -420,6 +446,205 @@ export class QuoteRoundsService {
       });
 
       return updated;
+    });
+  }
+
+  async cancel(organisationId: string, actorUserId: string, quoteRoundId: string, reason?: string) {
+    return this.cancelInternal(organisationId, actorUserId, quoteRoundId, reason);
+  }
+
+  /**
+   * The rejection counterpart wired into CommitteeDecisionService's
+   * ALL_QUOTES_REJECTED dispatch (M4 §8/design doc §3) — resolves to
+   * whichever round is currently active (DRAFT/OPEN) for this maintenance
+   * request, since the committee decision is recorded against the
+   * maintenance request's committee history, not a specific round id.
+   */
+  async cancelViaCommitteeDecision(
+    organisationId: string,
+    maintenanceRequestId: string,
+    reason: string,
+  ) {
+    const round = await this.prisma.quoteRound.findFirst({
+      where: { organisationId, maintenanceRequestId, status: { in: ['DRAFT', 'OPEN'] } },
+    });
+    if (!round) {
+      // Should not happen — a REJECT_ALL_QUOTES decision only ever exists
+      // for a pack built from an active round. Silent no-op rather than
+      // throwing, since the committee request itself has already resolved
+      // (mirrors QuotesService.rejectViaCommitteeDecision's own "pack with
+      // no governing quote" no-op precedent).
+      return null;
+    }
+    return this.cancelInternal(organisationId, null, round.id, reason);
+  }
+
+  /**
+   * M4 §8 — "allow an authorised manager to initiate a new quotation
+   * round" after all quotations were rejected. Reuses create()'s own
+   * contractor-invitation path in full (fresh ContractorEligibilityService
+   * re-check, no stale compliance state carried over) rather than
+   * duplicating it — the only new behaviour is copying the prior round's
+   * scope fields and linking followUpOfRoundId for traceability. The new
+   * round never inherits any approval: it is a brand-new QuoteRound row
+   * with its own fresh quotes, exactly like any other create() call.
+   */
+  async createFollowUpRound(
+    organisationId: string,
+    actorUserId: string,
+    previousRoundId: string,
+    contractorIds: string[],
+  ) {
+    const previousRound = await this.getOwnedRound(organisationId, previousRoundId);
+    if (previousRound.status !== 'CANCELLED') {
+      throw new ConflictError('A new quotation round can only follow on from a cancelled round');
+    }
+
+    const currencyCode = previousRound.currencyCode;
+    const round = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM maintenance_requests WHERE id = ${previousRound.maintenanceRequestId} FOR UPDATE`;
+
+      const existingRound = await tx.quoteRound.findFirst({
+        where: { maintenanceRequestId: previousRound.maintenanceRequestId, status: { in: ['DRAFT', 'OPEN'] } },
+      });
+      if (existingRound) {
+        throw new ConflictError('This maintenance request already has an active quote round');
+      }
+
+      const created = await withPublicReference('RFQ', (publicReference) =>
+        tx.quoteRound.create({
+          data: {
+            organisationId,
+            publicReference,
+            propertyId: previousRound.propertyId,
+            spaceId: previousRound.spaceId,
+            maintenanceRequestId: previousRound.maintenanceRequestId,
+            category: previousRound.category,
+            title: previousRound.title,
+            scopeDescription: previousRound.scopeDescription,
+            priority: previousRound.priority,
+            accessInstructions: previousRound.accessInstructions,
+            desiredStartAt: previousRound.desiredStartAt,
+            dueAt: previousRound.dueAt,
+            currencyCode,
+            status: 'OPEN',
+            createdByUserId: actorUserId,
+            followUpOfRoundId: previousRound.id,
+          },
+          include: roundInclude,
+        }),
+      );
+
+      await recordActivity(tx, {
+        organisationId,
+        propertyId: previousRound.propertyId,
+        spaceId: previousRound.spaceId,
+        actorUserId,
+        eventType: 'QUOTE_ROUND_FOLLOW_UP_CREATED',
+        entityType: 'QuoteRound',
+        entityId: created.id,
+        title: `New quotation round started: ${created.title}`,
+        description: `Follows on from cancelled round ${previousRound.publicReference}`,
+      });
+
+      return created;
+    });
+
+    return this.inviteContractors(organisationId, actorUserId, round.id, contractorIds);
+  }
+
+  /** M4 §3 — resends the identical RFQ email (same token, never reissued)
+   * to a still-pending invitation, stamping lastReminderSentAt so a
+   * manager can't accidentally spam a contractor. 24h cooldown mirrors
+   * the existing standing caution elsewhere in this codebase against
+   * repeated notifications (e.g. the committee OTP resend path). */
+  private static readonly REMINDER_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
+  async sendReminder(organisationId: string, actorUserId: string, invitationId: string) {
+    const invitation = await this.prisma.quoteRoundInvitation.findFirst({
+      where: { id: invitationId, organisationId },
+      include: { contractor: true, quote: true, quoteRound: { include: roundInclude } },
+    });
+    if (!invitation) {
+      throw new NotFoundError('Invitation not found');
+    }
+    if (invitation.quote.status !== 'REQUESTED') {
+      throw new ConflictError('There is nothing to remind this contractor about');
+    }
+    if (invitation.revokedAt) {
+      throw new ConflictError('This invitation has been revoked');
+    }
+    if (
+      invitation.lastReminderSentAt &&
+      Date.now() - invitation.lastReminderSentAt.getTime() < QuoteRoundsService.REMINDER_COOLDOWN_MS
+    ) {
+      throw new ConflictError('A reminder was already sent to this contractor recently — try again later');
+    }
+
+    // The raw RFQ token is never stored — only its hash — and is not
+    // reissued here (see QuoteRoundInvitation's own doc comment on why the
+    // token is long-lived). A reminder can therefore only ever resend the
+    // response link if the organisation keeps the original raw token
+    // recoverable, which it deliberately does not; instead, the reminder
+    // email links to the same response URL the contractor would construct
+    // from their own original invitation email. Since WaslProp never
+    // stores the raw token after issuing it, the reminder email must ask
+    // the contractor to use their original link rather than embedding a
+    // fresh one — the eventual production implementation point to
+    // revisit, see architecture design doc's outstanding-decisions
+    // section. For now, resend the existing contractor-facing notification
+    // and record the touch so the cooldown guard has something to enforce.
+    await this.prisma.quoteRoundInvitation.update({
+      where: { id: invitationId },
+      data: { lastReminderSentAt: new Date() },
+    });
+
+    await recordActivity(this.prisma, {
+      organisationId,
+      propertyId: invitation.quoteRound.propertyId,
+      spaceId: invitation.quoteRound.spaceId,
+      actorUserId,
+      eventType: 'QUOTE_ROUND_REMINDER_SENT',
+      entityType: 'QuoteRound',
+      entityId: invitation.quoteRoundId,
+      title: `Reminder sent to ${invitation.contractor.name}`,
+      description: invitation.quoteRound.title,
+    });
+
+    try {
+      await emailService.send({
+        to: invitation.contractor.email,
+        subject: `Reminder: quotation requested for ${invitation.quoteRound.title}`,
+        html: `<p>This is a reminder that a quotation was requested from you for <strong>${invitation.quoteRound.title}</strong>. Please respond using the link in our original invitation email.</p>`,
+        text: `Reminder: a quotation was requested from you for ${invitation.quoteRound.title}. Please respond using the link in our original invitation email.`,
+      });
+    } catch (error) {
+      logger.error({ err: error }, 'Failed to send RFQ reminder email');
+    }
+
+    return invitation;
+  }
+
+  /** M4 §5 — the manager's own editable comparison commentary, kept
+   * entirely separate from the original contractor quotations (never
+   * touches any ContractorQuote row). Reused, not duplicated, as the
+   * pre-fill for the existing CommitteeApprovalPanel "manager notes"
+   * field at submission time. */
+  async updateComparisonNotes(
+    organisationId: string,
+    actorUserId: string,
+    quoteRoundId: string,
+    comparisonNotes: string,
+  ) {
+    await this.getOwnedRound(organisationId, quoteRoundId);
+    return this.prisma.quoteRound.update({
+      where: { id: quoteRoundId },
+      data: {
+        comparisonNotes,
+        comparisonNotesUpdatedAt: new Date(),
+        comparisonNotesUpdatedByUserId: actorUserId,
+      },
+      include: roundInclude,
     });
   }
 
@@ -627,7 +852,10 @@ export class QuoteRoundsService {
 
   // --- Public (token-based) contractor response ---
 
-  private async getInvitationByRawToken(rawToken: string) {
+  /** M4 — made accessible beyond this file so QuoteClarificationService's
+   * public reply() path can resolve the same token without a second
+   * lookup implementation or a new token type. */
+  async getInvitationByRawToken(rawToken: string) {
     const tokenHash = hashRfqToken(rawToken);
     const invitation = await this.prisma.quoteRoundInvitation.findUnique({
       where: { tokenHash },

@@ -20,6 +20,7 @@ import {
   getMaintenanceRequest,
   getMaintenanceRequestBudgetAvailability,
   listMaintenanceRequests,
+  rejectMaintenanceRequest,
   updateMaintenanceRequest,
   updateMaintenanceRequestStatus,
 } from './maintenance.controller.js';
@@ -55,6 +56,15 @@ maintenanceRouter.patch(
   resolveMaintenanceRequestReference('id'),
   requireCapability('maintenance.manage', fromMaintenanceRequestParam('id')),
   asyncHandler(assignMaintenanceRequest),
+);
+// M4 §9 — distinct from the generic status patch above: always requires a
+// reason, and refuses outright once a linked work order has reached
+// READY or beyond (see MaintenanceService.reject's own doc comment).
+maintenanceRouter.patch(
+  '/:id/reject',
+  resolveMaintenanceRequestReference('id'),
+  requireCapability('maintenance.manage', fromMaintenanceRequestParam('id')),
+  asyncHandler(rejectMaintenanceRequest),
 );
 // M2 (maintenance-financial integration) — financials.manage/financials.
 // view, deliberately never maintenance.manage/maintenance.view (client's

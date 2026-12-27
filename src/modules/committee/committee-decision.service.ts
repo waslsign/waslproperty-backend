@@ -3,6 +3,8 @@ import { ConflictError, ForbiddenError, NotFoundError } from '../../errors/AppEr
 import { recordActivity } from '../activity/activity.js';
 import { isMembershipCurrentlyEffective } from '../authorization/authorization.service.js';
 import { QuotesService } from '../quotes/quotes.service.js';
+import { QuoteRoundsService } from '../quotes/quote-rounds.service.js';
+import { MaintenanceService } from '../maintenance/maintenance.service.js';
 import { WorkOrderVariationsService } from '../work-orders/work-order-variations.service.js';
 import type { RecordCommitteeDecisionInput } from './committee.schemas.js';
 
@@ -31,10 +33,14 @@ const VARIATION_DECISION_TYPES: CommitteeDecisionType[] = ['APPROVE_VARIATION', 
  */
 export class CommitteeDecisionService {
   private readonly quotes: QuotesService;
+  private readonly quoteRounds: QuoteRoundsService;
+  private readonly maintenanceService: MaintenanceService;
   private readonly variations: WorkOrderVariationsService;
 
   constructor(private readonly prisma: PrismaClient) {
     this.quotes = new QuotesService(prisma);
+    this.quoteRounds = new QuoteRoundsService(prisma);
+    this.maintenanceService = new MaintenanceService(prisma);
     this.variations = new WorkOrderVariationsService(prisma);
   }
 
@@ -55,7 +61,7 @@ export class CommitteeDecisionService {
     input: RecordCommitteeDecisionInput,
     channel: 'PORTAL' | 'EXTERNAL_LINK',
   ) {
-    const { decision, resolved, createdByUserId, governingQuoteId, governingVariationId } = await this.prisma.$transaction(async (tx) => {
+    const { decision, resolved, createdByUserId, governingQuoteId, governingVariationId, maintenanceRequestId } = await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM "committee_approval_requests" WHERE id = ${requestId} FOR UPDATE`;
 
       const request = await tx.committeeApprovalRequest.findFirst({
@@ -235,6 +241,7 @@ export class CommitteeDecisionService {
         createdByUserId: request.createdByUserId,
         governingQuoteId: request.submissionPack.selectedQuoteId,
         governingVariationId: request.submissionPack.variationId,
+        maintenanceRequestId: request.maintenanceRequestId,
       };
     });
 
@@ -271,15 +278,32 @@ export class CommitteeDecisionService {
         governingVariationId,
         `Committee decision: ${resolved.outcome}`,
       );
+    } else if (resolved?.status === 'REJECTED' && resolved.outcome === 'ALL_QUOTES_REJECTED') {
+      // M4 — cancels the ENTIRE round (and cascades every still-live quote
+      // in it to REJECTED), not just the pack's own single governing quote
+      // — REJECT_ALL_QUOTES and REJECT_JOB previously both called
+      // quotes.rejectViaCommitteeDecision on the governing quote alone,
+      // identical behaviour despite their different names. This completes
+      // the dispatch to actually do what ALL_QUOTES_REJECTED's name
+      // promises (M4 §8).
+      await this.quoteRounds.cancelViaCommitteeDecision(
+        organisationId,
+        maintenanceRequestId,
+        `Committee decision: ${resolved.outcome}`,
+      );
+    } else if (resolved?.status === 'REJECTED' && resolved.outcome === 'JOB_REJECTED') {
+      // M4 — sets the maintenance request's own terminal REJECTED status
+      // (not just the governing quote) — completes the dispatch to
+      // actually do what JOB_REJECTED's name promises (M4 §9).
+      await this.maintenanceService.rejectViaCommitteeDecision(
+        organisationId,
+        maintenanceRequestId,
+        `Committee decision: ${resolved.outcome}`,
+      );
     } else if (resolved?.status === 'REJECTED' && governingQuoteId) {
-      // ALL_QUOTES_REJECTED/JOB_REJECTED have no single approvedQuoteId
-      // target (design doc §7.2) — reject the submission pack's own
-      // governing quote instead, so the Work Order's existing workflow
-      // check reports an accurate rejected state (see
-      // rejectViaCommitteeDecision's own doc comment). A pack with no
-      // selectedQuoteId (should not happen — createRequest already
-      // requires a governing quote to exist) is a silent no-op here rather
-      // than throwing, since the request itself has already resolved.
+      // Any other quote-subject rejection outcome (should not currently
+      // occur — APPROVE_QUOTE never resolves REJECTED) falls back to the
+      // pack's own governing quote, preserved as a defensive catch-all.
       await this.quotes.rejectViaCommitteeDecision(
         organisationId,
         governingQuoteId,

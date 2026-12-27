@@ -118,3 +118,55 @@ export function renderRfqAwardedEmail(input: RfqAwardedEmailInput): {
 
   return { subject, html, text };
 }
+
+export interface QuoteClarificationRequestEmailInput {
+  contractorName: string;
+  organisationName: string;
+  title: string;
+  body: string;
+  responseUrl: string;
+}
+
+/** M4 — sent when a manager asks a clarification question on a
+ * contractor's invitation. Deliberately minimal (no commercial detail
+ * about other contractors' quotes), mirroring renderRfqInvitationEmail's
+ * own shape and fire-after-commit pattern. */
+export function renderQuoteClarificationRequestEmail(input: QuoteClarificationRequestEmailInput): {
+  subject: string;
+  html: string;
+  text: string;
+} {
+  const subject = `Question about your quote: ${input.title} — ${input.organisationName}`;
+
+  const html = `
+    <div style="font-family: -apple-system, Segoe UI, Roboto, sans-serif; max-width: 480px; margin: 0 auto;">
+      <div style="background: #662A6F; padding: 20px 24px; border-radius: 8px 8px 0 0;">
+        <span style="color: #ffffff; font-size: 18px; font-weight: 700;">Wasl Property</span>
+      </div>
+      <div style="border: 1px solid #e5e5e5; border-top: none; padding: 24px; border-radius: 0 0 8px 8px;">
+        <p style="font-size: 15px; color: #222;">Hi ${escapeHtml(input.contractorName)},</p>
+        <p style="font-size: 15px; color: #222;">
+          ${escapeHtml(input.organisationName)} has a question about your quote for
+          <strong>${escapeHtml(input.title)}</strong>:
+        </p>
+        <p style="font-size: 14px; color: #555; border-left: 3px solid #662A6F; padding-left: 12px;">${escapeHtml(input.body)}</p>
+        <p style="margin: 24px 0;">
+          <a href="${input.responseUrl}" style="background: #662A6F; color: #fff; padding: 10px 20px; border-radius: 8px; text-decoration: none; font-size: 14px; font-weight: 600;">
+            View &amp; reply
+          </a>
+        </p>
+        <p style="font-size: 12px; color: #999;">This secure link is unique to you and this request.</p>
+      </div>
+    </div>
+  `;
+  const text = [
+    `Hi ${input.contractorName},`,
+    '',
+    `${input.organisationName} has a question about your quote for ${input.title}:`,
+    input.body,
+    '',
+    `View & reply: ${input.responseUrl}`,
+  ].join('\n');
+
+  return { subject, html, text };
+}

@@ -4,6 +4,7 @@ import { requireCapability } from '../../middlewares/authorize.middleware.js';
 import {
   fromMaintenanceRequestParam,
   fromQuoteParam,
+  fromQuoteRoundInvitationParam,
   fromQuoteRoundParam,
 } from '../../middlewares/resolvePropertyId.js';
 import {
@@ -13,16 +14,21 @@ import {
 import { getPrismaClient } from '../../lib/prisma.js';
 import { asyncHandler } from '../../middlewares/asyncHandler.js';
 import {
+  askQuoteClarification,
   awardQuoteRound,
   cancelQuoteRound,
+  createFollowUpQuoteRound,
   createQuoteRound,
   getEligibleContractorsForRequest,
   getQuoteRound,
   getQuoteRoundByMaintenanceRequest,
   inviteContractors,
   listQuoteAttachments,
+  listQuoteClarifications,
   presignQuoteAttachment,
   registerQuoteAttachment,
+  sendQuoteRoundReminder,
+  updateComparisonNotes,
 } from './quote-rounds.controller.js';
 
 export const quoteRoundsRouter = Router();
@@ -79,6 +85,33 @@ quoteRoundsRouter.post(
   resolveQuoteRoundReference('id'),
   requireCapability('quotes.manage', fromQuoteRoundParam('id')),
   asyncHandler(cancelQuoteRound),
+);
+quoteRoundsRouter.post(
+  '/:id/follow-up',
+  resolveQuoteRoundReference('id'),
+  requireCapability('quotes.manage', fromQuoteRoundParam('id')),
+  asyncHandler(createFollowUpQuoteRound),
+);
+quoteRoundsRouter.put(
+  '/:id/comparison-notes',
+  resolveQuoteRoundReference('id'),
+  requireCapability('quotes.manage', fromQuoteRoundParam('id')),
+  asyncHandler(updateComparisonNotes),
+);
+quoteRoundsRouter.post(
+  '/invitations/:id/remind',
+  requireCapability('quotes.manage', fromQuoteRoundInvitationParam('id')),
+  asyncHandler(sendQuoteRoundReminder),
+);
+quoteRoundsRouter.get(
+  '/invitations/:id/clarifications',
+  requireCapability('quotes.manage', fromQuoteRoundInvitationParam('id')),
+  asyncHandler(listQuoteClarifications),
+);
+quoteRoundsRouter.post(
+  '/invitations/:id/clarifications',
+  requireCapability('quotes.manage', fromQuoteRoundInvitationParam('id')),
+  asyncHandler(askQuoteClarification),
 );
 
 // Quote document attachments — keyed by quoteId, not roundId, so these

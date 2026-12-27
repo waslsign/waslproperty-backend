@@ -8,6 +8,7 @@ import {
   assignMaintenanceRequestSchema,
   createMaintenanceRequestSchema,
   maintenanceRequestQuerySchema,
+  rejectMaintenanceRequestSchema,
   updateMaintenanceRequestSchema,
   updateStatusSchema,
 } from '../../modules/maintenance/maintenance.schemas.js';
@@ -166,6 +167,32 @@ registry.registerPath({
     401: commonErrors[401],
     403: commonErrors[403],
     404: commonErrors[404],
+    422: commonErrors[422],
+  },
+});
+
+registry.registerPath({
+  method: 'patch',
+  path: '/maintenance-requests/{id}/reject',
+  operationId: 'rejectMaintenanceRequest',
+  tags: [TAG],
+  summary: 'Rejects a maintenance request as a dedicated terminal state, with a mandatory reason.',
+  description:
+    'Requires `maintenance.manage` on this request’s property. Refused (409) if any linked Work ' +
+    'Order has already reached READY or beyond — rejecting never silently cancels a contractual ' +
+    'or financial commitment already in motion. The generic status endpoint refuses REJECTED; this ' +
+    'is the only path to it. Notifies the original reporter with the reason.',
+  security: SECURITY_CUSTOMER,
+  request: {
+    params: requestIdParam,
+    body: { content: { 'application/json': { schema: rejectMaintenanceRequestSchema } } },
+  },
+  responses: {
+    200: jsonContent(maintenanceRequestSchema, 'Rejected.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
     422: commonErrors[422],
   },
 });

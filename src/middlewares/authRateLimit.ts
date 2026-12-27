@@ -106,3 +106,29 @@ export function createCommitteeExternalIpRateLimiter() {
     },
   });
 }
+
+/**
+ * M4 — bounds a contractor's own clarification-reply endpoint, the one
+ * new write rfq-public.routes.ts gains in this milestone (every other
+ * route there has never had a limiter at all — see the M4 architecture
+ * design doc's audit). Token-keyed, mirroring
+ * createCommitteeOtpRequestRateLimiter's exact shape: a message thread is
+ * lower-stakes than an OTP request, so the bound is looser (20/hour vs
+ * 5/hour), but still a bound.
+ */
+export function createContractorClarificationRateLimiter() {
+  return rateLimit({
+    windowMs: 60 * 60 * 1000,
+    limit: 20,
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: skipInTest,
+    keyGenerator: (req) => `rfq-clarification:${req.params.token}`,
+    message: {
+      error: {
+        code: 'TOO_MANY_REQUESTS',
+        message: 'Too many messages sent for this link. Please wait before trying again.',
+      },
+    },
+  });
+}

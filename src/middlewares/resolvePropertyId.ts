@@ -93,6 +93,19 @@ export function fromQuoteRoundParam(paramName: string) {
   };
 }
 
+/** M4 — for routes addressed by a QuoteRoundInvitation id (the
+ * clarification-thread endpoints), resolved via its own QuoteRound. */
+export function fromQuoteRoundInvitationParam(paramName: string) {
+  return async (req: Request) => {
+    if (!req.auth) return undefined;
+    const invitation = await prisma.quoteRoundInvitation.findFirst({
+      where: { id: req.params[paramName], organisationId: req.auth.organisationId },
+      select: { quoteRound: { select: { propertyId: true } } },
+    });
+    return invitation?.quoteRound.propertyId;
+  };
+}
+
 /** Resolves via MaintenanceRequest.propertyId — for routes addressed by
  * requestId. */
 export function fromMaintenanceRequestParam(paramName: string) {

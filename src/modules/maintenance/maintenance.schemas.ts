@@ -52,10 +52,22 @@ export const updateMaintenanceRequestSchema = z.object({
 });
 export type UpdateMaintenanceRequestInput = z.infer<typeof updateMaintenanceRequestSchema>;
 
+// M4 — REJECTED is deliberately excluded here: it always requires a
+// reason (client's own instruction — "require a rejection reason") and
+// has its own guard against an already-committed work order (see
+// MaintenanceService.reject's own doc comment), so it only goes through
+// the dedicated reject endpoint below, never this generic status patch.
 export const updateStatusSchema = z.object({
-  status: z.nativeEnum(MaintenanceRequestStatus),
+  status: z.nativeEnum(MaintenanceRequestStatus).refine((status) => status !== 'REJECTED', {
+    message: 'Use the dedicated reject action instead, which requires a reason',
+  }),
 });
 export type UpdateStatusInput = z.infer<typeof updateStatusSchema>;
+
+export const rejectMaintenanceRequestSchema = z.object({
+  reason: z.string().trim().min(1).max(1000),
+});
+export type RejectMaintenanceRequestInput = z.infer<typeof rejectMaintenanceRequestSchema>;
 
 export const maintenanceRequestQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),

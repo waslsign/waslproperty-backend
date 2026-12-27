@@ -100,6 +100,7 @@ export async function resetDb() {
     testPrisma.contractorQuoteAttachment.deleteMany(),
     testPrisma.workOrderVariationAttachment.deleteMany(),
     testPrisma.workOrderVariation.deleteMany(),
+    testPrisma.quoteClarificationMessage.deleteMany(),
     testPrisma.quoteRoundInvitation.deleteMany(),
     testPrisma.contractorQuote.deleteMany(),
     testPrisma.workOrder.deleteMany(),

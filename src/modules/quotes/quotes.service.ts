@@ -12,13 +12,17 @@ import {
   type ApprovalRequirement,
 } from '../approval-policy/approval-policy.service.js';
 import { BudgetAvailabilityService } from '../financials/budget-availability.service.js';
+import { CommitteeApprovalRequestService } from '../committee/committee-approval-request.service.js';
 import { mapWaslSignEventToSignatureStatus } from './workflow-result.js';
 import type {
   CreateQuoteInput,
   RejectQuoteInput,
+  ReviseQuoteInput,
   SetWorkflowModeInput,
   SubmitQuoteInput,
 } from './quotes.schemas.js';
+
+const REVISABLE_STATUSES = ['SUBMITTED', 'UNDER_REVIEW', 'APPROVED', 'REJECTED'] as const;
 
 const quoteInclude = {
   contractor: { select: { id: true, name: true, companyName: true, email: true } },
@@ -97,6 +101,13 @@ export class QuotesService {
     this.workOrdersService = new WorkOrdersService(prisma);
     this.approvalPolicy = new ApprovalPolicyService(prisma);
     this.budgetAvailability = new BudgetAvailabilityService(prisma);
+    // CommitteeApprovalRequestService is deliberately NOT constructed
+    // here: CommitteeDecisionService (reached via
+    // CommitteeApprovalRequestService -> CommitteeExternalAccessService
+    // -> CommitteeDecisionService) itself constructs a QuotesService,
+    // which would recurse infinitely if this constructor eagerly built
+    // one too. reviseQuote() below constructs it lazily, on demand,
+    // instead — see its own comment.
   }
 
   /**
@@ -282,6 +293,12 @@ export class QuotesService {
           inclusions: input.inclusions ?? undefined,
           exclusions: input.exclusions ?? undefined,
           warrantyInfo: input.warrantyInfo ?? undefined,
+          amountExclGst: input.amountExclGst ?? undefined,
+          gstAmount: input.gstAmount ?? undefined,
+          quotationReference: input.quotationReference ?? undefined,
+          quotationDate: input.quotationDate ?? undefined,
+          validUntil: input.validUntil ?? undefined,
+          managerNotes: input.managerNotes ?? undefined,
           // No workflowMode resolution here — receiving a quote (even a
           // manager typing one in) is not the same as it being selected.
           // The Approval & Acceptance policy is resolved once, at the
@@ -837,6 +854,137 @@ export class QuotesService {
 
       return updated;
     });
+  }
+
+  /**
+   * M4 §7 — supports a revised quotation without destroying the original
+   * commercial record. Allowed only once the quote already has real
+   * commercial content (REQUESTED still uses plain submit()); terminal
+   * statuses (DECLINED/WITHDRAWN/NOT_SELECTED/EXPIRED/SUPERSEDED) are
+   * refused. Creates a brand-new ContractorQuote row — the old row's
+   * commercial fields are never mutated, only its status/supersededAt
+   * (see ContractorQuoteStatus.SUPERSEDED's own doc comment) — and, if
+   * the old quote currently governs a WorkOrder's selectedQuoteId,
+   * repoints that FK to the new quote in the same transaction. This
+   * single repoint is what prevents a stale APPROVED quote from ever
+   * being read by WorkOrdersService.updateStatus's READY release check
+   * again — no special-casing needed there, since that check only ever
+   * reads whatever selectedQuoteId currently points at.
+   */
+  async reviseQuote(
+    organisationId: string,
+    actorUserId: string,
+    quoteId: string,
+    input: ReviseQuoteInput,
+  ) {
+    const quote = await this.getOwnedQuote(organisationId, quoteId);
+    if (!REVISABLE_STATUSES.includes(quote.status as (typeof REVISABLE_STATUSES)[number])) {
+      throw new ConflictError(
+        `Cannot revise a quote in ${quote.status} status — a quote still awaiting its first response uses the plain submit action instead`,
+      );
+    }
+
+    const ctx = quoteContext(quote);
+    const maintenanceRequestId = quote.workOrder?.maintenanceRequestId ?? null;
+
+    const revised = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.contractorQuote.create({
+        data: {
+          organisationId,
+          workOrderId: quote.workOrderId,
+          quoteRoundId: quote.quoteRoundId,
+          contractorId: quote.contractorId,
+          source: quote.source,
+          currencyCode: quote.currencyCode,
+          amount: input.amount,
+          description: input.description ?? undefined,
+          proposedStartAt: input.proposedStartAt ?? undefined,
+          estimatedDuration: input.estimatedDuration ?? undefined,
+          inclusions: input.inclusions ?? undefined,
+          exclusions: input.exclusions ?? undefined,
+          warrantyInfo: input.warrantyInfo ?? undefined,
+          amountExclGst: input.amountExclGst ?? undefined,
+          gstAmount: input.gstAmount ?? undefined,
+          quotationReference: input.quotationReference ?? undefined,
+          quotationDate: input.quotationDate ?? undefined,
+          validUntil: input.validUntil ?? undefined,
+          managerNotes: input.managerNotes ?? undefined,
+          status: 'SUBMITTED',
+          submittedAt: new Date(),
+          previousQuoteId: quote.id,
+          // A revision always starts its own workflow decision from
+          // scratch — never inherits workflowMode/approvalStatus/
+          // signatureStatus from the quote it supersedes.
+        },
+        include: quoteInclude,
+      });
+
+      await tx.contractorQuote.update({
+        where: { id: quote.id },
+        data: { status: 'SUPERSEDED', supersededAt: new Date() },
+      });
+
+      if (quote.workOrderId) {
+        const workOrder = await tx.workOrder.findUnique({
+          where: { id: quote.workOrderId },
+          select: { selectedQuoteId: true },
+        });
+        if (workOrder?.selectedQuoteId === quote.id) {
+          await tx.workOrder.update({
+            where: { id: quote.workOrderId },
+            data: { selectedQuoteId: created.id },
+          });
+        }
+      }
+
+      await recordActivity(tx, {
+        organisationId,
+        propertyId: ctx.propertyId,
+        spaceId: ctx.spaceId,
+        actorUserId,
+        eventType: 'QUOTE_REVISED',
+        entityType: ctx.entityType,
+        entityId: ctx.entityId,
+        title: `Quote revised: ${quote.contractor.name}`,
+        description: `${created.amount} ${created.currencyCode} · ${ctx.title}`,
+      });
+
+      return created;
+    });
+
+    // M4 §7 — "ensure a revised quotation cannot inherit approval granted
+    // to materially different commercial terms" / "integrate... with the
+    // M3 submission-pack invalidation mechanism." Deliberately outside
+    // the transaction above, mirroring every other *ViaCommitteeDecision
+    // call site's own pattern of running its side effect in a separate
+    // transaction. Reuses the exact already-built resubmission-
+    // supersedes-prior-request mechanism from M3
+    // (CommitteeApprovalRequestService.createRequest) rather than
+    // inventing a second one.
+    if (maintenanceRequestId) {
+      const pendingRequest = await this.prisma.committeeApprovalRequest.findFirst({
+        where: { maintenanceRequestId, status: 'PENDING', submissionPack: { variationId: null } },
+        include: { submissionPack: { select: { scopeDescription: true, managerNotes: true } } },
+      });
+      if (pendingRequest) {
+        // Constructed here, not in the constructor — see the
+        // constructor's own comment on why (avoids an infinite
+        // construction cycle through CommitteeDecisionService, which
+        // itself constructs a QuotesService).
+        const committeeApprovalRequests = new CommitteeApprovalRequestService(this.prisma);
+        await committeeApprovalRequests.createRequest(
+          organisationId,
+          actorUserId,
+          maintenanceRequestId,
+          {
+            scopeDescription: pendingRequest.submissionPack.scopeDescription,
+            managerNotes: pendingRequest.submissionPack.managerNotes,
+          },
+        );
+      }
+    }
+
+    return revised;
   }
 
   private async startSignatureWorkflow(

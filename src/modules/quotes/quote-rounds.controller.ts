@@ -5,12 +5,17 @@ import { QuoteRoundsService } from './quote-rounds.service.js';
 import {
   awardQuoteRoundSchema,
   cancelQuoteRoundSchema,
+  createFollowUpQuoteRoundSchema,
   createQuoteRoundSchema,
   inviteContractorsSchema,
   presignQuoteAttachmentSchema,
+  updateComparisonNotesSchema,
 } from './quote-rounds.schemas.js';
+import { QuoteClarificationService } from './quote-clarification.service.js';
+import { createQuoteClarificationMessageSchema } from './quote-clarification.schemas.js';
 
 const quoteRoundsService = new QuoteRoundsService(getPrismaClient());
+const quoteClarificationService = new QuoteClarificationService(getPrismaClient());
 
 function requireAuth(req: Request) {
   if (!req.auth) throw new UnauthorizedError();
@@ -83,6 +88,61 @@ export async function cancelQuoteRound(req: Request, res: Response) {
     input.reason,
   );
   res.json(round);
+}
+
+export async function createFollowUpQuoteRound(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const input = createFollowUpQuoteRoundSchema.parse(req.body);
+  const round = await quoteRoundsService.createFollowUpRound(
+    auth.organisationId,
+    auth.userId,
+    req.params.id as string,
+    input.contractorIds,
+  );
+  res.status(201).json(round);
+}
+
+export async function sendQuoteRoundReminder(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const invitation = await quoteRoundsService.sendReminder(
+    auth.organisationId,
+    auth.userId,
+    req.params.id as string,
+  );
+  res.json(invitation);
+}
+
+export async function updateComparisonNotes(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const input = updateComparisonNotesSchema.parse(req.body);
+  const round = await quoteRoundsService.updateComparisonNotes(
+    auth.organisationId,
+    auth.userId,
+    req.params.id as string,
+    input.comparisonNotes,
+  );
+  res.json(round);
+}
+
+export async function listQuoteClarifications(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const messages = await quoteClarificationService.list(
+    auth.organisationId,
+    req.params.id as string,
+  );
+  res.json(messages);
+}
+
+export async function askQuoteClarification(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const input = createQuoteClarificationMessageSchema.parse(req.body);
+  const message = await quoteClarificationService.ask(
+    auth.organisationId,
+    auth.userId,
+    req.params.id as string,
+    input.body,
+  );
+  res.status(201).json(message);
 }
 
 export async function presignQuoteAttachment(req: Request, res: Response) {

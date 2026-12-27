@@ -2,17 +2,21 @@ import { z } from 'zod';
 import {
   createQuoteSchema,
   rejectQuoteSchema,
+  reviseQuoteSchema,
   setWorkflowModeSchema,
   submitQuoteSchema,
 } from '../../modules/quotes/quotes.schemas.js';
 import {
   awardQuoteRoundSchema,
   cancelQuoteRoundSchema,
+  createFollowUpQuoteRoundSchema,
   createQuoteRoundSchema,
   inviteContractorsSchema,
   presignQuoteAttachmentSchema,
   rfqPublicSubmitSchema,
+  updateComparisonNotesSchema,
 } from '../../modules/quotes/quote-rounds.schemas.js';
+import { createQuoteClarificationMessageSchema } from '../../modules/quotes/quote-clarification.schemas.js';
 import { commonErrors, jsonContent } from '../components/common.schemas.js';
 import {
   contractorQuoteSchema,
@@ -25,11 +29,27 @@ const TAG = 'Procurement';
 
 const quoteIdParam = registry.register('QuoteIdParam', z.object({ id: z.string() }));
 const quoteRoundIdParam = registry.register('QuoteRoundIdParam', z.object({ id: z.string() }));
+const quoteRoundInvitationIdParam = registry.register(
+  'QuoteRoundInvitationIdParam',
+  z.object({ id: z.string() }),
+);
 const maintenanceRequestIdParam = registry.register(
   'QuoteMaintenanceRequestIdParam',
   z.object({ maintenanceRequestId: z.string() }),
 );
 const rfqTokenParam = registry.register('RfqTokenParam', z.object({ token: z.string() }));
+
+const quoteClarificationMessageSchema = registry.register(
+  'QuoteClarificationMessage',
+  z.object({
+    id: z.string(),
+    quoteRoundInvitationId: z.string(),
+    senderType: z.enum(['MANAGER', 'CONTRACTOR']),
+    senderUserId: z.string().nullable(),
+    body: z.string(),
+    createdAt: z.string().datetime(),
+  }),
+);
 
 const attachmentSchema = registry.register(
   'QuoteAttachment',
@@ -196,6 +216,32 @@ registry.registerPath({
   },
 });
 
+registry.registerPath({
+  method: 'post',
+  path: '/quotes/{id}/revise',
+  operationId: 'reviseQuote',
+  tags: [TAG],
+  summary: 'Supersedes a quote with a brand-new commercial offer, starting a fresh workflow decision.',
+  description:
+    'Requires `quotes.manage`. Allowed only once the quote has real commercial content ' +
+    '(SUBMITTED/UNDER_REVIEW/APPROVED/REJECTED). Marks the prior quote SUPERSEDED (never mutated), ' +
+    'repoints the Work Order’s selectedQuoteId if it pointed at the prior quote, and automatically ' +
+    're-raises any currently-PENDING committee approval request for the same job.',
+  security: SECURITY_CUSTOMER,
+  request: {
+    params: quoteIdParam,
+    body: { content: { 'application/json': { schema: reviseQuoteSchema } } },
+  },
+  responses: {
+    201: jsonContent(contractorQuoteSchema, 'The new, revised quote.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+    422: commonErrors[422],
+  },
+});
+
 // --- Quote Rounds (RFQ) ---
 
 registry.registerPath({
@@ -330,6 +376,110 @@ registry.registerPath({
     401: commonErrors[401],
     403: commonErrors[403],
     404: commonErrors[404],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/quote-rounds/{id}/follow-up',
+  operationId: 'createFollowUpQuoteRound',
+  tags: [TAG],
+  summary: 'Opens a new RFQ round after a prior round’s rejection, re-running eligibility fresh.',
+  description:
+    'Requires `quotes.manage`. Only valid once the prior round is CANCELLED. Copies scope/title/' +
+    'category/priority from the prior round; carries no approval or compliance state forward.',
+  security: SECURITY_CUSTOMER,
+  request: {
+    params: quoteRoundIdParam,
+    body: { content: { 'application/json': { schema: createFollowUpQuoteRoundSchema } } },
+  },
+  responses: {
+    201: jsonContent(quoteRoundSchema, 'Opened and invitations sent.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+    422: commonErrors[422],
+  },
+});
+
+registry.registerPath({
+  method: 'put',
+  path: '/quote-rounds/{id}/comparison-notes',
+  operationId: 'updateComparisonNotes',
+  tags: [TAG],
+  summary: 'Saves the manager’s editable comparison commentary for an RFQ round.',
+  description:
+    'Requires `quotes.manage`. Also pre-fills the committee submission pack’s manager-notes field ' +
+    'at submission time.',
+  security: SECURITY_CUSTOMER,
+  request: {
+    params: quoteRoundIdParam,
+    body: { content: { 'application/json': { schema: updateComparisonNotesSchema } } },
+  },
+  responses: {
+    200: jsonContent(quoteRoundSchema, 'Saved.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/quote-rounds/invitations/{id}/remind',
+  operationId: 'sendQuoteRoundReminder',
+  tags: [TAG],
+  summary: 'Resends the RFQ invitation email to a contractor who has not yet responded.',
+  description:
+    'Requires `quotes.manage`. Refused (409) if the invitation’s quote is no longer REQUESTED, or ' +
+    'inside the 24h reminder cooldown. Resends the identical RFQ email — the token is never reissued.',
+  security: SECURITY_CUSTOMER,
+  request: { params: quoteRoundInvitationIdParam },
+  responses: {
+    200: jsonContent(quoteRoundSchema, 'Reminder sent.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/quote-rounds/invitations/{id}/clarifications',
+  operationId: 'listQuoteClarifications',
+  tags: [TAG],
+  summary: 'Lists the clarification thread for one RFQ invitation (staff side).',
+  description: 'Requires `quotes.manage`.',
+  security: SECURITY_CUSTOMER,
+  request: { params: quoteRoundInvitationIdParam },
+  responses: {
+    200: jsonContent(z.array(quoteClarificationMessageSchema), 'The thread.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/quote-rounds/invitations/{id}/clarifications',
+  operationId: 'askQuoteClarification',
+  tags: [TAG],
+  summary: 'Posts a manager’s clarification question to the invited contractor.',
+  description: 'Requires `quotes.manage`. Notifies the contractor by email.',
+  security: SECURITY_CUSTOMER,
+  request: {
+    params: quoteRoundInvitationIdParam,
+    body: { content: { 'application/json': { schema: createQuoteClarificationMessageSchema } } },
+  },
+  responses: {
+    201: jsonContent(quoteClarificationMessageSchema, 'Posted.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    422: commonErrors[422],
   },
 });
 
@@ -485,5 +635,42 @@ registry.registerPath({
   responses: {
     201: jsonContent(attachmentSchema, 'Registered.'),
     404: commonErrors[404],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/rfq/{token}/clarifications',
+  operationId: 'listRfqClarifications',
+  tags: [TAG],
+  summary: 'Public — a contractor views their own clarification thread via their secure link.',
+  description:
+    'Unauthenticated. Scoped entirely by the token — there is no id-based lookup path, so a ' +
+    'contractor can never see another contractor’s thread.',
+  security: SECURITY_PUBLIC,
+  request: { params: rfqTokenParam },
+  responses: {
+    200: jsonContent(z.array(quoteClarificationMessageSchema), 'The thread.'),
+    404: commonErrors[404],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/rfq/{token}/clarifications',
+  operationId: 'replyRfqClarification',
+  tags: [TAG],
+  summary: 'Public — a contractor replies in their clarification thread via their secure link.',
+  description: 'Unauthenticated, rate-limited per token. Notifies organisation staff.',
+  security: SECURITY_PUBLIC,
+  request: {
+    params: rfqTokenParam,
+    body: { content: { 'application/json': { schema: createQuoteClarificationMessageSchema } } },
+  },
+  responses: {
+    201: jsonContent(quoteClarificationMessageSchema, 'Posted.'),
+    404: commonErrors[404],
+    422: commonErrors[422],
+    429: commonErrors[429],
   },
 });

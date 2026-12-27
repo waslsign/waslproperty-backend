@@ -222,7 +222,8 @@ describe('dashboard', () => {
         ),
       ).toBe(true);
       // Every status enum value is present, at zero — not just the ones seen.
-      expect(res.body.requestsSnapshot.byStatus).toHaveLength(6);
+      // M4 added REJECTED, so this is 7 now, not 6.
+      expect(res.body.requestsSnapshot.byStatus).toHaveLength(7);
       expect(
         res.body.requestsSnapshot.byStatus.every((s: { count: number }) => s.count === 0),
       ).toBe(true);

@@ -7,6 +7,7 @@ import {
   assignMaintenanceRequestSchema,
   createMaintenanceRequestSchema,
   maintenanceRequestQuerySchema,
+  rejectMaintenanceRequestSchema,
   updateMaintenanceRequestSchema,
   updateStatusSchema,
 } from './maintenance.schemas.js';
@@ -50,6 +51,18 @@ export async function updateMaintenanceRequestStatus(req: Request, res: Response
     auth.userId,
     req.params.id as string,
     input.status,
+  );
+  res.json(request);
+}
+
+export async function rejectMaintenanceRequest(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const input = rejectMaintenanceRequestSchema.parse(req.body);
+  const request = await maintenanceService.reject(
+    auth.organisationId,
+    auth.userId,
+    req.params.id as string,
+    input.reason,
   );
   res.json(request);
 }

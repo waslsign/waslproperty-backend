@@ -87,15 +87,20 @@ function formatEstimatedExpenditure<T extends { estimatedExpenditure: Prisma.Dec
  * Explicit transition table rather than a generic workflow engine — the
  * only statuses that exist are the ones listed here, and every edge is
  * intentional. CANCELLED is reachable from every non-terminal state;
- * RESOLVED only moves forward to CLOSED.
+ * RESOLVED only moves forward to CLOSED. REJECTED (M4) is reachable from
+ * every pre-RESOLVED state — MaintenanceService.reject layers its own
+ * additional "no linked WorkOrder at or beyond READY" business guard on
+ * top of this table, since a job can still legitimately be mid-quoting
+ * (IN_PROGRESS) when a manager or committee decides not to proceed.
  */
 const VALID_TRANSITIONS: Record<MaintenanceRequestStatus, MaintenanceRequestStatus[]> = {
-  NEW: ['UNDER_REVIEW', 'CANCELLED'],
-  UNDER_REVIEW: ['IN_PROGRESS', 'CANCELLED'],
-  IN_PROGRESS: ['RESOLVED', 'CANCELLED'],
+  NEW: ['UNDER_REVIEW', 'CANCELLED', 'REJECTED'],
+  UNDER_REVIEW: ['IN_PROGRESS', 'CANCELLED', 'REJECTED'],
+  IN_PROGRESS: ['RESOLVED', 'CANCELLED', 'REJECTED'],
   RESOLVED: ['CLOSED'],
   CLOSED: [],
   CANCELLED: [],
+  REJECTED: [],
 };
 
 function formatStatusLabel(status: string): string {
@@ -560,6 +565,93 @@ export class MaintenanceService {
 
       return formatEstimatedExpenditure(updated);
     });
+  }
+
+  /** Shared by the manager-initiated reject() below and
+   * rejectViaCommitteeDecision (M4, called exclusively by
+   * CommitteeDecisionService once JOB_REJECTED resolves) — same guard,
+   * actorUserId null for the committee path mirrors every other
+   * *ViaCommitteeDecision method's own null-actor convention. */
+  private async rejectInternal(
+    organisationId: string,
+    actorUserId: string | null,
+    requestId: string,
+    reason: string,
+  ) {
+    const request = await this.prisma.maintenanceRequest.findFirst({
+      where: { id: requestId, organisationId },
+    });
+    if (!request) {
+      throw new NotFoundError('Maintenance request not found');
+    }
+
+    const allowed = VALID_TRANSITIONS[request.status];
+    if (!allowed.includes('REJECTED')) {
+      throw new ConflictError(
+        `Cannot reject a request that is ${formatStatusLabel(request.status)}`,
+      );
+    }
+
+    // M4 §9 — "do not allow rejection to silently cancel contractual
+    // obligations or financial records." Once a work order has reached
+    // READY (or beyond), real commitments/scheduling already exist for
+    // it — use the existing work order cancellation/variation path for
+    // that case instead of rejection quietly sweeping it away.
+    const committedWorkOrder = await this.prisma.workOrder.findFirst({
+      where: { maintenanceRequestId: requestId, status: { in: ['READY', 'SCHEDULED', 'IN_PROGRESS', 'COMPLETED'] } },
+      select: { id: true, publicReference: true, status: true },
+    });
+    if (committedWorkOrder) {
+      throw new ConflictError(
+        `This request has an issued work order already in progress (${committedWorkOrder.publicReference}) — use the existing work order cancellation/variation path instead`,
+      );
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.maintenanceRequest.update({
+        where: { id: requestId },
+        data: {
+          status: 'REJECTED',
+          rejectionReason: reason,
+          rejectedAt: new Date(),
+          rejectedByUserId: actorUserId,
+        },
+        include: requestInclude,
+      });
+
+      await recordActivity(tx, {
+        organisationId,
+        propertyId: request.propertyId,
+        spaceId: request.spaceId,
+        actorUserId,
+        eventType: 'MAINTENANCE_REQUEST_REJECTED',
+        entityType: 'MaintenanceRequest',
+        entityId: request.id,
+        title: `Maintenance request rejected: ${request.title}`,
+        description: reason,
+      });
+
+      if (request.reportedByUserId && request.reportedByUserId !== actorUserId) {
+        await notifyUser(tx, {
+          organisationId,
+          userId: request.reportedByUserId,
+          title: `Your request '${request.title}' was rejected`,
+          body: reason,
+          entityType: 'MaintenanceRequest',
+          entityId: request.id,
+        });
+      }
+
+      return formatEstimatedExpenditure(updated);
+    });
+  }
+
+  async reject(organisationId: string, actorUserId: string, requestId: string, reason: string) {
+    return this.rejectInternal(organisationId, actorUserId, requestId, reason);
+  }
+
+  async rejectViaCommitteeDecision(organisationId: string, requestId: string, reason: string) {
+    return this.rejectInternal(organisationId, null, requestId, reason);
   }
 
   async update(
