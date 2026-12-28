@@ -1,7 +1,10 @@
 import { z } from 'zod';
 import {
+  acknowledgeWorkOrderSchema,
   assignContractorSchema,
+  cancelWorkOrderSchema,
   createWorkOrderSchema,
+  issueWorkOrderSchema,
   updateCostSchema,
   updateStatusSchema as updateWorkOrderStatusSchema,
   workOrderQuerySchema,
@@ -17,6 +20,10 @@ import { commonErrors, jsonContent, paginatedSchema } from '../components/common
 import {
   commercialSummarySchema,
   contractorEligibilitySchema,
+  workOrderIssuanceDeliveryAttemptSchema,
+  workOrderIssuanceDeliveryResultSchema,
+  workOrderIssuanceDocumentSchema,
+  workOrderIssuancePreviewSchema,
   workOrderSchema,
   workOrderVariationSchema,
 } from '../components/entities.schemas.js';
@@ -123,7 +130,10 @@ registry.registerPath({
   operationId: 'updateWorkOrderStatus',
   tags: [TAG_WO],
   summary: 'Transitions a work order’s status.',
-  description: 'Requires `work_orders.manage`.',
+  description:
+    'Requires `work_orders.manage`. Never reaches ISSUED or CANCELLED — those go through the dedicated ' +
+    'issuance and cancellation actions. A contractor-assigned READY work order must be issued before ' +
+    'it can be scheduled.',
   security: SECURITY_CUSTOMER,
   request: {
     params: workOrderIdParam,
@@ -195,6 +205,170 @@ registry.registerPath({
     401: commonErrors[401],
     403: commonErrors[403],
     404: commonErrors[404],
+    422: commonErrors[422],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/work-orders/{id}/issuance/preview',
+  operationId: 'previewWorkOrderIssuance',
+  tags: [TAG_WO],
+  summary: 'Previews the formal issuance document and eligibility/budget checks without issuing.',
+  description:
+    'Requires `work_orders.issue`. Runs the same checklist issuance itself re-validates, read-only — ' +
+    'commits nothing (no commitment, no document, no status change).',
+  security: SECURITY_CUSTOMER,
+  request: { params: workOrderIdParam },
+  responses: {
+    200: jsonContent(workOrderIssuancePreviewSchema, 'Preview.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/work-orders/{id}/issuance',
+  operationId: 'issueWorkOrder',
+  tags: [TAG_WO],
+  summary: 'Formally issues a Ready work order: generates the issuance document, creates the ' +
+    'purchase commitment (or reconciles a pre-existing one) and delivers it to the contractor.',
+  description:
+    'Requires `work_orders.issue`, distinct from `work_orders.manage`. Atomic — re-validates every ' +
+    'mandatory authorisation fresh rather than trusting status === READY alone.',
+  security: SECURITY_CUSTOMER,
+  request: {
+    params: workOrderIdParam,
+    body: { content: { 'application/json': { schema: issueWorkOrderSchema } } },
+  },
+  responses: {
+    200: jsonContent(workOrderSchema, 'Issued.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+    422: commonErrors[422],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/work-orders/{id}/issuance/delivery-attempts',
+  operationId: 'listWorkOrderIssuanceDeliveryAttempts',
+  tags: [TAG_WO],
+  summary: 'Lists every delivery attempt (automatic send + manual resends) for a work order’s issuance documents.',
+  description: 'Requires `work_orders.issue`. Newest first; append-only, never mutated.',
+  security: SECURITY_CUSTOMER,
+  request: { params: workOrderIdParam },
+  responses: {
+    200: jsonContent(z.array(workOrderIssuanceDeliveryAttemptSchema), 'Delivery attempts.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/work-orders/{id}/issuance/resend',
+  operationId: 'resendWorkOrderIssuanceDocument',
+  tags: [TAG_WO],
+  summary: 'Resends the current issuance document to the contractor.',
+  description:
+    'Requires `work_orders.issue`. Only ever creates another delivery attempt — never a new document, ' +
+    'work order, or commitment.',
+  security: SECURITY_CUSTOMER,
+  request: { params: workOrderIdParam },
+  responses: {
+    200: jsonContent(workOrderIssuanceDeliveryResultSchema, 'Resent.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/work-orders/{id}/issuance/acknowledgement',
+  operationId: 'acknowledgeWorkOrder',
+  tags: [TAG_WO],
+  summary: 'Records the contractor’s acknowledgement of an issued work order (manager-entered fact).',
+  description:
+    'Requires `work_orders.issue`. Recorded once — a second recording is rejected (409), never overwritten. ' +
+    'Never inferred from delivery success.',
+  security: SECURITY_CUSTOMER,
+  request: {
+    params: workOrderIdParam,
+    body: { content: { 'application/json': { schema: acknowledgeWorkOrderSchema } } },
+  },
+  responses: {
+    200: jsonContent(workOrderSchema, 'Acknowledged.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+    422: commonErrors[422],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/work-orders/{id}/issuance/documents',
+  operationId: 'listWorkOrderIssuanceDocuments',
+  tags: [TAG_WO],
+  summary: 'Lists every formal issuance document version for a work order, newest first.',
+  description: 'Requires `work_orders.view`. Versions are immutable snapshots.',
+  security: SECURITY_CUSTOMER,
+  request: { params: workOrderIdParam },
+  responses: {
+    200: jsonContent(z.array(workOrderIssuanceDocumentSchema), 'Document versions.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/work-orders/{id}/issuance/documents/{documentId}/download',
+  operationId: 'downloadWorkOrderIssuanceDocument',
+  tags: [TAG_WO],
+  summary: 'Returns a short-lived presigned download URL for one issuance document version.',
+  description: 'Requires `work_orders.view`. The URL expires after 5 minutes.',
+  security: SECURITY_CUSTOMER,
+  request: { params: z.object({ id: z.string(), documentId: z.string() }) },
+  responses: {
+    200: jsonContent(z.object({ url: z.string().url() }), 'Download URL.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/work-orders/{id}/cancel',
+  operationId: 'cancelWorkOrder',
+  tags: [TAG_WO],
+  summary: 'Cancels a work order, optionally releasing part of its outstanding commitment.',
+  description:
+    'Requires `work_orders.manage`. A reason is mandatory. `releaseCommitmentAmount` is never ' +
+    'auto-computed — capped by the commitment’s own existing outstanding-balance guard.',
+  security: SECURITY_CUSTOMER,
+  request: {
+    params: workOrderIdParam,
+    body: { content: { 'application/json': { schema: cancelWorkOrderSchema } } },
+  },
+  responses: {
+    200: jsonContent(workOrderSchema, 'Cancelled.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
     422: commonErrors[422],
   },
 });

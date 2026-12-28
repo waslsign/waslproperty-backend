@@ -1,5 +1,12 @@
 import request from 'supertest';
-import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// M6 issuance writes the formal document to S3 — never from a test run.
+vi.mock('../../src/lib/s3.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/lib/s3.js')>();
+  return { ...actual, putObjectBytes: vi.fn().mockResolvedValue(undefined) };
+});
+
 import { createApp } from '../../src/app.js';
 import { resetDb, testPrisma } from '../helpers/db.js';
 import { authHeader, registerTestUser, residentAccessToken } from '../helpers/auth.js';
@@ -1069,10 +1076,18 @@ describe('contractor compliance & work eligibility', () => {
         .patch(`/api/v1/work-orders/${workOrderId}/status`)
         .set(authHeader(accessToken))
         .send({ status: 'READY' });
-      await request(app)
+      // M6 — a contractor-assigned work order must be formally issued before
+      // it can be scheduled.
+      const issueRes = await request(app)
+        .post(`/api/v1/work-orders/${workOrderId}/issuance`)
+        .set(authHeader(accessToken))
+        .send({});
+      expect(issueRes.status).toBe(200);
+      const scheduleRes = await request(app)
         .patch(`/api/v1/work-orders/${workOrderId}/status`)
         .set(authHeader(accessToken))
         .send({ status: 'SCHEDULED', scheduledAt: new Date(Date.now() + 86400000).toISOString() });
+      expect(scheduleRes.status).toBe(200);
 
       // The contractor's compliance now lapses (rejection) after assignment.
       await request(app)
@@ -1084,6 +1099,41 @@ describe('contractor compliance & work eligibility', () => {
       const item = result.items.find((i) => i.type === 'WORK_ORDER_CONTRACTOR_NO_LONGER_ELIGIBLE');
       expect(item).toBeTruthy();
       expect(item?.propertyId).toBeTruthy();
+    });
+
+    it('surfaces an issued (not yet scheduled) work order whose assigned contractor is no longer eligible', async () => {
+      const { accessToken, organisationId } = await registerTestUser(app);
+      await createRequirement(accessToken);
+      const { workOrderId } = await setupWorkOrder(accessToken);
+      const contractorId = await createContractor(accessToken);
+      const credentialId = await addCredential(accessToken, contractorId, {
+        expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(),
+      });
+      await request(app)
+        .post(`/api/v1/contractors/${contractorId}/credentials/${credentialId}/verify`)
+        .set(authHeader(accessToken))
+        .send({});
+      await request(app)
+        .patch(`/api/v1/work-orders/${workOrderId}/contractor`)
+        .set(authHeader(accessToken))
+        .send({ contractorId });
+      await request(app)
+        .patch(`/api/v1/work-orders/${workOrderId}/status`)
+        .set(authHeader(accessToken))
+        .send({ status: 'READY' });
+      const issueRes = await request(app)
+        .post(`/api/v1/work-orders/${workOrderId}/issuance`)
+        .set(authHeader(accessToken))
+        .send({});
+      expect(issueRes.body.status).toBe('ISSUED');
+
+      await request(app)
+        .post(`/api/v1/contractors/${contractorId}/credentials/${credentialId}/reject`)
+        .set(authHeader(accessToken))
+        .send({ notes: 'Revoked' });
+
+      const result = await getAttentionItems(testPrisma, organisationId, new Date());
+      expect(result.items.some((i) => i.type === 'WORK_ORDER_CONTRACTOR_NO_LONGER_ELIGIBLE')).toBe(true);
     });
   });
 });

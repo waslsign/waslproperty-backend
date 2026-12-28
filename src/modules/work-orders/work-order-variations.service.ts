@@ -15,6 +15,7 @@ import {
   type ApprovalRequirement,
 } from '../approval-policy/approval-policy.service.js';
 import { BudgetAvailabilityService } from '../financials/budget-availability.service.js';
+import { PurchaseCommitmentService } from '../financials/purchase-commitment.service.js';
 import {
   canReleaseWorkOrder,
   deriveWorkflowResult,
@@ -80,10 +81,12 @@ const ATTACHMENT_EXTENSION: Record<string, string> = {
 export class WorkOrderVariationsService {
   private readonly approvalPolicy: ApprovalPolicyService;
   private readonly budgetAvailability: BudgetAvailabilityService;
+  private readonly purchaseCommitments: PurchaseCommitmentService;
 
   constructor(private readonly prisma: PrismaClient) {
     this.approvalPolicy = new ApprovalPolicyService(prisma);
     this.budgetAvailability = new BudgetAvailabilityService(prisma);
+    this.purchaseCommitments = new PurchaseCommitmentService(prisma);
   }
 
   private async getOwnedWorkOrder(organisationId: string, workOrderId: string) {
@@ -465,7 +468,7 @@ export class WorkOrderVariationsService {
     }
 
     if (workflowMode === 'NONE') {
-      return this.prisma.$transaction(async (tx) => {
+      const authorised = await this.prisma.$transaction(async (tx) => {
         const updated = await tx.workOrderVariation.update({
           where: { id: variationId },
           data: {
@@ -479,6 +482,8 @@ export class WorkOrderVariationsService {
         await this.recordApprovedAndAuthorised(tx, organisationId, actorUserId, workOrder, updated);
         return updated;
       });
+      await this.refreshIssuanceDocumentAfterAuthorisation(organisationId, actorUserId, authorised.workOrderId);
+      return authorised;
     }
 
     if (workflowMode !== 'APPROVAL_ONLY' && workflowMode !== 'APPROVAL_THEN_SIGNATURE') {
@@ -515,15 +520,17 @@ export class WorkOrderVariationsService {
     const result = deriveWorkflowResult(workflowMode, 'APPROVED', approved.signatureStatus);
     if (canReleaseWorkOrder(result)) {
       // APPROVAL_ONLY — the approval gate was the only one required.
-      return this.prisma.$transaction(async (tx) => {
-        const finalised = await tx.workOrderVariation.update({
+      const finalised = await this.prisma.$transaction(async (tx) => {
+        const updated = await tx.workOrderVariation.update({
           where: { id: variationId },
           data: { status: 'APPROVED' },
           include: variationInclude,
         });
-        await this.recordAuthorised(tx, organisationId, workOrder, finalised, actorUserId);
-        return finalised;
+        await this.recordAuthorised(tx, organisationId, workOrder, updated, actorUserId);
+        return updated;
       });
+      await this.refreshIssuanceDocumentAfterAuthorisation(organisationId, actorUserId, finalised.workOrderId);
+      return finalised;
     }
 
     // APPROVAL_THEN_SIGNATURE — signature only ever starts here, once
@@ -596,15 +603,17 @@ export class WorkOrderVariationsService {
 
     const result = deriveWorkflowResult(workflowMode, 'APPROVED', approved.signatureStatus);
     if (canReleaseWorkOrder(result)) {
-      return this.prisma.$transaction(async (tx) => {
-        const finalised = await tx.workOrderVariation.update({
+      const finalised = await this.prisma.$transaction(async (tx) => {
+        const updated = await tx.workOrderVariation.update({
           where: { id: variationId },
           data: { status: 'APPROVED' },
           include: variationInclude,
         });
-        await this.recordAuthorised(tx, organisationId, workOrder, finalised, null);
-        return finalised;
+        await this.recordAuthorised(tx, organisationId, workOrder, updated, null);
+        return updated;
       });
+      await this.refreshIssuanceDocumentAfterAuthorisation(organisationId, null, finalised.workOrderId);
+      return finalised;
     }
 
     const workOrderWithContext = await this.getOwnedWorkOrderWithContext(
@@ -762,6 +771,30 @@ export class WorkOrderVariationsService {
     });
   }
 
+  /**
+   * M6 (design doc §6.3/§11) — post-commit follow-up to every path that
+   * authorises a variation: if the work order has already been formally
+   * issued, generate the next issuance document version showing the
+   * revised authorised total. Deliberately outside the authorising
+   * transaction (S3 is not transactional) and never throws — the variation
+   * and its commitment adjustment are already committed; a generation
+   * failure is logged and the previous version simply stays current.
+   * WorkOrdersService is imported lazily because it already depends on
+   * this service (circular at module-evaluation time otherwise).
+   */
+  private async refreshIssuanceDocumentAfterAuthorisation(
+    organisationId: string,
+    actorUserId: string | null,
+    workOrderId: string,
+  ) {
+    try {
+      const { WorkOrdersService } = await import('./work-orders.service.js');
+      await new WorkOrdersService(this.prisma).regenerateIssuanceDocument(organisationId, actorUserId, workOrderId);
+    } catch (err) {
+      logger.error({ err, workOrderId }, 'Failed to regenerate the work order issuance document after a variation was authorised');
+    }
+  }
+
   /** Shared finalisation for the two "gate just passed, nothing else
    * required" cases (NONE, and — via recordAuthorised below —
    * APPROVAL_ONLY once approved). Records both the gate-level event and
@@ -771,7 +804,7 @@ export class WorkOrderVariationsService {
     tx: Prisma.TransactionClient,
     organisationId: string,
     actorUserId: string | null,
-    workOrder: { propertyId: string; spaceId: string | null; title: string; id: string },
+    workOrder: { propertyId: string; spaceId: string | null; title: string; id: string; status: string },
     variation: VariationWithInclude,
   ) {
     await recordActivity(tx, {
@@ -791,7 +824,7 @@ export class WorkOrderVariationsService {
   private async recordAuthorised(
     tx: Prisma.TransactionClient,
     organisationId: string,
-    workOrder: { propertyId: string; spaceId: string | null; title: string; id: string },
+    workOrder: { propertyId: string; spaceId: string | null; title: string; id: string; status: string },
     variation: VariationWithInclude,
     actorUserId: string | null = null,
   ) {
@@ -817,6 +850,32 @@ export class WorkOrderVariationsService {
       },
       actorUserId ? { excludeUserId: actorUserId } : {},
     );
+
+    // M6 (design doc §11) — once a work order has been formally issued,
+    // its PurchaseCommitment is the live financial record; an approved
+    // variation must adjust it immediately rather than only being picked
+    // up the next time something recomputes getCommercialSummary(). Pre-
+    // issuance, no commitment exists yet at all — issueWorkOrder's own
+    // getCommercialSummary().authorisedTotal call already folds this
+    // variation into the commitment it creates at that point, so there is
+    // nothing to do here in that case. See
+    // PurchaseCommitmentService.applyAuthorisedAdjustmentWithinTransaction's
+    // own doc comment for why this bypasses the interactive over-budget
+    // gate a manually-initiated adjustment goes through.
+    if (['ISSUED', 'SCHEDULED', 'IN_PROGRESS', 'COMPLETED'].includes(workOrder.status)) {
+      const commitment = await tx.purchaseCommitment.findUnique({ where: { workOrderId: workOrder.id } });
+      if (commitment) {
+        await this.purchaseCommitments.applyAuthorisedAdjustmentWithinTransaction(
+          tx,
+          organisationId,
+          commitment.id,
+          new Prisma.Decimal(variation.amountDelta),
+          `Work order variation approved: ${variation.publicReference}`,
+          actorUserId,
+          variation.id,
+        );
+      }
+    }
   }
 
   private async startSignatureWorkflow(
@@ -1060,6 +1119,10 @@ export class WorkOrderVariationsService {
       // decided yet (see the ActivityEvent doc comment's "avoid noisy
       // events" guidance).
     });
+
+    if (nowCompleting) {
+      await this.refreshIssuanceDocumentAfterAuthorisation(variation.organisationId, null, variation.workOrderId);
+    }
 
     return { handled: true as const };
   }

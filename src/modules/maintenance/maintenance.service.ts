@@ -598,7 +598,7 @@ export class MaintenanceService {
     // it — use the existing work order cancellation/variation path for
     // that case instead of rejection quietly sweeping it away.
     const committedWorkOrder = await this.prisma.workOrder.findFirst({
-      where: { maintenanceRequestId: requestId, status: { in: ['READY', 'SCHEDULED', 'IN_PROGRESS', 'COMPLETED'] } },
+      where: { maintenanceRequestId: requestId, status: { in: ['READY', 'ISSUED', 'SCHEDULED', 'IN_PROGRESS', 'COMPLETED'] } },
       select: { id: true, publicReference: true, status: true },
     });
     if (committedWorkOrder) {

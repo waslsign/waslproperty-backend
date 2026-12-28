@@ -35,6 +35,15 @@ export const CAPABILITIES = [
   'maintenance.manage',
   'work_orders.view',
   'work_orders.manage',
+  /** M6 — formal issuance (WorkOrdersService.issueWorkOrder) and
+   * cancellation of an issued work order. Separate from work_orders.manage
+   * for the same reason quotes.approve is separate from quotes.manage: an
+   * irreversible, financially-consequential action (issuance creates a
+   * PurchaseCommitment; see the M6 architecture design doc §4/§14) gets
+   * its own narrower capability rather than riding along with ordinary
+   * work-order editing. Not granted to FACILITY_MANAGER by default — same
+   * PROPERTY_MANAGER-only default quotes.approve already uses. */
+  'work_orders.issue',
   'contractors.view',
   'contractors.manage',
   /** Credentials/licences/insurance a contractor holds, and the
@@ -170,7 +179,7 @@ export const CAPABILITY_GROUPS: Array<{ label: string; capabilities: Capability[
   },
   { label: 'People', capabilities: ['people.view', 'people.manage'] },
   { label: 'Maintenance', capabilities: ['maintenance.view', 'maintenance.manage'] },
-  { label: 'Work Orders', capabilities: ['work_orders.view', 'work_orders.manage'] },
+  { label: 'Work Orders', capabilities: ['work_orders.view', 'work_orders.manage', 'work_orders.issue'] },
   {
     label: 'Contractors & Quotes',
     capabilities: [
@@ -231,6 +240,7 @@ export const DEFAULT_ROLE_CAPABILITIES: Record<PropertyRole, Capability[]> = {
     'maintenance.manage',
     'work_orders.view',
     'work_orders.manage',
+    'work_orders.issue',
     'contractors.view',
     'contractors.manage',
     'contractor_compliance.view',

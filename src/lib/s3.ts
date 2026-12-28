@@ -55,3 +55,20 @@ export async function getObjectBytes(key: string): Promise<Buffer> {
   }
   return Buffer.concat(chunks);
 }
+
+/** Uploads bytes the backend itself generated (e.g. the M6 formal work
+ * order issuance PDF) directly to S3, server-side — unlike presignPut
+ * (which exists so the frontend uploads a file it already holds without
+ * the backend ever seeing the bytes), there is no frontend-held file
+ * here: the backend is the one producing the document, so there is
+ * nothing for a presigned URL to buy. Use getObjectBytes/presignGet to
+ * read it back. */
+export async function putObjectBytes(key: string, bytes: Buffer, contentType: string): Promise<void> {
+  const command = new PutObjectCommand({
+    Bucket: env.S3_BUCKET_NAME,
+    Key: key,
+    Body: bytes,
+    ContentType: contentType,
+  });
+  await getClient().send(command);
+}

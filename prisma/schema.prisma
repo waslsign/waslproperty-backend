@@ -146,6 +146,9 @@ model Organisation {
   committeeSubmissionPacks         CommitteeSubmissionPack[]
   committeeApprovalRequests        CommitteeApprovalRequest[]
   committeeApprovalTokens          CommitteeApprovalToken[]
+  /// M6 — Formal Work Order Issuance and Financial Commitments.
+  workOrderIssuanceDocuments       WorkOrderIssuanceDocument[]
+  workOrderIssuanceDeliveryAttempts WorkOrderIssuanceDeliveryAttempt[]
 
   @@map("organisations")
 }
@@ -275,6 +278,12 @@ model User {
   createdCommitteeApprovalRequests      CommitteeApprovalRequest[]        @relation("CommitteeApprovalRequestCreatedBy")
   createdCommitteeApprovalTokens        CommitteeApprovalToken[]          @relation("CommitteeApprovalTokenCreatedBy")
   committeeApprovalComments             CommitteeApprovalComment[]
+  /// M6 — Formal Work Order Issuance and Financial Commitments.
+  issuedWorkOrders                      WorkOrder[]                       @relation("WorkOrderIssuedBy")
+  acknowledgedWorkOrders                WorkOrder[]                       @relation("WorkOrderAcknowledgedBy")
+  cancelledWorkOrders                   WorkOrder[]                       @relation("WorkOrderCancelledBy")
+  generatedWorkOrderIssuanceDocuments    WorkOrderIssuanceDocument[]
+  performedWorkOrderIssuanceDeliveryAttempts WorkOrderIssuanceDeliveryAttempt[]
 
   @@map("users")
 }
@@ -818,6 +827,14 @@ model FinancialConfiguration {
   /// financials.approve and supplies a mandatory override reason. See
   /// PurchaseCommitmentService.createCommitment.
   budgetControlMode BudgetControlMode @default(RESTRICT)
+
+  /// M6 — organisation/property-level default text for a formal work
+  /// order document's "Conditions" section (e.g. "written approval is
+  /// required before any additional expenditure or variation"). Never a
+  /// hardcoded universal clause — blank unless explicitly set here, and
+  /// overridable per issuance (WorkOrdersService.issueWorkOrder's own
+  /// input). Printed verbatim, never interpreted.
+  defaultWorkOrderConditions String?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -3809,6 +3826,10 @@ enum ActivityEventType {
   QUOTE_COMPARISON_SUMMARY_EDITED
   QUOTE_COMPARISON_SUMMARY_REVIEWED
   QUOTE_COMPARISON_SUMMARY_FINALISED
+  /// M6 — Formal Work Order Issuance and Financial Commitments.
+  WORK_ORDER_ISSUED
+  WORK_ORDER_CANCELLED
+  WORK_ORDER_ACKNOWLEDGED
 }
 
 // --- Resident invitations (Slice 2 / M6.5) ---
@@ -4064,6 +4085,41 @@ model WorkOrder {
   /// round can be queried without joining through the quote.
   quoteRoundId    String?
 
+  /// M6 — Formal Work Order Issuance and Financial Commitments. Set only
+  /// once this work order's status first becomes ISSUED (never earlier,
+  /// never retroactively). From that moment on, QuotesService.reviseQuote
+  /// refuses to revise selectedQuote any further (see that method's own
+  /// "freeze rule" doc comment) — so selectedQuoteId is guaranteed to stay
+  /// exactly the quote that was actually issued, with no separate
+  /// "issuedQuoteId" column needed to pin it down independently.
+  issuedAt              DateTime?
+  issuedByUserId        String?
+  /// The most recent WorkOrderIssuanceDocument.version for this work
+  /// order — bumped by issueWorkOrder (version 1) and again whenever a
+  /// post-issuance variation regenerates the document (see
+  /// WorkOrderIssuanceDocument's own doc comment).
+  issuedDocumentVersion Int?
+  /// A manager-recorded fact ("verbal — phone call", "email reply",
+  /// "signed in person") — no contractor portal exists for a genuine
+  /// two-way digital acknowledgement today (see the M6 architecture
+  /// design doc §3.4). Never inferred from delivery success: delivery and
+  /// acknowledgement are deliberately distinct concepts.
+  acknowledgedAt        DateTime?
+  acknowledgedMethod    String?
+  acknowledgedByUserId  String?
+  /// Mandatory whenever status becomes CANCELLED (enforced at the service
+  /// layer, not the schema, since every other status transition has no
+  /// reason field at all — see WorkOrdersService.cancelWorkOrder).
+  cancellationReason String?
+  cancelledAt        DateTime?
+  cancelledByUserId  String?
+  /// Free text, filled in by the issuing manager at issuance time (no
+  /// existing field this could be pre-filled from) — printed on the
+  /// formal work order document, never shown to anyone but the
+  /// contractor and organisation staff.
+  siteContactName        String?
+  siteAccessInstructions String?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -4075,12 +4131,18 @@ model WorkOrder {
   createdBy          User                @relation("WorkOrderCreatedBy", fields: [createdByUserId], references: [id])
   selectedQuote      ContractorQuote?    @relation("WorkOrderSelectedQuote", fields: [selectedQuoteId], references: [id])
   quoteRound         QuoteRound?         @relation(fields: [quoteRoundId], references: [id])
+  issuedByUser       User?               @relation("WorkOrderIssuedBy", fields: [issuedByUserId], references: [id])
+  acknowledgedByUser User?               @relation("WorkOrderAcknowledgedBy", fields: [acknowledgedByUserId], references: [id])
+  cancelledByUser    User?               @relation("WorkOrderCancelledBy", fields: [cancelledByUserId], references: [id])
 
   quotes             ContractorQuote[]
   variations         WorkOrderVariation[]
   /// M2 (maintenance-financial integration) — at most one; see
   /// PurchaseCommitment.workOrderId's own uniqueness.
   purchaseCommitment PurchaseCommitment?
+  /// M6 — every formal issuance document ever generated for this work
+  /// order, oldest first by version.
+  issuanceDocuments  WorkOrderIssuanceDocument[]
 
   @@index([organisationId])
   @@index([propertyId])
@@ -4094,10 +4156,89 @@ model WorkOrder {
 enum WorkOrderStatus {
   DRAFT
   READY
+  /// M6 — formally issued to the contractor; see the M6 architecture
+  /// design doc §3 for why this is distinct from READY (approval
+  /// complete) rather than reusing it.
+  ISSUED
   SCHEDULED
   IN_PROGRESS
   COMPLETED
   CANCELLED
+}
+
+// --- M6: Formal Work Order Issuance and Financial Commitments ---
+// See docs/architecture/maintenance-m6-architecture-design.md for the full
+// design rationale.
+
+/// A versioned, immutable snapshot of a work order's formal issuance
+/// document — mirrors CommitteeSubmissionPack's own versioning pattern
+/// (frozen snapshot + incrementing version, never mutated once created).
+/// Version 1 is created by WorkOrdersService.issueWorkOrder; a later
+/// version is created only when an approved post-issuance variation
+/// changes the authorised total (see WorkOrderVariationsService's
+/// finalizeIfComplete) — never by editing an existing row.
+model WorkOrderIssuanceDocument {
+  id                String   @id @default(cuid())
+  organisationId    String
+  workOrderId       String
+  version           Int
+  storageKey        String
+  /// Frozen content (quote terms, scope, amount, GST, contractor,
+  /// property, site/conditions, attachment ids) at generation time — never
+  /// re-read live from the quote/work order after this row is created.
+  snapshot          Json
+  generatedAt       DateTime @default(now())
+  generatedByUserId String
+
+  organisation     Organisation                       @relation(fields: [organisationId], references: [id])
+  workOrder        WorkOrder                           @relation(fields: [workOrderId], references: [id])
+  generatedByUser  User                                @relation(fields: [generatedByUserId], references: [id])
+  deliveryAttempts WorkOrderIssuanceDeliveryAttempt[]
+
+  @@unique([workOrderId, version])
+  @@index([organisationId])
+  @@map("work_order_issuance_documents")
+}
+
+enum DeliveryAttemptStatus {
+  /// Accepted by the outbound mail provider — "sent", never proof of
+  /// delivery to the recipient's mailbox.
+  SENT
+  FAILED
+  /// Not attempted: the environment's outbound-email kill switch
+  /// (EMAIL_SEND_DISABLED, or NODE_ENV=test) suppressed the send.
+  SUPPRESSED
+}
+
+/// Append-only — one row per delivery attempt (the automatic send at
+/// issuance time, or a later manual resend). Never mutated, consistent
+/// with this codebase's existing event-log convention (PurchaseCommitmentEvent,
+/// ActivityEvent) rather than a single mutable "delivery status" field
+/// that would lose history on overwrite. A resend creates exactly one new
+/// row here — it never regenerates the document or touches the
+/// commitment (see this model's own section of the M6 design doc §7).
+model WorkOrderIssuanceDeliveryAttempt {
+  id                          String                @id @default(cuid())
+  organisationId              String
+  workOrderIssuanceDocumentId String
+  recipientContractorId       String
+  /// Snapshotted, not a live join — the contractor's email on file may
+  /// differ from this by the time the row is read back later.
+  recipientEmail              String
+  attemptedAt                 DateTime              @default(now())
+  status                      DeliveryAttemptStatus
+  failureReason                String?
+  /// Null for the automatic send at issuance time; set for a manual resend.
+  performedByUserId            String?
+
+  organisation        Organisation              @relation(fields: [organisationId], references: [id])
+  issuanceDocument     WorkOrderIssuanceDocument @relation(fields: [workOrderIssuanceDocumentId], references: [id])
+  recipientContractor  Contractor                @relation(fields: [recipientContractorId], references: [id])
+  performedByUser       User?                     @relation(fields: [performedByUserId], references: [id])
+
+  @@index([organisationId])
+  @@index([workOrderIssuanceDocumentId])
+  @@map("work_order_issuance_delivery_attempts")
 }
 
 // --- Contractors (M8) ---
@@ -4143,6 +4284,9 @@ model Contractor {
   quotes                ContractorQuote[]
   credentials           ContractorCredential[]
   quoteRoundInvitations QuoteRoundInvitation[]
+  /// M6 — every delivery attempt of a formal work order issuance document
+  /// addressed to this contractor.
+  workOrderIssuanceDeliveryAttempts WorkOrderIssuanceDeliveryAttempt[]
 
   @@unique([organisationId, email])
   @@index([organisationId])

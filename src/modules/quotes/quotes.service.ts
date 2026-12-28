@@ -24,6 +24,8 @@ import type {
 } from './quotes.schemas.js';
 
 const REVISABLE_STATUSES = ['SUBMITTED', 'UNDER_REVIEW', 'APPROVED', 'REJECTED'] as const;
+/** Work order statuses at/after formal issuance — see assertGoverningQuoteNotIssued. */
+const ISSUED_WORK_ORDER_STATUSES: string[] = ['ISSUED', 'SCHEDULED', 'IN_PROGRESS', 'COMPLETED'];
 
 const quoteInclude = {
   contractor: { select: { id: true, name: true, companyName: true, email: true } },
@@ -33,6 +35,10 @@ const quoteInclude = {
       title: true,
       organisationId: true,
       maintenanceRequestId: true,
+      // M6 (design doc §3.3 "freeze rule") — reviseQuote needs this to
+      // refuse revising the governing quote of a work order that has
+      // already been formally issued; see reviseQuote's own doc comment.
+      status: true,
       property: { select: { id: true, name: true } },
       space: { select: { id: true, name: true } },
     },
@@ -247,6 +253,29 @@ export class QuotesService {
     return quote;
   }
 
+  /**
+   * M6 (design doc §3.3) "freeze rule" — workOrderId is only ever set on
+   * the one quote that actually governs a work order's commercial terms
+   * (Direct Work: the quote recorded directly against it; RFQ: only the
+   * quote that was actually awarded — see ContractorQuote.workOrderId's
+   * own doc comment). Once that work order has been formally issued, its
+   * commercial terms and approval basis are frozen as of the issued
+   * document snapshot — further change must go through
+   * WorkOrderVariationsService instead, which adjusts the
+   * PurchaseCommitment and regenerates the issuance document, rather than
+   * silently rewriting (revise), re-opening (workflow change) or
+   * withdrawing the terms a contractor was already issued.
+   */
+  private assertGoverningQuoteNotIssued(
+    quote: { workOrderId: string | null; workOrder: { status: string } | null },
+  ) {
+    if (quote.workOrderId && quote.workOrder && ISSUED_WORK_ORDER_STATUSES.includes(quote.workOrder.status)) {
+      throw new ConflictError(
+        'This quote governs a work order that has already been issued — use a work order variation to change the authorised terms instead of changing the quote.',
+      );
+    }
+  }
+
   async create(organisationId: string, input: CreateQuoteInput) {
     const workOrder = await this.prisma.workOrder.findFirst({
       where: { id: input.workOrderId, organisationId },
@@ -445,6 +474,7 @@ export class QuotesService {
     if (quote.status !== 'SUBMITTED') {
       throw new ConflictError(`Cannot withdraw a quote in ${quote.status} status`);
     }
+    this.assertGoverningQuoteNotIssued(quote);
     const ctx = quoteContext(quote);
 
     return this.prisma.$transaction(async (tx) => {
@@ -497,6 +527,7 @@ export class QuotesService {
         `Cannot change the workflow for a quote already ${quote.status.toLowerCase()}`,
       );
     }
+    this.assertGoverningQuoteNotIssued(quote);
     quote = await this.ensureApprovalPolicyResolved(quote);
     assertAwarded(quote);
     // A manager may add MORE control than the organisation's policy
@@ -981,6 +1012,7 @@ export class QuotesService {
         `Cannot revise a quote in ${quote.status} status — a quote still awaiting its first response uses the plain submit action instead`,
       );
     }
+    this.assertGoverningQuoteNotIssued(quote);
 
     const ctx = quoteContext(quote);
     const maintenanceRequestId = quote.workOrder?.maintenanceRequestId ?? null;

@@ -651,7 +651,7 @@ const getPropertyOperationalSummary: AiToolDefinition<
           where: {
             organisationId,
             propertyId: property.id,
-            status: { in: ['READY', 'SCHEDULED', 'IN_PROGRESS'] },
+            status: { in: ['READY', 'ISSUED', 'SCHEDULED', 'IN_PROGRESS'] },
           },
         }),
         prisma.quoteRound.count({

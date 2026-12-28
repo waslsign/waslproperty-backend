@@ -3,8 +3,11 @@ import { UnauthorizedError } from '../../errors/AppError.js';
 import { getPrismaClient } from '../../lib/prisma.js';
 import { WorkOrdersService } from './work-orders.service.js';
 import {
+  acknowledgeWorkOrderSchema,
   assignContractorSchema,
+  cancelWorkOrderSchema,
   createWorkOrderSchema,
+  issueWorkOrderSchema,
   updateCostSchema,
   updateStatusSchema,
   workOrderQuerySchema,
@@ -88,5 +91,60 @@ export async function updateWorkOrderCost(req: Request, res: Response) {
     req.params.id as string,
     input,
   );
+  res.json(workOrder);
+}
+
+export async function previewWorkOrderIssuance(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const result = await workOrdersService.previewIssuance(auth.organisationId, auth, req.params.id as string);
+  res.json(result);
+}
+
+export async function issueWorkOrder(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const input = issueWorkOrderSchema.parse(req.body);
+  const workOrder = await workOrdersService.issueWorkOrder(auth.organisationId, auth, req.params.id as string, input);
+  res.json(workOrder);
+}
+
+export async function listWorkOrderIssuanceDeliveryAttempts(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const attempts = await workOrdersService.listIssuanceDeliveryAttempts(auth.organisationId, req.params.id as string);
+  res.json(attempts);
+}
+
+export async function resendWorkOrderIssuanceDocument(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const result = await workOrdersService.resendIssuanceDocument(auth.organisationId, auth.userId, req.params.id as string);
+  res.json(result);
+}
+
+export async function cancelWorkOrder(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const input = cancelWorkOrderSchema.parse(req.body);
+  const workOrder = await workOrdersService.cancelWorkOrder(auth.organisationId, auth, req.params.id as string, input);
+  res.json(workOrder);
+}
+
+export async function listWorkOrderIssuanceDocuments(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const documents = await workOrdersService.listIssuanceDocuments(auth.organisationId, req.params.id as string);
+  res.json(documents);
+}
+
+export async function downloadWorkOrderIssuanceDocument(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const result = await workOrdersService.getIssuanceDocumentDownloadUrl(
+    auth.organisationId,
+    req.params.id as string,
+    req.params.documentId as string,
+  );
+  res.json(result);
+}
+
+export async function acknowledgeWorkOrder(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const input = acknowledgeWorkOrderSchema.parse(req.body);
+  const workOrder = await workOrdersService.recordAcknowledgement(auth.organisationId, auth, req.params.id as string, input);
   res.json(workOrder);
 }

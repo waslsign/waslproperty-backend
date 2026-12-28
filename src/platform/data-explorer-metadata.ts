@@ -337,7 +337,7 @@ export const DATA_EXPLORER_MODELS: Record<string, DataExplorerModelMeta> = {
       f('title', 'string', true),
       f('description', 'text', true),
       f('status', 'enum', true, {
-        enumValues: ['DRAFT', 'READY', 'SCHEDULED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'],
+        enumValues: ['DRAFT', 'READY', 'ISSUED', 'SCHEDULED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'],
       }),
       f('priority', 'enum', true, { enumValues: ['LOW', 'MEDIUM', 'HIGH', 'URGENT'] }),
       f('scheduledAt', 'datetime', true),

@@ -1,8 +1,12 @@
 import { Prisma, type PrismaClient, type WorkOrderStatus } from '@prisma/client';
 import { recordActivity } from '../activity/activity.js';
-import { ConflictError, ForbiddenError, NotFoundError } from '../../errors/AppError.js';
+import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '../../errors/AppError.js';
 import type { PaginatedResult } from '../../lib/pagination.js';
 import { withPublicReference } from '../../lib/public-reference.js';
+import { putObjectBytes, presignGet } from '../../lib/s3.js';
+import { generateWorkOrderIssuanceDocument, type WorkOrderIssuanceDocumentInput } from '../../lib/workOrderIssuanceDocument.js';
+import { emailService, isEmailSendSuppressed } from '../../lib/email.js';
+import { logger } from '../../lib/logger.js';
 import { ContractorsService } from '../contractors/contractors.service.js';
 import { ContractorEligibilityService } from '../contractors/compliance/eligibility.service.js';
 import { AuthorizationService } from '../authorization/authorization.service.js';
@@ -11,9 +15,14 @@ import { notifyUser } from '../notifications/notifications.js';
 import { canReleaseWorkOrder, deriveWorkflowResult } from '../quotes/workflow-result.js';
 import { ApprovalPolicyService } from '../approval-policy/approval-policy.service.js';
 import { BudgetAvailabilityService } from '../financials/budget-availability.service.js';
+import { PurchaseCommitmentService } from '../financials/purchase-commitment.service.js';
+import { WorkOrderVariationsService } from './work-order-variations.service.js';
 import type {
+  AcknowledgeWorkOrderInput,
   AssignContractorInput,
+  CancelWorkOrderInput,
   CreateWorkOrderInput,
+  IssueWorkOrderInput,
   UpdateCostInput,
   UpdateWorkOrderStatusInput,
   WorkOrderQuery,
@@ -40,7 +49,7 @@ const workOrderInclude = {
       estimatedExpenditure: true,
     },
   },
-  contractor: { select: { id: true, name: true, companyName: true, status: true } },
+  contractor: { select: { id: true, name: true, companyName: true, status: true, email: true } },
   createdBy: { select: { id: true, firstName: true, lastName: true } },
   quotes: {
     orderBy: { createdAt: 'desc' },
@@ -56,9 +65,27 @@ const workOrderInclude = {
 } satisfies Prisma.WorkOrderInclude;
 
 /** Same shape as MaintenanceService's transition table — see that file's comment. */
+/**
+ * M6 — ISSUED sits between READY (approval complete, ready for formal
+ * issuance) and SCHEDULED (work execution) — see the M6 architecture
+ * design doc §3 for why issuance is its own status rather than reusing
+ * READY. READY->SCHEDULED is still listed directly, alongside
+ * READY->ISSUED: a work order with no contractor assigned at all (a
+ * genuinely free/in-house job — see this table's pre-M6 shape, unchanged
+ * for that case) has no one to formally issue anything to, so it keeps
+ * moving straight to SCHEDULED exactly as before M6. A work order that
+ * DOES have a contractor must go through issuance first — see
+ * updateStatus's own additional guard just below this table, which is
+ * what actually enforces that distinction (this table alone can't,
+ * since it has no access to the work order's own data). The READY->ISSUED
+ * edge itself is reachable ONLY through issueWorkOrder's own dedicated
+ * authorisation/commitment path, never through this table/the plain
+ * status endpoint — see updateStatus's ISSUED guard below.
+ */
 const VALID_TRANSITIONS: Record<WorkOrderStatus, WorkOrderStatus[]> = {
   DRAFT: ['READY', 'CANCELLED'],
-  READY: ['SCHEDULED', 'CANCELLED'],
+  READY: ['ISSUED', 'SCHEDULED', 'CANCELLED'],
+  ISSUED: ['SCHEDULED', 'CANCELLED'],
   SCHEDULED: ['IN_PROGRESS', 'CANCELLED'],
   IN_PROGRESS: ['COMPLETED', 'CANCELLED'],
   COMPLETED: [],
@@ -74,6 +101,7 @@ const VALID_TRANSITIONS: Record<WorkOrderStatus, WorkOrderStatus[]> = {
 export const residentWorkOrderStatusLabel: Record<WorkOrderStatus, string | null> = {
   DRAFT: 'Being reviewed',
   READY: 'Work being arranged',
+  ISSUED: 'Work being arranged',
   SCHEDULED: 'Scheduled',
   IN_PROGRESS: 'In progress',
   COMPLETED: 'Completed',
@@ -112,6 +140,8 @@ export class WorkOrdersService {
   private readonly eligibility: ContractorEligibilityService;
   private readonly approvalPolicy: ApprovalPolicyService;
   private readonly budgetAvailability: BudgetAvailabilityService;
+  private readonly purchaseCommitments: PurchaseCommitmentService;
+  private readonly variations: WorkOrderVariationsService;
 
   constructor(private readonly prisma: PrismaClient) {
     this.contractorsService = new ContractorsService(prisma);
@@ -119,6 +149,8 @@ export class WorkOrdersService {
     this.eligibility = new ContractorEligibilityService(prisma);
     this.approvalPolicy = new ApprovalPolicyService(prisma);
     this.budgetAvailability = new BudgetAvailabilityService(prisma);
+    this.purchaseCommitments = new PurchaseCommitmentService(prisma);
+    this.variations = new WorkOrderVariationsService(prisma);
   }
 
   private async getOwned(organisationId: string, workOrderId: string) {
@@ -141,6 +173,139 @@ export class WorkOrdersService {
     workOrder: Prisma.WorkOrderGetPayload<{ include: typeof workOrderInclude }>,
   ) {
     return workOrder.quotes.find((q) => q.status !== 'REJECTED' && q.status !== 'EXPIRED') ?? null;
+  }
+
+  /**
+   * The full Approval & Acceptance completion gate — originally
+   * updateStatus's own READY-transition check, extracted (design doc §4)
+   * so issueWorkOrder can re-run the IDENTICAL check independently at
+   * issuance time rather than trusting that status === READY still means
+   * what it meant when it was set. This matters because nothing currently
+   * reverts a work order's status when its governing quote is revised
+   * after reaching READY (reviseQuote only supersedes/relinks the quote —
+   * see its own doc comment), so a READY work order can end up with a
+   * governing quote whose workflow is no longer complete (a fresh
+   * revision always starts workflowMode/approvalStatus/signatureStatus
+   * from scratch). Returns the governing quote on success, since every
+   * caller needs it again immediately afterwards.
+   */
+  private async assertApprovalAndAcceptanceComplete(
+    workOrder: Prisma.WorkOrderGetPayload<{ include: typeof workOrderInclude }>,
+  ) {
+    const governingQuote = this.governingQuote(workOrder);
+    // M3 — cost has been entered (so there IS a commercial commitment)
+    // but no quote exists to govern it: either a contractor was never
+    // assigned (maybeCreateDirectWorkQuote only fires once both cost and
+    // contractor are known — see that method's own doc comment), or
+    // every quote this work order ever had has since been
+    // REJECTED/EXPIRED. Without this check, a priced-but-unassigned
+    // Direct Work order would still read as "nothing to wait for"
+    // (deriveWorkflowResult's NOT_REQUIRED case) and release with zero
+    // approval gate — the exact bypass this milestone closes. A
+    // genuinely free (no cost at all) Direct Work order is unaffected
+    // and keeps releasing immediately, unchanged from before M3.
+    if (!governingQuote && workOrder.estimatedCost !== null && Number(workOrder.estimatedCost) > 0) {
+      throw new ConflictError(
+        'Cannot release this work order: a cost has been entered but no contractor is assigned yet',
+      );
+    }
+    // A governing quote with no workflowMode yet means a decision is
+    // still outstanding, never "nothing to wait for" — that's distinct
+    // from there being no governing quote at all (deriveWorkflowResult's
+    // NOT_REQUIRED case, which stays a legitimate way to release a work
+    // order that never needed a quote). Without this check, an
+    // unconfigured or currency-mismatched Approval & Acceptance policy
+    // would silently be indistinguishable from "no approval required" —
+    // exactly the accidental bypass the M12 Approval Policy milestone
+    // exists to prevent.
+    if (governingQuote && !governingQuote.workflowMode) {
+      throw new ConflictError(
+        'Cannot release this work order: choose an Approval & Acceptance workflow for its quote first',
+      );
+    }
+    const result = deriveWorkflowResult(
+      governingQuote?.workflowMode ?? null,
+      governingQuote?.approvalStatus ?? null,
+      governingQuote?.signatureStatus ?? null,
+    );
+    if (!canReleaseWorkOrder(result)) {
+      throw new ConflictError(
+        `Cannot release this work order: its quote's workflow is ${result.toLowerCase().replace('_', ' ')}`,
+      );
+    }
+
+    // M3 — a dedicated committee gate, independent of the workflowMode
+    // check above: an over-budget-triggered committee requirement can
+    // apply even when workflowMode itself is NONE/already satisfied (see
+    // ApprovalPolicyService.resolveWithPolicyContext's
+    // overBudgetTriggeredCommittee, which is an unconditional OR on top
+    // of the amount-band outcome). At most one non-SUPERSEDED committee
+    // request ever exists PER SUBJECT LINEAGE (the original quote, or
+    // each work order variation) — a new submission only ever supersedes
+    // the prior PENDING one within its own lineage (see
+    // CommitteeApprovalRequestService.createRequest/
+    // createVariationRequest's identical, separately-scoped supersede
+    // logic). Once M3 chokepoint #3 (variations) is wired, more than one
+    // non-SUPERSEDED request can genuinely coexist for one
+    // maintenanceRequestId — e.g. an already-APPROVED original quote
+    // request alongside a still-PENDING variation request — so every one
+    // of them is checked here, not just whichever the query happens to
+    // return first.
+    if (workOrder.maintenanceRequest) {
+      const committeeRequests = await this.prisma.committeeApprovalRequest.findMany({
+        where: { maintenanceRequestId: workOrder.maintenanceRequest.id, status: { not: 'SUPERSEDED' } },
+        include: { submissionPack: { select: { selectedQuoteId: true, variationId: true } } },
+      });
+      for (const committeeRequest of committeeRequests) {
+        const isExpired =
+          committeeRequest.status === 'PENDING' &&
+          committeeRequest.expiresAt !== null &&
+          committeeRequest.expiresAt.getTime() < Date.now();
+        if (committeeRequest.status === 'PENDING' || isExpired) {
+          throw new ConflictError(
+            `Cannot release this work order: committee approval is ${isExpired ? 'expired' : 'pending'}`,
+          );
+        }
+        if (committeeRequest.status === 'REJECTED') {
+          throw new ConflictError('Cannot release this work order: the committee rejected this request');
+        }
+      }
+
+      // M5 — security fix: the loop above only ever blocks on a request
+      // that actually EXISTS. If the governing quote's own frozen
+      // approvalPolicySnapshot says committee approval is required but no
+      // CommitteeApprovalRequest row was ever created for it at all (e.g.
+      // a workflow mode that never routes through committee submission),
+      // the loop is a silent no-op and release would otherwise proceed
+      // with no committee gate ever having been enforced. Scoped to
+      // `submissionPack.variationId === null` (the quote-subject lineage,
+      // never a variation's) and to THIS governing quote specifically —
+      // an APPROVED request belonging to a quote this one has since
+      // superseded via reviseQuote() must never count (that stale
+      // decision was for different commercial terms; see reviseQuote's
+      // own supersession of any PENDING request, which this complements
+      // for the case where the prior request had already resolved
+      // APPROVED before the revision).
+      const snapshot = governingQuote?.approvalPolicySnapshot as
+        | { committeeApprovalRequired?: boolean }
+        | null
+        | undefined;
+      if (governingQuote && snapshot?.committeeApprovalRequired) {
+        const approvedForCurrentQuote = committeeRequests.some(
+          (r) =>
+            r.status === 'APPROVED' &&
+            r.submissionPack.variationId === null &&
+            r.submissionPack.selectedQuoteId === governingQuote.id,
+        );
+        if (!approvedForCurrentQuote) {
+          throw new ConflictError(
+            'Cannot release this work order: committee approval is required for this quote but has not been granted',
+          );
+        }
+      }
+    }
+
+    return governingQuote;
   }
 
   /**
@@ -413,119 +578,38 @@ export class WorkOrdersService {
       );
     }
 
+    // M6 (design doc §3/§5) — READY->ISSUED is listed in VALID_TRANSITIONS
+    // purely so formatStatusLabel/display logic has a complete picture of
+    // the lifecycle; it must never be reachable through this generic
+    // status endpoint, which has no idea about mandatory issuance
+    // authorisation (quote currency/version, committee/signature
+    // completion, contractor eligibility, budget availability) or the
+    // atomic commitment creation that issuance requires. Only
+    // issueWorkOrder (below) may perform this transition.
+    if (input.status === 'ISSUED') {
+      throw new ConflictError('Use the dedicated work order issuance action to move a work order to Issued.');
+    }
+    // Same reasoning as ISSUED: cancellation needs a mandatory reason and,
+    // once issued, a decision about the open commitment — only
+    // cancelWorkOrder records either.
+    if (input.status === 'CANCELLED') {
+      throw new ConflictError('Use the dedicated work order cancellation action — a reason is required.');
+    }
+
     if (input.status === 'READY') {
-      const governingQuote = this.governingQuote(workOrder);
-      // M3 — cost has been entered (so there IS a commercial commitment)
-      // but no quote exists to govern it: either a contractor was never
-      // assigned (maybeCreateDirectWorkQuote only fires once both cost and
-      // contractor are known — see that method's own doc comment), or
-      // every quote this work order ever had has since been
-      // REJECTED/EXPIRED. Without this check, a priced-but-unassigned
-      // Direct Work order would still read as "nothing to wait for"
-      // (deriveWorkflowResult's NOT_REQUIRED case) and release with zero
-      // approval gate — the exact bypass this milestone closes. A
-      // genuinely free (no cost at all) Direct Work order is unaffected
-      // and keeps releasing immediately, unchanged from before M3.
-      if (!governingQuote && workOrder.estimatedCost !== null && Number(workOrder.estimatedCost) > 0) {
-        throw new ConflictError(
-          'Cannot release this work order: a cost has been entered but no contractor is assigned yet',
-        );
-      }
-      // A governing quote with no workflowMode yet means a decision is
-      // still outstanding, never "nothing to wait for" — that's distinct
-      // from there being no governing quote at all (deriveWorkflowResult's
-      // NOT_REQUIRED case, which stays a legitimate way to release a work
-      // order that never needed a quote). Without this check, an
-      // unconfigured or currency-mismatched Approval & Acceptance policy
-      // would silently be indistinguishable from "no approval required" —
-      // exactly the accidental bypass the M12 Approval Policy milestone
-      // exists to prevent.
-      if (governingQuote && !governingQuote.workflowMode) {
-        throw new ConflictError(
-          'Cannot release this work order: choose an Approval & Acceptance workflow for its quote first',
-        );
-      }
-      const result = deriveWorkflowResult(
-        governingQuote?.workflowMode ?? null,
-        governingQuote?.approvalStatus ?? null,
-        governingQuote?.signatureStatus ?? null,
+      await this.assertApprovalAndAcceptanceComplete(workOrder);
+    }
+
+    // M6 — a work order WITH a contractor must be formally issued first
+    // (see this table's own doc comment on why READY->SCHEDULED stays
+    // directly reachable only for the contractor-less case); going
+    // straight from READY to SCHEDULED through this generic endpoint
+    // would otherwise silently skip the whole §4 authorisation checklist
+    // and the commitment issueWorkOrder would have created.
+    if (input.status === 'SCHEDULED' && workOrder.status === 'READY' && workOrder.contractorId) {
+      throw new ConflictError(
+        'This work order has a contractor assigned — it must be formally issued before it can be scheduled.',
       );
-      if (!canReleaseWorkOrder(result)) {
-        throw new ConflictError(
-          `Cannot release this work order: its quote's workflow is ${result.toLowerCase().replace('_', ' ')}`,
-        );
-      }
-
-      // M3 — a dedicated committee gate, independent of the workflowMode
-      // check above: an over-budget-triggered committee requirement can
-      // apply even when workflowMode itself is NONE/already satisfied (see
-      // ApprovalPolicyService.resolveWithPolicyContext's
-      // overBudgetTriggeredCommittee, which is an unconditional OR on top
-      // of the amount-band outcome). At most one non-SUPERSEDED committee
-      // request ever exists PER SUBJECT LINEAGE (the original quote, or
-      // each work order variation) — a new submission only ever supersedes
-      // the prior PENDING one within its own lineage (see
-      // CommitteeApprovalRequestService.createRequest/
-      // createVariationRequest's identical, separately-scoped supersede
-      // logic). Once M3 chokepoint #3 (variations) is wired, more than one
-      // non-SUPERSEDED request can genuinely coexist for one
-      // maintenanceRequestId — e.g. an already-APPROVED original quote
-      // request alongside a still-PENDING variation request — so every one
-      // of them is checked here, not just whichever the query happens to
-      // return first.
-      if (workOrder.maintenanceRequest) {
-        const committeeRequests = await this.prisma.committeeApprovalRequest.findMany({
-          where: { maintenanceRequestId: workOrder.maintenanceRequest.id, status: { not: 'SUPERSEDED' } },
-          include: { submissionPack: { select: { selectedQuoteId: true, variationId: true } } },
-        });
-        for (const committeeRequest of committeeRequests) {
-          const isExpired =
-            committeeRequest.status === 'PENDING' &&
-            committeeRequest.expiresAt !== null &&
-            committeeRequest.expiresAt.getTime() < Date.now();
-          if (committeeRequest.status === 'PENDING' || isExpired) {
-            throw new ConflictError(
-              `Cannot release this work order: committee approval is ${isExpired ? 'expired' : 'pending'}`,
-            );
-          }
-          if (committeeRequest.status === 'REJECTED') {
-            throw new ConflictError('Cannot release this work order: the committee rejected this request');
-          }
-        }
-
-        // M5 — security fix: the loop above only ever blocks on a request
-        // that actually EXISTS. If the governing quote's own frozen
-        // approvalPolicySnapshot says committee approval is required but no
-        // CommitteeApprovalRequest row was ever created for it at all (e.g.
-        // a workflow mode that never routes through committee submission),
-        // the loop is a silent no-op and release would otherwise proceed
-        // with no committee gate ever having been enforced. Scoped to
-        // `submissionPack.variationId === null` (the quote-subject lineage,
-        // never a variation's) and to THIS governing quote specifically —
-        // an APPROVED request belonging to a quote this one has since
-        // superseded via reviseQuote() must never count (that stale
-        // decision was for different commercial terms; see reviseQuote's
-        // own supersession of any PENDING request, which this complements
-        // for the case where the prior request had already resolved
-        // APPROVED before the revision).
-        const snapshot = governingQuote?.approvalPolicySnapshot as
-          | { committeeApprovalRequired?: boolean }
-          | null
-          | undefined;
-        if (governingQuote && snapshot?.committeeApprovalRequired) {
-          const approvedForCurrentQuote = committeeRequests.some(
-            (r) =>
-              r.status === 'APPROVED' &&
-              r.submissionPack.variationId === null &&
-              r.submissionPack.selectedQuoteId === governingQuote.id,
-          );
-          if (!approvedForCurrentQuote) {
-            throw new ConflictError(
-              'Cannot release this work order: committee approval is required for this quote but has not been granted',
-            );
-          }
-        }
-      }
     }
 
     if (input.status === 'SCHEDULED' && !input.scheduledAt) {
@@ -677,5 +761,707 @@ export class WorkOrdersService {
     );
 
     return { category, contractors: results };
+  }
+
+  /** How many revisions deep `quoteId` is — 0 for an original quote, N
+   * for the Nth revision — by walking previousQuoteId back to its root.
+   * ContractorQuote has no numeric version column of its own (revisions
+   * form a linked list — see its own doc comment on previousQuoteId), so
+   * this is computed on demand rather than adding one purely for display. */
+  private async describeQuoteRevision(quoteId: string): Promise<string> {
+    let depth = 0;
+    let currentId: string | null = quoteId;
+    while (currentId) {
+      const row: { previousQuoteId: string | null } | null = await this.prisma.contractorQuote.findUnique({
+        where: { id: currentId },
+        select: { previousQuoteId: true },
+      });
+      if (!row?.previousQuoteId) break;
+      depth += 1;
+      currentId = row.previousQuoteId;
+    }
+    // Contractor-facing label — never the internal quote id. Prefer the
+    // contractor's own quotation number/date as printed on their document;
+    // fall back to the date WaslProp received it.
+    const quote = await this.prisma.contractorQuote.findUnique({
+      where: { id: quoteId },
+      select: { quotationReference: true, quotationDate: true, submittedAt: true, createdAt: true },
+    });
+    const formatDate = (d: Date) =>
+      d.toLocaleDateString('en-AU', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+    const parts: string[] = [];
+    if (quote?.quotationReference) parts.push(`Quotation ${quote.quotationReference}`);
+    else parts.push('Contractor quotation');
+    if (quote?.quotationDate) parts.push(`dated ${formatDate(quote.quotationDate)}`);
+    else if (quote) parts.push(`received ${formatDate(quote.submittedAt ?? quote.createdAt)}`);
+    const revision = depth === 0 ? 'original' : `revision ${depth}`;
+    return `${parts.join(' ')} (${revision})`;
+  }
+
+  /**
+   * Builds everything issueWorkOrder needs to actually write the formal
+   * document — shared with previewIssuance so a preview can never drift
+   * from what issuance itself would produce. Performs every §4
+   * authorisation check EXCEPT the atomic ones that only make sense
+   * inside issueWorkOrder's own transaction (the FOR UPDATE re-check and
+   * the commitment/document writes) — a preview call never mutates
+   * anything and never locks any row.
+   */
+  private async prepareIssuance(
+    organisationId: string,
+    workOrder: Prisma.WorkOrderGetPayload<{ include: typeof workOrderInclude }>,
+  ) {
+    if (workOrder.status !== 'READY') {
+      throw new ConflictError(
+        `Cannot issue a work order in ${formatStatusLabel(workOrder.status)} status — it must be Ready first.`,
+      );
+    }
+    if (!workOrder.contractorId || !workOrder.contractor) {
+      throw new ConflictError('Cannot issue this work order: no contractor is assigned yet');
+    }
+
+    // §4/§5 — re-validate independently rather than trust that
+    // status === READY still means every gate passed right now (see this
+    // method's own doc comment on why that can go stale).
+    const governingQuote = await this.assertApprovalAndAcceptanceComplete(workOrder);
+
+    // §4 — contractor compliance is enforced today only once, at
+    // assignContractor time (see that method's own doc comment);
+    // credentials can expire afterwards, so issuance re-checks it fresh.
+    const eligibility = await this.eligibility.evaluateForWorkOrder(
+      organisationId,
+      workOrder.contractorId,
+      workOrder.id,
+    );
+    if (!eligibility.eligible) {
+      throw new ForbiddenError(
+        `${workOrder.contractor.name} is no longer eligible for this work order`,
+        eligibility,
+      );
+    }
+
+    return { eligibility, ...(await this.loadIssuanceContent(organisationId, workOrder, governingQuote)) };
+  }
+
+  /**
+   * Everything the formal document prints, with no authorisation gating —
+   * shared by prepareIssuance (which gates first) and
+   * regenerateIssuanceDocument (which runs only on an already-issued work
+   * order, whose gates were satisfied at issuance and whose governing
+   * quote is frozen — see QuotesService.assertGoverningQuoteNotIssued).
+   */
+  private async loadIssuanceContent(
+    organisationId: string,
+    workOrder: Prisma.WorkOrderGetPayload<{ include: typeof workOrderInclude }>,
+    governingQuote: ReturnType<WorkOrdersService['governingQuote']>,
+  ) {
+    // §8 — the real amount to commit/print is the current authorised
+    // total (original amount + every APPROVED variation), never the
+    // quote's own amount in isolation — a variation can legitimately be
+    // recorded (and approved) before issuance, since WorkOrderVariationsService.create
+    // only ever blocks on a CANCELLED work order, not on status < ISSUED.
+    const commercialSummary = await this.variations.getCommercialSummary(organisationId, workOrder.id);
+
+    const organisation = await this.prisma.organisation.findUniqueOrThrow({
+      where: { id: organisationId },
+      select: { name: true },
+    });
+    const property = await this.prisma.property.findUniqueOrThrow({
+      where: { id: workOrder.propertyId },
+      select: {
+        name: true,
+        addressLine1: true,
+        addressLine2: true,
+        city: true,
+        state: true,
+        postalCode: true,
+        country: true,
+      },
+    });
+    const financialConfiguration = await this.prisma.financialConfiguration.findUnique({
+      where: { propertyId: workOrder.propertyId },
+      select: { defaultWorkOrderConditions: true },
+    });
+    const attachments = governingQuote
+      ? await this.prisma.contractorQuoteAttachment.findMany({
+          where: { contractorQuoteId: governingQuote.id, status: 'ACTIVE' },
+          select: { fileName: true },
+        })
+      : [];
+    const revisionLabel = governingQuote ? await this.describeQuoteRevision(governingQuote.id) : null;
+
+    return {
+      governingQuote,
+      commercialSummary,
+      organisation,
+      property,
+      financialConfiguration,
+      attachments,
+      revisionLabel,
+    };
+  }
+
+  private buildIssuanceDocumentInput(
+    workOrder: Prisma.WorkOrderGetPayload<{ include: typeof workOrderInclude }>,
+    prepared: Awaited<ReturnType<WorkOrdersService['loadIssuanceContent']>>,
+    input: IssueWorkOrderInput,
+    issuedByName: string,
+    issuanceDate: Date,
+  ) {
+    const { governingQuote, commercialSummary, organisation, property, financialConfiguration, attachments, revisionLabel } =
+      prepared;
+    const totalAmount = new Prisma.Decimal(commercialSummary.authorisedTotal);
+    const originalAmount = new Prisma.Decimal(commercialSummary.originalAmount);
+    const approvedVariationsAmount = new Prisma.Decimal(commercialSummary.approvedVariationsTotal);
+    // The quotation lines describe the governing quote itself; approved
+    // variations are printed as their own line so the three always add up
+    // to the authorised total rather than the quote's GST breakout being
+    // silently stretched over a variation it never covered.
+    const gstAmount = governingQuote?.gstAmount ? new Prisma.Decimal(governingQuote.gstAmount) : new Prisma.Decimal(0);
+    const amountExclGst = governingQuote?.amountExclGst
+      ? new Prisma.Decimal(governingQuote.amountExclGst)
+      : originalAmount.minus(gstAmount);
+
+    return {
+      workOrderReference: workOrder.publicReference,
+      jobReference: workOrder.maintenanceRequest?.publicReference ?? null,
+      issuingOrganisationName: organisation.name,
+      propertyName: property.name,
+      propertyAddress: [property.addressLine1, property.addressLine2, property.city, property.state, property.postalCode, property.country]
+        .filter(Boolean)
+        .join(', '),
+      spaceName: workOrder.space?.name ?? null,
+      contractorName: workOrder.contractor!.companyName ?? workOrder.contractor!.name,
+      governingQuoteDescription: revisionLabel ?? 'No governing quote (no cost)',
+      scopeOfWork: workOrder.description,
+      inclusions: governingQuote?.inclusions ?? null,
+      exclusions: governingQuote?.exclusions ?? null,
+      amountExclGst: amountExclGst.toFixed(2),
+      gstAmount: gstAmount.toFixed(2),
+      approvedVariationsAmount: approvedVariationsAmount.isZero() ? null : approvedVariationsAmount.toFixed(2),
+      totalAmount: totalAmount.toFixed(2),
+      currencyCode: workOrder.currencyCode,
+      siteContactName: input.siteContactName ?? workOrder.siteContactName ?? null,
+      siteAccessInstructions: input.siteAccessInstructions ?? workOrder.siteAccessInstructions ?? null,
+      commencementDate: input.commencementDate ? input.commencementDate.toISOString().slice(0, 10) : null,
+      completionDate: input.completionDate ? input.completionDate.toISOString().slice(0, 10) : null,
+      warrantyInfo: governingQuote?.warrantyInfo ?? null,
+      conditions: input.conditions ?? financialConfiguration?.defaultWorkOrderConditions ?? null,
+      supportingDocumentNames: attachments.map((a) => a.fileName),
+      issuanceDate: issuanceDate.toISOString().slice(0, 10),
+      issuedByName,
+    };
+  }
+
+  /**
+   * Read-only dry run of issueWorkOrder — same checks, same document
+   * content, zero writes (no status change, no document/commitment
+   * created). Powers the frontend's "formal preview" (design doc §14)
+   * before a manager commits to issuing.
+   */
+  async previewIssuance(organisationId: string, auth: AuthContext, workOrderId: string) {
+    const workOrder = await this.getOwned(organisationId, workOrderId);
+    const prepared = await this.prepareIssuance(organisationId, workOrder);
+    const issuer = await this.prisma.user.findUniqueOrThrow({
+      where: { id: auth.userId },
+      select: { firstName: true, lastName: true },
+    });
+    const document = this.buildIssuanceDocumentInput(
+      workOrder,
+      prepared,
+      {},
+      `${issuer.firstName} ${issuer.lastName}`,
+      new Date(),
+    );
+    return { document, commercialSummary: prepared.commercialSummary, eligibility: prepared.eligibility };
+  }
+
+  /**
+   * The one place a work order moves READY -> ISSUED (design doc §3/§4) —
+   * independently re-validates every mandatory authorisation (§4), writes
+   * the formal issuance document (§6) and, for a work order with a real
+   * financial allocation, the one PurchaseCommitment it will ever have
+   * (§8), atomically in a single transaction (§9) so a failure anywhere
+   * never leaves issuance recorded without its commitment or vice versa.
+   * Contractor delivery (§7) happens deliberately AFTER this transaction
+   * commits — an external email failure must never roll back an
+   * otherwise-valid issuance (see deliverIssuanceDocument's own doc
+   * comment).
+   */
+  async issueWorkOrder(
+    organisationId: string,
+    auth: AuthContext,
+    workOrderId: string,
+    input: IssueWorkOrderInput,
+  ) {
+    const workOrder = await this.getOwned(organisationId, workOrderId);
+    const prepared = await this.prepareIssuance(organisationId, workOrder);
+    const issuer = await this.prisma.user.findUniqueOrThrow({
+      where: { id: auth.userId },
+      select: { firstName: true, lastName: true },
+    });
+    const issuanceDate = new Date();
+    const documentInput = this.buildIssuanceDocumentInput(
+      workOrder,
+      prepared,
+      input,
+      `${issuer.firstName} ${issuer.lastName}`,
+      issuanceDate,
+    );
+
+    // Generated and uploaded BEFORE the transaction starts — S3 is never
+    // transactional with Postgres (see design doc §9), so the DB write
+    // below is the one atomic commit point; a failure generating/
+    // uploading the PDF simply never reaches it, leaving nothing to roll
+    // back. An upload that succeeds but is followed by a failed
+    // transaction (e.g. a budget override is required) leaves one
+    // harmless, never-referenced object in S3 — acceptable, exactly like
+    // every other presigned-upload flow in this codebase tolerates an
+    // orphaned object when its own registration step never completes.
+    const nextVersion = (workOrder.issuedDocumentVersion ?? 0) + 1;
+    const { bytes } = await generateWorkOrderIssuanceDocument(documentInput);
+    const storageKey = `work-order-issuance/${organisationId}/${workOrderId}/v${nextVersion}.pdf`;
+    await putObjectBytes(storageKey, Buffer.from(bytes), 'application/pdf');
+
+    const { documentId } = await this.prisma.$transaction(async (tx) => {
+      // Row-locked so two concurrent issuance requests for the same work
+      // order can never both succeed (§9) — the loser's re-check below
+      // always sees the winner's already-committed ISSUED status.
+      await tx.$queryRaw`SELECT id FROM "work_orders" WHERE id = ${workOrderId} FOR UPDATE`;
+      const fresh = await tx.workOrder.findUniqueOrThrow({ where: { id: workOrderId } });
+      if (fresh.status !== 'READY') {
+        throw new ConflictError(
+          `Cannot issue this work order — its status changed to ${formatStatusLabel(fresh.status)} since this request started.`,
+        );
+      }
+
+      await tx.workOrder.update({
+        where: { id: workOrderId },
+        data: {
+          status: 'ISSUED',
+          issuedAt: issuanceDate,
+          issuedByUserId: auth.userId,
+          issuedDocumentVersion: nextVersion,
+          siteContactName: documentInput.siteContactName ?? undefined,
+          siteAccessInstructions: documentInput.siteAccessInstructions ?? undefined,
+        },
+      });
+
+      const document = await tx.workOrderIssuanceDocument.create({
+        data: {
+          organisationId,
+          workOrderId,
+          version: nextVersion,
+          storageKey,
+          snapshot: documentInput as unknown as Prisma.InputJsonValue,
+          generatedByUserId: auth.userId,
+        },
+      });
+
+      // §8 — only for a work order with a real financial allocation
+      // (client's "applicable financial properties") and a non-zero
+      // authorised total; a general-property or genuinely free work order
+      // issues with no commitment at all, exactly as before M6. If a
+      // commitment already exists (e.g. created manually in advance via
+      // M2's own endpoint — see PurchaseCommitmentService's own doc
+      // comment on why that guard is intentionally left unchanged), this
+      // never creates a second one (the schema's own one-per-work-order
+      // uniqueness would reject it); instead it reconciles the existing
+      // commitment's amount to the now-authoritative authorisedTotal, so a
+      // manual pre-issuance commitment can never silently under- or
+      // over-represent the actual authorised spend once issuance resolves
+      // the real figure.
+      const authorisedTotal = new Prisma.Decimal(prepared.commercialSummary.authorisedTotal);
+      const hasFinancialAllocation = Boolean(
+        workOrder.maintenanceRequest?.financialFundId || workOrder.maintenanceRequest?.financialBudgetLineId,
+      );
+      let commitmentCreated = false;
+      let commitmentReconciled = false;
+      if (hasFinancialAllocation && authorisedTotal.greaterThan(0)) {
+        const existingCommitment = await tx.purchaseCommitment.findUnique({ where: { workOrderId } });
+        if (!existingCommitment) {
+          await this.purchaseCommitments.createCommitmentWithinTransaction(tx, organisationId, auth, {
+            workOrderId,
+            financialBudgetLineId: workOrder.maintenanceRequest?.financialBudgetLineId ?? undefined,
+            financialFundId: workOrder.maintenanceRequest?.financialFundId ?? undefined,
+            amount: authorisedTotal.toString(),
+            overrideReason: input.overrideReason,
+          });
+          commitmentCreated = true;
+        } else {
+          const deltaAmount = authorisedTotal.minus(existingCommitment.committedAmount);
+          if (!deltaAmount.isZero() && existingCommitment.status === 'OPEN') {
+            await this.purchaseCommitments.adjustCommitmentWithinTransaction(tx, organisationId, auth, existingCommitment.id, {
+              deltaAmount: deltaAmount.toString(),
+              reason: `Reconciled to the authorised total at Work Order issuance (was pre-existing manual commitment).`,
+              overrideReason: input.overrideReason,
+            });
+            commitmentReconciled = true;
+          }
+        }
+      }
+
+      await recordActivity(tx, {
+        organisationId,
+        propertyId: workOrder.propertyId,
+        spaceId: workOrder.spaceId,
+        actorUserId: auth.userId,
+        eventType: 'WORK_ORDER_ISSUED',
+        entityType: 'WorkOrder',
+        entityId: workOrder.id,
+        title: `Work order issued: ${workOrder.title}`,
+        description: `${workOrder.contractor!.name} · ${authorisedTotal.toFixed(2)} ${workOrder.currencyCode}${commitmentCreated ? ' · commitment created' : ''}${commitmentReconciled ? ' · existing commitment reconciled to authorised total' : ''}`,
+      });
+
+      return { documentId: document.id };
+    });
+
+    // §7 — deliberately outside the transaction above: a delivery failure
+    // (the contractor's mail server rejects it, etc.) must never reverse
+    // an otherwise-valid issuance. Recorded as its own append-only
+    // WorkOrderIssuanceDeliveryAttempt row regardless of outcome — a
+    // failed attempt is visible and retriable (see deliverIssuanceDocument
+    // and the resend action), never silently swallowed.
+    await this.deliverIssuanceDocument(organisationId, null, documentId);
+
+    return this.getOwned(organisationId, workOrderId);
+  }
+
+  /**
+   * Design doc §6.3/§11 — once issued, a material change to the authorised
+   * terms (today: a variation approved post-issuance) produces a NEW
+   * document version (N+1) reflecting the revised total; version N is
+   * never modified. Generation is automatic; re-delivery to the contractor
+   * stays a manager decision via the resend action (§17 item 1).
+   *
+   * Called by WorkOrderVariationsService AFTER its authorising transaction
+   * has committed — S3 is never transactional with Postgres, so the
+   * variation/commitment change is the authoritative commit and this is a
+   * best-effort follow-up: a failure here is logged and leaves the previous
+   * version current (the variation itself is never rolled back). Values
+   * only known at issuance time (commencement/completion dates,
+   * conditions) are carried forward from the previous version's snapshot.
+   * Returns the new version number, or null when nothing was generated.
+   */
+  async regenerateIssuanceDocument(
+    organisationId: string,
+    actorUserId: string | null,
+    workOrderId: string,
+  ): Promise<number | null> {
+    const workOrder = await this.getOwned(organisationId, workOrderId);
+    if (!workOrder.issuedAt || !workOrder.issuedDocumentVersion || workOrder.status === 'CANCELLED') {
+      return null;
+    }
+    const previous = await this.prisma.workOrderIssuanceDocument.findFirstOrThrow({
+      where: { organisationId, workOrderId, version: workOrder.issuedDocumentVersion },
+      select: { snapshot: true, generatedByUserId: true },
+    });
+    const previousSnapshot = previous.snapshot as unknown as WorkOrderIssuanceDocumentInput;
+    const content = await this.loadIssuanceContent(organisationId, workOrder, this.governingQuote(workOrder));
+    const generatedBy = actorUserId
+      ? await this.prisma.user.findUnique({ where: { id: actorUserId }, select: { firstName: true, lastName: true } })
+      : null;
+    const documentInput: WorkOrderIssuanceDocumentInput = {
+      ...this.buildIssuanceDocumentInput(
+        workOrder,
+        content,
+        {},
+        generatedBy ? `${generatedBy.firstName} ${generatedBy.lastName}` : previousSnapshot.issuedByName,
+        new Date(),
+      ),
+      commencementDate: previousSnapshot.commencementDate ?? null,
+      completionDate: previousSnapshot.completionDate ?? null,
+      conditions: previousSnapshot.conditions ?? content.financialConfiguration?.defaultWorkOrderConditions ?? null,
+    };
+
+    const nextVersion = workOrder.issuedDocumentVersion + 1;
+    const { bytes } = await generateWorkOrderIssuanceDocument(documentInput);
+    const storageKey = `work-order-issuance/${organisationId}/${workOrderId}/v${nextVersion}.pdf`;
+    await putObjectBytes(storageKey, Buffer.from(bytes), 'application/pdf');
+
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "work_orders" WHERE id = ${workOrderId} FOR UPDATE`;
+      const fresh = await tx.workOrder.findUniqueOrThrow({
+        where: { id: workOrderId },
+        select: { issuedDocumentVersion: true, status: true },
+      });
+      // A concurrent regeneration already took this version number — the
+      // loser's uploaded object is left unreferenced (same tolerance as
+      // issueWorkOrder's own pre-transaction upload).
+      if (fresh.issuedDocumentVersion !== workOrder.issuedDocumentVersion || fresh.status === 'CANCELLED') {
+        return null;
+      }
+      await tx.workOrder.update({ where: { id: workOrderId }, data: { issuedDocumentVersion: nextVersion } });
+      await tx.workOrderIssuanceDocument.create({
+        data: {
+          organisationId,
+          workOrderId,
+          version: nextVersion,
+          storageKey,
+          snapshot: documentInput as unknown as Prisma.InputJsonValue,
+          // System-triggered regeneration (e.g. a WaslSign signature callback
+          // or committee decision completing the variation) has no acting
+          // user — attributed to the previous version's author instead.
+          generatedByUserId: actorUserId ?? previous.generatedByUserId,
+        },
+      });
+      return nextVersion;
+    });
+  }
+
+  /**
+   * Sends (or resends) one formal issuance document to its work order's
+   * contractor, recording the attempt unconditionally. actorUserId is
+   * null for the automatic send issueWorkOrder triggers immediately after
+   * issuance, and set for a manager-triggered resend (design doc §7 —
+   * "distinguish formal issuance from successful delivery" / "clear retry
+   * action"). Never throws on a delivery failure — the caller (issuance
+   * itself, or the resend endpoint) always gets a normal response either
+   * way; the delivery OUTCOME is what the recorded attempt row is for.
+   */
+  async deliverIssuanceDocument(organisationId: string, actorUserId: string | null, documentId: string) {
+    const document = await this.prisma.workOrderIssuanceDocument.findFirst({
+      where: { id: documentId, organisationId },
+      include: {
+        workOrder: { include: { contractor: true, property: { select: { name: true } } } },
+      },
+    });
+    if (!document) throw new NotFoundError('Issuance document not found');
+    const contractor = document.workOrder.contractor;
+    if (!contractor) throw new ConflictError('This work order has no contractor to deliver to');
+
+    let status: 'SENT' | 'FAILED' | 'SUPPRESSED' = 'SENT';
+    let failureReason: string | null = null;
+    if (isEmailSendSuppressed()) {
+      // The environment's kill switch (EMAIL_SEND_DISABLED / NODE_ENV=test)
+      // means nothing leaves this process — recorded as SUPPRESSED, never
+      // as SENT, so the attempt history never claims a send that did not
+      // happen (design doc §7.2).
+      status = 'SUPPRESSED';
+    } else {
+      try {
+        // A presigned read link, exactly like every other document this
+        // codebase hands a contractor/resident (see lib/s3.ts's own doc
+        // comment on why the backend never attaches raw bytes to an email —
+        // SendEmailInput has no attachment primitive at all today, and
+        // adding one purely for this would be new infra the design doc's
+        // §9 says to avoid without a demonstrated gap).
+        const downloadUrl = await presignGet(document.storageKey, 7 * 24 * 60 * 60);
+        await emailService.send({
+          to: contractor.email,
+          subject: `Work Order issued: ${document.workOrder.title}`,
+          html: `<p>A formal work order has been issued to you for <strong>${document.workOrder.property.name}</strong>.</p><p><a href="${downloadUrl}">View the work order document</a> (link valid for 7 days).</p>`,
+          text: `A formal work order has been issued to you for ${document.workOrder.property.name}. View it here: ${downloadUrl} (link valid for 7 days).`,
+        });
+      } catch (error) {
+        status = 'FAILED';
+        failureReason = error instanceof Error ? error.message : 'Unknown error';
+        logger.error({ err: error, documentId }, 'Failed to deliver work order issuance document');
+      }
+    }
+
+    await this.prisma.workOrderIssuanceDeliveryAttempt.create({
+      data: {
+        organisationId,
+        workOrderIssuanceDocumentId: document.id,
+        recipientContractorId: contractor.id,
+        recipientEmail: contractor.email,
+        status,
+        failureReason,
+        performedByUserId: actorUserId,
+      },
+    });
+
+    return { status, failureReason };
+  }
+
+  /** Every delivery attempt ever made for a work order's issuance
+   * documents, newest first — powers the frontend's delivery status/
+   * resend history (design doc §7/§14). */
+  async listIssuanceDeliveryAttempts(organisationId: string, workOrderId: string) {
+    await this.getOwned(organisationId, workOrderId);
+    return this.prisma.workOrderIssuanceDeliveryAttempt.findMany({
+      where: { organisationId, issuanceDocument: { workOrderId } },
+      orderBy: { attemptedAt: 'desc' },
+      include: { issuanceDocument: { select: { version: true } } },
+    });
+  }
+
+  /** Manual resend of the CURRENT (highest-version) issuance document —
+   * never creates a new work order or commitment (design doc §7 — "retry
+   * must not create another work order/commitment"), only another
+   * delivery attempt row against the same document. */
+  async resendIssuanceDocument(organisationId: string, actorUserId: string, workOrderId: string) {
+    const workOrder = await this.getOwned(organisationId, workOrderId);
+    if (!workOrder.issuedDocumentVersion) {
+      throw new ConflictError('This work order has not been issued yet');
+    }
+    const document = await this.prisma.workOrderIssuanceDocument.findFirstOrThrow({
+      where: { organisationId, workOrderId, version: workOrder.issuedDocumentVersion },
+    });
+    return this.deliverIssuanceDocument(organisationId, actorUserId, document.id);
+  }
+
+  /** Every formal issuance document version for a work order, newest first. */
+  async listIssuanceDocuments(organisationId: string, workOrderId: string) {
+    await this.getOwned(organisationId, workOrderId);
+    return this.prisma.workOrderIssuanceDocument.findMany({
+      where: { organisationId, workOrderId },
+      orderBy: { version: 'desc' },
+      select: {
+        id: true,
+        version: true,
+        generatedAt: true,
+        generatedByUser: { select: { id: true, firstName: true, lastName: true } },
+      },
+    });
+  }
+
+  async getIssuanceDocumentDownloadUrl(organisationId: string, workOrderId: string, documentId: string) {
+    const document = await this.prisma.workOrderIssuanceDocument.findFirst({
+      where: { id: documentId, organisationId, workOrderId },
+      select: { storageKey: true },
+    });
+    if (!document) throw new NotFoundError('Issuance document not found');
+    return { url: await presignGet(document.storageKey, 300) };
+  }
+
+  /**
+   * Records the contractor's acknowledgement as a manager-entered fact
+   * (design doc §3.4 — no contractor portal exists for a digital one).
+   * Recorded once and never overwritten: the guarded updateMany makes a
+   * concurrent second recording a 409 rather than a silent overwrite.
+   */
+  async recordAcknowledgement(
+    organisationId: string,
+    auth: AuthContext,
+    workOrderId: string,
+    input: AcknowledgeWorkOrderInput,
+  ) {
+    const workOrder = await this.getOwned(organisationId, workOrderId);
+    if (!workOrder.issuedAt || workOrder.status === 'CANCELLED') {
+      throw new ConflictError('Only an issued, non-cancelled work order can be acknowledged');
+    }
+    const acknowledgedAt = input.acknowledgedAt ?? new Date();
+    if (acknowledgedAt.getTime() > Date.now()) {
+      throw new ValidationError('The acknowledgement date cannot be in the future');
+    }
+    if (acknowledgedAt.getTime() < workOrder.issuedAt.getTime()) {
+      throw new ValidationError('The acknowledgement date cannot be before the work order was issued');
+    }
+    await this.prisma.$transaction(async (tx) => {
+      const result = await tx.workOrder.updateMany({
+        where: { id: workOrderId, organisationId, acknowledgedAt: null },
+        data: { acknowledgedAt, acknowledgedMethod: input.method, acknowledgedByUserId: auth.userId },
+      });
+      if (result.count === 0) {
+        throw new ConflictError('The contractor’s acknowledgement has already been recorded');
+      }
+      await recordActivity(tx, {
+        organisationId,
+        propertyId: workOrder.propertyId,
+        spaceId: workOrder.spaceId,
+        actorUserId: auth.userId,
+        eventType: 'WORK_ORDER_ACKNOWLEDGED',
+        entityType: 'WorkOrder',
+        entityId: workOrder.id,
+        title: `Contractor acknowledged work order: ${workOrder.title}`,
+        description: input.method,
+      });
+    });
+    return this.getOwned(organisationId, workOrderId);
+  }
+
+  /**
+   * §12 — cancellation + commitment release. Distinguishes:
+   *  - pre-issuance (DRAFT/READY): no commitment exists yet, nothing to
+   *    release.
+   *  - post-issuance, no work started (ISSUED): the full outstanding
+   *    commitment is normally releasable.
+   *  - work already started/partially consumed (SCHEDULED/IN_PROGRESS)
+   *    or invoices already exist (consumedAmount > 0 — M7 invoice
+   *    matching will be the only thing that ever sets this above zero):
+   *    only the UNUSED portion (outstanding, after consumedAmount) may
+   *    ever be released — releaseCommitmentWithinTransaction's own
+   *    "would release more than outstanding" guard already enforces the
+   *    ceiling; releaseCommitmentAmount is never auto-computed here
+   *    (never silently "release everything") precisely so a caller must
+   *    explicitly state how much of the exposure they believe is now
+   *    unused, with that amount still capped by the service itself.
+   * A historical WorkOrder/PurchaseCommitment row is never deleted —
+   * cancellation only ever changes status + releases unused headroom,
+   * preserving the full append-only audit trail (design doc §12).
+   */
+  async cancelWorkOrder(organisationId: string, auth: AuthContext, workOrderId: string, input: CancelWorkOrderInput) {
+    const actorUserId = auth.userId;
+    const workOrder = await this.getOwned(organisationId, workOrderId);
+    const allowed = VALID_TRANSITIONS[workOrder.status];
+    if (!allowed.includes('CANCELLED')) {
+      throw new ConflictError(`Cannot cancel a work order in ${formatStatusLabel(workOrder.status)} status`);
+    }
+    // The route only requires work_orders.manage; releasing committed funds
+    // needs the same financials.manage the standalone release endpoint does.
+    if (input.releaseCommitmentAmount && !(await this.authz.can(auth, 'financials.manage', workOrder.propertyId))) {
+      throw new ForbiddenError('Releasing a purchase commitment requires financials.manage.');
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "work_orders" WHERE id = ${workOrderId} FOR UPDATE`;
+      const locked = await tx.workOrder.findUniqueOrThrow({ where: { id: workOrderId }, select: { status: true } });
+      if (!VALID_TRANSITIONS[locked.status].includes('CANCELLED')) {
+        throw new ConflictError(`Cannot cancel a work order in ${formatStatusLabel(locked.status)} status`);
+      }
+
+      await tx.workOrder.update({
+        where: { id: workOrderId },
+        data: {
+          status: 'CANCELLED',
+          cancellationReason: input.reason,
+          cancelledAt: new Date(),
+          cancelledByUserId: actorUserId,
+        },
+      });
+
+      const commitment = await tx.purchaseCommitment.findUnique({ where: { workOrderId } });
+      if (commitment && commitment.status === 'OPEN' && input.releaseCommitmentAmount) {
+        await this.purchaseCommitments.releaseCommitmentWithinTransaction(
+          tx,
+          organisationId,
+          auth,
+          commitment.id,
+          { amount: input.releaseCommitmentAmount.toString(), reason: `Work order cancelled: ${input.reason}` },
+        );
+      }
+
+      await recordActivity(tx, {
+        organisationId,
+        propertyId: workOrder.propertyId,
+        spaceId: workOrder.spaceId,
+        actorUserId,
+        eventType: 'WORK_ORDER_CANCELLED',
+        entityType: 'WorkOrder',
+        entityId: workOrder.id,
+        title: `Work order cancelled: ${workOrder.title}`,
+        description: input.reason,
+      });
+
+      if (workOrder.maintenanceRequestId) {
+        const request = await tx.maintenanceRequest.findUnique({
+          where: { id: workOrder.maintenanceRequestId },
+          select: { id: true, title: true, reportedByUserId: true },
+        });
+        if (request?.reportedByUserId) {
+          await notifyUser(tx, {
+            organisationId,
+            userId: request.reportedByUserId,
+            title: `Your request '${request.title}': work order cancelled`,
+            entityType: 'MaintenanceRequest',
+            entityId: request.id,
+          });
+        }
+      }
+
+      return tx.workOrder.findUniqueOrThrow({ where: { id: workOrderId }, include: workOrderInclude });
+    });
   }
 }

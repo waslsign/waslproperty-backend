@@ -19,6 +19,10 @@ vi.mock('../src/lib/email.js', () => ({
   emailService: {
     send: vi.fn().mockResolvedValue({ providerMessageId: 'test-mock-email' }),
   },
+  // Mirrors the real implementation under NODE_ENV=test (always suppressed),
+  // so code that records a SUPPRESSED outcome (e.g. work order issuance
+  // delivery) behaves truthfully without each test file re-mocking it.
+  isEmailSendSuppressed: () => true,
 }));
 
 // Vitest's default per-file module isolation means `src/lib/prisma.ts`'s

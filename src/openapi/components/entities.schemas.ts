@@ -1385,7 +1385,7 @@ export const workOrderSchema = registry.register(
     maintenanceRequestId: z.string().nullable(),
     title: z.string(),
     description: z.string(),
-    status: z.enum(['DRAFT', 'READY', 'SCHEDULED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED']),
+    status: z.enum(['DRAFT', 'READY', 'ISSUED', 'SCHEDULED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED']),
     priority: z.enum(['LOW', 'MEDIUM', 'HIGH', 'URGENT']),
     scheduledAt: z.string().datetime().nullable(),
     startedAt: z.string().datetime().nullable(),
@@ -1397,6 +1397,23 @@ export const workOrderSchema = registry.register(
     createdByUserId: z.string(),
     selectedQuoteId: z.string().nullable(),
     quoteRoundId: z.string().nullable(),
+    issuedAt: z.string().datetime().nullable().openapi({
+      description: 'M6 — set once, the moment status first becomes ISSUED.',
+    }),
+    issuedByUserId: z.string().nullable(),
+    issuedDocumentVersion: z.number().int().nullable().openapi({
+      description: 'Most recent WorkOrderIssuanceDocument.version for this work order.',
+    }),
+    acknowledgedAt: z.string().datetime().nullable(),
+    acknowledgedMethod: z.string().nullable().openapi({
+      description: 'Manager-recorded fact (e.g. "verbal — phone call"), never inferred from delivery.',
+    }),
+    acknowledgedByUserId: z.string().nullable(),
+    cancellationReason: z.string().nullable(),
+    cancelledAt: z.string().datetime().nullable(),
+    cancelledByUserId: z.string().nullable(),
+    siteContactName: z.string().nullable(),
+    siteAccessInstructions: z.string().nullable(),
     property: z.object({
       id: z.string(),
       publicReference: z.string(),
@@ -1471,6 +1488,92 @@ export const commercialSummarySchema = registry.register(
       example: '1600.00',
     }),
     currencyCode: z.string(),
+  }),
+);
+
+export const workOrderIssuanceDocumentContentSchema = registry.register(
+  'WorkOrderIssuanceDocumentContent',
+  z.object({
+    workOrderReference: z.string(),
+    jobReference: z.string().nullable(),
+    issuingOrganisationName: z.string(),
+    propertyName: z.string(),
+    propertyAddress: z.string(),
+    spaceName: z.string().nullable(),
+    contractorName: z.string(),
+    governingQuoteDescription: z.string().openapi({ example: 'Quotation Q-1042 dated 1 Dec 2026 (original)' }),
+    scopeOfWork: z.string(),
+    inclusions: z.string().nullable(),
+    exclusions: z.string().nullable(),
+    amountExclGst: z.string().openapi({ example: '1454.55' }),
+    gstAmount: z.string().openapi({ example: '145.45' }),
+    approvedVariationsAmount: z
+      .string()
+      .nullable()
+      .optional()
+      .openapi({ example: '400.00', description: 'Sum of approved variations; null when none.' }),
+    totalAmount: z.string().openapi({ example: '2000.00', description: 'Authorised total = original amount + approved variations.' }),
+    currencyCode: z.string(),
+    siteContactName: z.string().nullable(),
+    siteAccessInstructions: z.string().nullable(),
+    commencementDate: z.string().nullable(),
+    completionDate: z.string().nullable(),
+    warrantyInfo: z.string().nullable(),
+    conditions: z.string().nullable(),
+    supportingDocumentNames: z.array(z.string()),
+    issuanceDate: z.string().openapi({ example: '2026-12-28' }),
+    issuedByName: z.string(),
+  }),
+);
+
+export const workOrderIssuancePreviewSchema = registry.register(
+  'WorkOrderIssuancePreview',
+  z.object({
+    document: workOrderIssuanceDocumentContentSchema,
+    commercialSummary: commercialSummarySchema,
+    eligibility: contractorEligibilitySchema,
+  }),
+);
+
+export const workOrderIssuanceDeliveryAttemptSchema = registry.register(
+  'WorkOrderIssuanceDeliveryAttempt',
+  z.object({
+    id: z.string(),
+    organisationId: z.string(),
+    workOrderIssuanceDocumentId: z.string(),
+    recipientContractorId: z.string(),
+    recipientEmail: z.string(),
+    attemptedAt: z.string().datetime(),
+    status: z.enum(['SENT', 'FAILED', 'SUPPRESSED']).openapi({
+      description:
+        'SENT = accepted by the mail provider (not proof of mailbox delivery); FAILED = provider rejected/errored; SUPPRESSED = not attempted because outbound email is disabled in this environment.',
+    }),
+    failureReason: z.string().nullable(),
+    performedByUserId: z.string().nullable().openapi({
+      description: 'Null for the automatic send at issuance time; set for a manual resend.',
+    }),
+    issuanceDocument: z.object({ version: z.number().int() }),
+  }),
+);
+
+export const workOrderIssuanceDocumentSchema = registry.register(
+  'WorkOrderIssuanceDocument',
+  z.object({
+    id: z.string(),
+    version: z.number().int(),
+    generatedAt: z.string().datetime(),
+    generatedByUser: z.object({ id: z.string(), firstName: z.string(), lastName: z.string() }),
+  }),
+);
+
+export const workOrderIssuanceDeliveryResultSchema = registry.register(
+  'WorkOrderIssuanceDeliveryResult',
+  z.object({
+    status: z.enum(['SENT', 'FAILED', 'SUPPRESSED']).openapi({
+      description:
+        'SENT = accepted by the mail provider (not proof of mailbox delivery); FAILED = provider rejected/errored; SUPPRESSED = not attempted because outbound email is disabled in this environment.',
+    }),
+    failureReason: z.string().nullable(),
   }),
 );
 

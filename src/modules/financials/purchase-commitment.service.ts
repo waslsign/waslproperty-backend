@@ -163,12 +163,6 @@ export class PurchaseCommitmentService {
     return commitment ? toView(commitment) : null;
   }
 
-  private async getOwnedWorkOrder(organisationId: string, workOrderId: string) {
-    const workOrder = await this.prisma.workOrder.findFirst({ where: { id: workOrderId, organisationId } });
-    if (!workOrder) throw new NotFoundError('Work order not found');
-    return workOrder;
-  }
-
   /** Resolves (and validates) the fund + optional budget line a new
    * commitment should attach to — either explicitly via
    * financialBudgetLineId (whose own fund then governs), or a bare
@@ -214,7 +208,7 @@ export class PurchaseCommitmentService {
     if (!financialBudgetLineId) {
       // No approved budget to compare against at all — treated the same
       // as over-budget-unknown, never a silent $0-available assumption.
-      return this.decideOverBudget(auth, propertyId, overrideReason, 'This property has no approved budget yet.');
+      return this.decideOverBudget(tx, auth, propertyId, overrideReason, 'This property has no approved budget yet.');
     }
 
     const availability = await this.availability.computeForBudgetLine(
@@ -225,7 +219,7 @@ export class PurchaseCommitmentService {
       excludeCommitmentId,
     );
     if ('noApprovedBudget' in availability) {
-      return this.decideOverBudget(auth, propertyId, overrideReason, 'This property has no approved budget yet.');
+      return this.decideOverBudget(tx, auth, propertyId, overrideReason, 'This property has no approved budget yet.');
     }
 
     const remainingAfter = new Prisma.Decimal(availability.available).minus(proposedOutstandingDelta);
@@ -233,6 +227,7 @@ export class PurchaseCommitmentService {
       return { overBudgetWarning: false };
     }
     return this.decideOverBudget(
+      tx,
       auth,
       propertyId,
       overrideReason,
@@ -241,12 +236,13 @@ export class PurchaseCommitmentService {
   }
 
   private async decideOverBudget(
+    tx: Prisma.TransactionClient,
     auth: AuthContext,
     propertyId: string,
     overrideReason: string | undefined,
     message: string,
   ): Promise<{ overBudgetWarning: boolean }> {
-    const configuration = await this.prisma.financialConfiguration.findUnique({ where: { propertyId } });
+    const configuration = await tx.financialConfiguration.findUnique({ where: { propertyId } });
     const mode = configuration?.budgetControlMode ?? 'RESTRICT';
     if (mode === 'WARN') {
       return { overBudgetWarning: true };
@@ -269,18 +265,48 @@ export class PurchaseCommitmentService {
     auth: AuthContext,
     input: CreatePurchaseCommitmentInput,
   ): Promise<PurchaseCommitmentView> {
-    const workOrder = await this.getOwnedWorkOrder(organisationId, input.workOrderId);
+    const { commitmentId, overBudgetWarning } = await this.prisma.$transaction((tx) =>
+      this.createCommitmentWithinTransaction(tx, organisationId, auth, input),
+    );
+
+    const commitment = await this.prisma.purchaseCommitment.findFirst({
+      where: { id: commitmentId, organisationId },
+      include: COMMITMENT_INCLUDE,
+    });
+    if (!commitment) throw new NotFoundError('Purchase commitment not found');
+    return toView(commitment, overBudgetWarning);
+  }
+
+  /**
+   * Tx-composable sibling of createCommitment — see maintenance-m6
+   * architecture design doc §9.1. Callers that already hold an open
+   * transaction (e.g. WorkOrdersService.issueWorkOrder, which must create
+   * the commitment atomically with issuance itself) pass their own `tx`
+   * here instead of going through the public method's own
+   * `this.prisma.$transaction`, so a failure anywhere in the outer
+   * transaction rolls back the commitment too. All reads/writes below use
+   * `tx` exclusively — never `this.prisma` — so nothing here reads outside
+   * the caller's transaction snapshot or locks.
+   */
+  async createCommitmentWithinTransaction(
+    tx: Prisma.TransactionClient,
+    organisationId: string,
+    auth: AuthContext,
+    input: CreatePurchaseCommitmentInput,
+  ): Promise<{ commitmentId: string; overBudgetWarning: boolean }> {
+    const workOrder = await tx.workOrder.findFirst({ where: { id: input.workOrderId, organisationId } });
+    if (!workOrder) throw new NotFoundError('Work order not found');
     // M3 (design doc §10 chokepoint #8) — a commitment represents a real
     // commercial exposure; a DRAFT work order has not yet cleared its own
-    // Approval & Acceptance (or committee) gate to reach READY, so no
-    // encumbrance should exist against the budget for it yet. A CANCELLED
-    // work order never gets a new commitment either.
+    // Approval & Acceptance (or committee) gate to reach READY/ISSUED, so
+    // no encumbrance should exist against the budget for it yet. A
+    // CANCELLED work order never gets a new commitment either.
     if (workOrder.status === 'DRAFT' || workOrder.status === 'CANCELLED') {
       throw new ConflictError(
         `Cannot create a purchase commitment while the work order is ${workOrder.status.toLowerCase()} — it must first reach Ready.`,
       );
     }
-    const existing = await this.prisma.purchaseCommitment.findUnique({ where: { workOrderId: input.workOrderId } });
+    const existing = await tx.purchaseCommitment.findUnique({ where: { workOrderId: input.workOrderId } });
     if (existing) {
       throw new ConflictError(
         'This work order already has a purchase commitment — adjust, release, or cancel the existing one instead of creating a second.',
@@ -291,95 +317,86 @@ export class PurchaseCommitmentService {
       throw new ValidationError('A commitment amount must be positive.');
     }
 
-    const { commitmentId, overBudgetWarning } = await this.prisma.$transaction(async (tx) => {
-      const configuration = await tx.financialConfiguration.findUnique({ where: { propertyId: workOrder.propertyId } });
-      if (!configuration) {
-        throw new ConflictError('Start financial setup for this property before creating a purchase commitment.');
-      }
-      await tx.$queryRaw`SELECT id FROM "financial_configurations" WHERE id = ${configuration.id} FOR UPDATE`;
+    const configuration = await tx.financialConfiguration.findUnique({ where: { propertyId: workOrder.propertyId } });
+    if (!configuration) {
+      throw new ConflictError('Start financial setup for this property before creating a purchase commitment.');
+    }
+    await tx.$queryRaw`SELECT id FROM "financial_configurations" WHERE id = ${configuration.id} FOR UPDATE`;
 
-      const { financialFundId, financialBudgetLineId } = await this.resolveFundAndBudgetLine(
-        tx,
-        organisationId,
-        workOrder.propertyId,
-        input,
-      );
+    const { financialFundId, financialBudgetLineId } = await this.resolveFundAndBudgetLine(
+      tx,
+      organisationId,
+      workOrder.propertyId,
+      input,
+    );
 
-      const { overBudgetWarning } = await this.authorizeAgainstBudget(
-        tx,
-        auth,
+    const { overBudgetWarning } = await this.authorizeAgainstBudget(
+      tx,
+      auth,
+      organisationId,
+      workOrder.propertyId,
+      financialBudgetLineId,
+      amount,
+      input.overrideReason,
+    );
+
+    const commitment = await withPublicReference('PCOM', (publicReference) =>
+      tx.purchaseCommitment.create({
+        data: {
+          publicReference,
+          organisationId,
+          propertyId: workOrder.propertyId,
+          financialConfigurationId: configuration.id,
+          financialFundId,
+          financialBudgetLineId,
+          workOrderId: workOrder.id,
+          originalCommittedAmount: amount,
+          committedAmount: amount,
+          currencyCode: workOrder.currencyCode,
+        },
+      }),
+    );
+
+    await tx.purchaseCommitmentEvent.create({
+      data: {
+        purchaseCommitmentId: commitment.id,
         organisationId,
-        workOrder.propertyId,
-        financialBudgetLineId,
+        propertyId: workOrder.propertyId,
+        eventType: 'CREATED',
         amount,
-        input.overrideReason,
-      );
-
-      const commitment = await withPublicReference('PCOM', (publicReference) =>
-        tx.purchaseCommitment.create({
-          data: {
-            publicReference,
-            organisationId,
-            propertyId: workOrder.propertyId,
-            financialConfigurationId: configuration.id,
-            financialFundId,
-            financialBudgetLineId,
-            workOrderId: workOrder.id,
-            originalCommittedAmount: amount,
-            committedAmount: amount,
-            currencyCode: workOrder.currencyCode,
-          },
-        }),
-      );
-
+        reason: overBudgetWarning ? (input.overrideReason ?? null) : null,
+        performedByUserId: auth.userId,
+        sourceType: 'MANUAL',
+        sourceId: randomUUID(),
+      },
+    });
+    if (overBudgetWarning && input.overrideReason) {
       await tx.purchaseCommitmentEvent.create({
         data: {
           purchaseCommitmentId: commitment.id,
           organisationId,
           propertyId: workOrder.propertyId,
-          eventType: 'CREATED',
+          eventType: 'OVERRIDE_APPLIED',
           amount,
-          reason: overBudgetWarning ? (input.overrideReason ?? null) : null,
+          reason: input.overrideReason,
           performedByUserId: auth.userId,
           sourceType: 'MANUAL',
           sourceId: randomUUID(),
         },
       });
-      if (overBudgetWarning && input.overrideReason) {
-        await tx.purchaseCommitmentEvent.create({
-          data: {
-            purchaseCommitmentId: commitment.id,
-            organisationId,
-            propertyId: workOrder.propertyId,
-            eventType: 'OVERRIDE_APPLIED',
-            amount,
-            reason: input.overrideReason,
-            performedByUserId: auth.userId,
-            sourceType: 'MANUAL',
-            sourceId: randomUUID(),
-          },
-        });
-      }
+    }
 
-      await recordActivity(tx, {
-        organisationId,
-        propertyId: workOrder.propertyId,
-        actorUserId: auth.userId,
-        eventType: 'PURCHASE_COMMITMENT_CREATED',
-        entityType: 'PurchaseCommitment',
-        entityId: commitment.id,
-        title: `Purchase commitment created: ${commitment.publicReference} (${amount.toFixed(2)})`,
-      });
-
-      return { commitmentId: commitment.id, overBudgetWarning };
+    await recordActivity(tx, {
+      organisationId,
+      propertyId: workOrder.propertyId,
+      actorUserId: auth.userId,
+      eventType: 'PURCHASE_COMMITMENT_CREATED',
+      entityType: 'PurchaseCommitment',
+      entityId: commitment.id,
+      title: `Purchase commitment created: ${commitment.publicReference} (${amount.toFixed(2)})`,
     });
 
-    const commitment = await this.prisma.purchaseCommitment.findFirst({
-      where: { id: commitmentId, organisationId },
-      include: COMMITMENT_INCLUDE,
-    });
-    if (!commitment) throw new NotFoundError('Purchase commitment not found');
-    return toView(commitment, overBudgetWarning);
+    return { commitmentId: commitment.id, overBudgetWarning };
   }
 
   async adjustCommitment(
@@ -396,92 +413,9 @@ export class PurchaseCommitmentService {
       throw new ValidationError('An adjustment must be non-zero.');
     }
 
-    const overBudgetWarning = await this.prisma.$transaction(async (tx) => {
-      const commitment = await tx.purchaseCommitment.findFirst({ where: { id, organisationId } });
-      if (!commitment) throw new NotFoundError('Purchase commitment not found');
-      if (commitment.status !== 'OPEN') {
-        throw new ConflictError(`This commitment is ${commitment.status} and can no longer be adjusted.`);
-      }
-      await tx.$queryRaw`SELECT id FROM "purchase_commitments" WHERE id = ${commitment.id} FOR UPDATE`;
-
-      const configuration = await tx.financialConfiguration.findUnique({ where: { propertyId: commitment.propertyId } });
-      if (configuration) {
-        await tx.$queryRaw`SELECT id FROM "financial_configurations" WHERE id = ${configuration.id} FOR UPDATE`;
-      }
-
-      const newOutstanding = outstandingOf(commitment).plus(deltaAmount);
-      if (newOutstanding.lessThan(0)) {
-        throw new ValidationError('This adjustment would make the outstanding commitment negative.');
-      }
-
-      let overBudgetWarning = false;
-      if (deltaAmount.greaterThan(0)) {
-        // excludeCommitmentId makes `available` exclude this commitment's
-        // entire existing exposure, not just the delta — so what must fit
-        // within that headroom is the new TOTAL outstanding, not the delta
-        // alone, or an already-over-budget commitment could be bumped up
-        // further without ever re-triggering the check.
-        ({ overBudgetWarning } = await this.authorizeAgainstBudget(
-          tx,
-          auth,
-          organisationId,
-          commitment.propertyId,
-          commitment.financialBudgetLineId,
-          newOutstanding,
-          input.overrideReason,
-          commitment.id,
-        ));
-      }
-
-      await tx.purchaseCommitment.update({
-        where: { id: commitment.id },
-        data: {
-          committedAmount: commitment.committedAmount.plus(deltaAmount),
-          status: newOutstanding.lessThanOrEqualTo(0) ? 'CLOSED' : 'OPEN',
-        },
-      });
-
-      await tx.purchaseCommitmentEvent.create({
-        data: {
-          purchaseCommitmentId: commitment.id,
-          organisationId,
-          propertyId: commitment.propertyId,
-          eventType: 'ADJUSTED',
-          amount: deltaAmount,
-          reason: input.reason,
-          performedByUserId: auth.userId,
-          sourceType: 'MANUAL',
-          sourceId: randomUUID(),
-        },
-      });
-      if (overBudgetWarning && input.overrideReason) {
-        await tx.purchaseCommitmentEvent.create({
-          data: {
-            purchaseCommitmentId: commitment.id,
-            organisationId,
-            propertyId: commitment.propertyId,
-            eventType: 'OVERRIDE_APPLIED',
-            amount: deltaAmount,
-            reason: input.overrideReason,
-            performedByUserId: auth.userId,
-            sourceType: 'MANUAL',
-            sourceId: randomUUID(),
-          },
-        });
-      }
-
-      await recordActivity(tx, {
-        organisationId,
-        propertyId: commitment.propertyId,
-        actorUserId: auth.userId,
-        eventType: 'PURCHASE_COMMITMENT_ADJUSTED',
-        entityType: 'PurchaseCommitment',
-        entityId: commitment.id,
-        title: `Purchase commitment adjusted: ${commitment.publicReference} (${deltaAmount.toFixed(2)})`,
-      });
-
-      return overBudgetWarning;
-    });
+    const overBudgetWarning = await this.prisma.$transaction((tx) =>
+      this.adjustCommitmentWithinTransaction(tx, organisationId, auth, id, input),
+    );
 
     const commitment = await this.prisma.purchaseCommitment.findFirst({
       where: { id, organisationId },
@@ -489,6 +423,108 @@ export class PurchaseCommitmentService {
     });
     if (!commitment) throw new NotFoundError('Purchase commitment not found');
     return toView(commitment, overBudgetWarning);
+  }
+
+  /** Tx-composable sibling of adjustCommitment — see createCommitmentWithinTransaction's doc comment. */
+  async adjustCommitmentWithinTransaction(
+    tx: Prisma.TransactionClient,
+    organisationId: string,
+    auth: AuthContext,
+    id: string,
+    input: AdjustPurchaseCommitmentInput,
+  ): Promise<boolean> {
+    if (!input.reason.trim()) {
+      throw new ValidationError('An adjustment requires a reason.');
+    }
+    const deltaAmount = new Prisma.Decimal(input.deltaAmount);
+    if (deltaAmount.isZero()) {
+      throw new ValidationError('An adjustment must be non-zero.');
+    }
+
+    const commitment = await tx.purchaseCommitment.findFirst({ where: { id, organisationId } });
+    if (!commitment) throw new NotFoundError('Purchase commitment not found');
+    if (commitment.status !== 'OPEN') {
+      throw new ConflictError(`This commitment is ${commitment.status} and can no longer be adjusted.`);
+    }
+    await tx.$queryRaw`SELECT id FROM "purchase_commitments" WHERE id = ${commitment.id} FOR UPDATE`;
+
+    const configuration = await tx.financialConfiguration.findUnique({ where: { propertyId: commitment.propertyId } });
+    if (configuration) {
+      await tx.$queryRaw`SELECT id FROM "financial_configurations" WHERE id = ${configuration.id} FOR UPDATE`;
+    }
+
+    const newOutstanding = outstandingOf(commitment).plus(deltaAmount);
+    if (newOutstanding.lessThan(0)) {
+      throw new ValidationError('This adjustment would make the outstanding commitment negative.');
+    }
+
+    let overBudgetWarning = false;
+    if (deltaAmount.greaterThan(0)) {
+      // excludeCommitmentId makes `available` exclude this commitment's
+      // entire existing exposure, not just the delta — so what must fit
+      // within that headroom is the new TOTAL outstanding, not the delta
+      // alone, or an already-over-budget commitment could be bumped up
+      // further without ever re-triggering the check.
+      ({ overBudgetWarning } = await this.authorizeAgainstBudget(
+        tx,
+        auth,
+        organisationId,
+        commitment.propertyId,
+        commitment.financialBudgetLineId,
+        newOutstanding,
+        input.overrideReason,
+        commitment.id,
+      ));
+    }
+
+    await tx.purchaseCommitment.update({
+      where: { id: commitment.id },
+      data: {
+        committedAmount: commitment.committedAmount.plus(deltaAmount),
+        status: newOutstanding.lessThanOrEqualTo(0) ? 'CLOSED' : 'OPEN',
+      },
+    });
+
+    await tx.purchaseCommitmentEvent.create({
+      data: {
+        purchaseCommitmentId: commitment.id,
+        organisationId,
+        propertyId: commitment.propertyId,
+        eventType: 'ADJUSTED',
+        amount: deltaAmount,
+        reason: input.reason,
+        performedByUserId: auth.userId,
+        sourceType: 'MANUAL',
+        sourceId: randomUUID(),
+      },
+    });
+    if (overBudgetWarning && input.overrideReason) {
+      await tx.purchaseCommitmentEvent.create({
+        data: {
+          purchaseCommitmentId: commitment.id,
+          organisationId,
+          propertyId: commitment.propertyId,
+          eventType: 'OVERRIDE_APPLIED',
+          amount: deltaAmount,
+          reason: input.overrideReason,
+          performedByUserId: auth.userId,
+          sourceType: 'MANUAL',
+          sourceId: randomUUID(),
+        },
+      });
+    }
+
+    await recordActivity(tx, {
+      organisationId,
+      propertyId: commitment.propertyId,
+      actorUserId: auth.userId,
+      eventType: 'PURCHASE_COMMITMENT_ADJUSTED',
+      entityType: 'PurchaseCommitment',
+      entityId: commitment.id,
+      title: `Purchase commitment adjusted: ${commitment.publicReference} (${deltaAmount.toFixed(2)})`,
+    });
+
+    return overBudgetWarning;
   }
 
   async consumeCommitment(
@@ -566,67 +602,180 @@ export class PurchaseCommitmentService {
     return this.get(organisationId, id);
   }
 
+  /**
+   * M6 (design doc §11) — applies a commitment-amount change that a
+   * SEPARATE approval workflow has already authorised (a Work Order
+   * variation reaching APPROVED — see WorkOrderVariationsService's
+   * recordAuthorised, this method's only caller). Deliberately never
+   * re-runs authorizeAgainstBudget/decideOverBudget: that interactive
+   * gate exists for a manually-initiated adjustCommitment call with a
+   * live user able to supply an override reason, which a variation's own
+   * workflow completion (sometimes system-triggered — e.g. a committee
+   * decision or a WaslSign signature webhook, with no live actor at all)
+   * can never provide. The variation's own resolveVariationApprovalRequirement
+   * already re-evaluates over-budget-triggered committee escalation
+   * against the correct revised total before it can ever reach APPROVED
+   * (see that method's own doc comment) — re-gating the same expenditure
+   * a second time here, through a differently-scoped financials.approve
+   * check, would block an already-authorised variation on a redundant
+   * permission a committee decision has no way to satisfy. Never blocks
+   * on insufficient budget; the only hard guard kept is the structural
+   * one (never a negative outstanding amount) every other adjustment path
+   * also enforces.
+   */
+  async applyAuthorisedAdjustmentWithinTransaction(
+    tx: Prisma.TransactionClient,
+    organisationId: string,
+    commitmentId: string,
+    deltaAmount: Prisma.Decimal,
+    reason: string,
+    performedByUserId: string | null,
+    /** The variation's own id — a deterministic idempotency key, not a
+     * fresh randomUUID() per call. recordAuthorised's own caller
+     * (approve()/approveViaCommitteeDecision()) checks
+     * `approvalStatus !== 'PENDING'` using an object read before its own
+     * transaction opens, with no row lock — a pre-existing race in this
+     * codebase (QuotesService.approve() has the same shape), out of scope
+     * to fix here, but one a concurrent duplicate call through this method
+     * must never be allowed to double-apply. Exactly one ADJUSTED event
+     * should ever exist per variation-approval, so (sourceType, sourceId,
+     * sourceEventVersion) = ('WORK_ORDER_VARIATION', variation.id, 1) is
+     * the correct compound key — same pattern consumeCommitment already
+     * uses for its own idempotency.
+     */
+    sourceId: string,
+  ): Promise<void> {
+    const commitment = await tx.purchaseCommitment.findFirst({ where: { id: commitmentId, organisationId } });
+    if (!commitment) throw new NotFoundError('Purchase commitment not found');
+    await tx.$queryRaw`SELECT id FROM "purchase_commitments" WHERE id = ${commitment.id} FOR UPDATE`;
+
+    const sourceType = 'WORK_ORDER_VARIATION';
+    const sourceEventVersion = 1;
+    const existingEvent = await tx.purchaseCommitmentEvent.findUnique({
+      where: {
+        purchaseCommitmentId_sourceType_sourceId_sourceEventVersion: {
+          purchaseCommitmentId: commitment.id,
+          sourceType,
+          sourceId,
+          sourceEventVersion,
+        },
+      },
+    });
+    if (existingEvent) return; // already applied — idempotent no-op
+
+    if (commitment.status !== 'OPEN') {
+      throw new ConflictError(`This commitment is ${commitment.status} and can no longer be adjusted.`);
+    }
+
+    const newOutstanding = outstandingOf(commitment).plus(deltaAmount);
+    if (newOutstanding.lessThan(0)) {
+      throw new ValidationError('This adjustment would make the outstanding commitment negative.');
+    }
+
+    await tx.purchaseCommitment.update({
+      where: { id: commitment.id },
+      data: {
+        committedAmount: commitment.committedAmount.plus(deltaAmount),
+        status: newOutstanding.lessThanOrEqualTo(0) ? 'CLOSED' : 'OPEN',
+      },
+    });
+
+    await tx.purchaseCommitmentEvent.create({
+      data: {
+        purchaseCommitmentId: commitment.id,
+        organisationId,
+        propertyId: commitment.propertyId,
+        eventType: 'ADJUSTED',
+        amount: deltaAmount,
+        reason,
+        performedByUserId,
+        sourceType,
+        sourceId,
+        sourceEventVersion,
+      },
+    });
+
+    await recordActivity(tx, {
+      organisationId,
+      propertyId: commitment.propertyId,
+      actorUserId: performedByUserId,
+      eventType: 'PURCHASE_COMMITMENT_ADJUSTED',
+      entityType: 'PurchaseCommitment',
+      entityId: commitment.id,
+      title: `Purchase commitment adjusted: ${commitment.publicReference} (${deltaAmount.toFixed(2)})`,
+      description: reason,
+    });
+  }
+
   async releaseCommitment(
     organisationId: string,
     auth: AuthContext,
     id: string,
     input: ReleaseOrCancelPurchaseCommitmentInput,
   ): Promise<PurchaseCommitmentView> {
+    await this.prisma.$transaction((tx) => this.releaseCommitmentWithinTransaction(tx, organisationId, auth, id, input));
+    return this.get(organisationId, id);
+  }
+
+  /** Tx-composable sibling of releaseCommitment — see createCommitmentWithinTransaction's doc comment. */
+  async releaseCommitmentWithinTransaction(
+    tx: Prisma.TransactionClient,
+    organisationId: string,
+    auth: AuthContext,
+    id: string,
+    input: ReleaseOrCancelPurchaseCommitmentInput,
+  ): Promise<void> {
     if (!input.reason.trim()) {
       throw new ValidationError('A release requires a reason.');
     }
 
-    await this.prisma.$transaction(async (tx) => {
-      const commitment = await tx.purchaseCommitment.findFirst({ where: { id, organisationId } });
-      if (!commitment) throw new NotFoundError('Purchase commitment not found');
-      if (commitment.status !== 'OPEN') {
-        throw new ConflictError(`This commitment is ${commitment.status} and can no longer be released.`);
-      }
-      await tx.$queryRaw`SELECT id FROM "purchase_commitments" WHERE id = ${commitment.id} FOR UPDATE`;
+    const commitment = await tx.purchaseCommitment.findFirst({ where: { id, organisationId } });
+    if (!commitment) throw new NotFoundError('Purchase commitment not found');
+    if (commitment.status !== 'OPEN') {
+      throw new ConflictError(`This commitment is ${commitment.status} and can no longer be released.`);
+    }
+    await tx.$queryRaw`SELECT id FROM "purchase_commitments" WHERE id = ${commitment.id} FOR UPDATE`;
 
-      const outstanding = outstandingOf(commitment);
-      const amount = input.amount ? new Prisma.Decimal(input.amount) : outstanding;
-      if (amount.lessThanOrEqualTo(0)) {
-        throw new ValidationError('A release amount must be positive.');
-      }
-      if (amount.greaterThan(outstanding)) {
-        throw new ValidationError(`This would release more than the outstanding commitment (${outstanding.toFixed(2)}).`);
-      }
+    const outstanding = outstandingOf(commitment);
+    const amount = input.amount ? new Prisma.Decimal(input.amount) : outstanding;
+    if (amount.lessThanOrEqualTo(0)) {
+      throw new ValidationError('A release amount must be positive.');
+    }
+    if (amount.greaterThan(outstanding)) {
+      throw new ValidationError(`This would release more than the outstanding commitment (${outstanding.toFixed(2)}).`);
+    }
 
-      const newReleased = commitment.releasedAmount.plus(amount);
-      const newOutstanding = outstanding.minus(amount);
+    const newReleased = commitment.releasedAmount.plus(amount);
+    const newOutstanding = outstanding.minus(amount);
 
-      await tx.purchaseCommitment.update({
-        where: { id: commitment.id },
-        data: { releasedAmount: newReleased, status: newOutstanding.lessThanOrEqualTo(0) ? 'CLOSED' : 'OPEN' },
-      });
-
-      await tx.purchaseCommitmentEvent.create({
-        data: {
-          purchaseCommitmentId: commitment.id,
-          organisationId,
-          propertyId: commitment.propertyId,
-          eventType: 'RELEASED',
-          amount: amount.negated(),
-          reason: input.reason,
-          performedByUserId: auth.userId,
-          sourceType: 'MANUAL',
-          sourceId: randomUUID(),
-        },
-      });
-
-      await recordActivity(tx, {
-        organisationId,
-        propertyId: commitment.propertyId,
-        actorUserId: auth.userId,
-        eventType: 'PURCHASE_COMMITMENT_RELEASED',
-        entityType: 'PurchaseCommitment',
-        entityId: commitment.id,
-        title: `Purchase commitment released: ${commitment.publicReference} (${amount.toFixed(2)})`,
-      });
+    await tx.purchaseCommitment.update({
+      where: { id: commitment.id },
+      data: { releasedAmount: newReleased, status: newOutstanding.lessThanOrEqualTo(0) ? 'CLOSED' : 'OPEN' },
     });
 
-    return this.get(organisationId, id);
+    await tx.purchaseCommitmentEvent.create({
+      data: {
+        purchaseCommitmentId: commitment.id,
+        organisationId,
+        propertyId: commitment.propertyId,
+        eventType: 'RELEASED',
+        amount: amount.negated(),
+        reason: input.reason,
+        performedByUserId: auth.userId,
+        sourceType: 'MANUAL',
+        sourceId: randomUUID(),
+      },
+    });
+
+    await recordActivity(tx, {
+      organisationId,
+      propertyId: commitment.propertyId,
+      actorUserId: auth.userId,
+      eventType: 'PURCHASE_COMMITMENT_RELEASED',
+      entityType: 'PurchaseCommitment',
+      entityId: commitment.id,
+      title: `Purchase commitment released: ${commitment.publicReference} (${amount.toFixed(2)})`,
+    });
   }
 
   async cancelCommitment(
@@ -635,50 +784,58 @@ export class PurchaseCommitmentService {
     id: string,
     input: ReleaseOrCancelPurchaseCommitmentInput,
   ): Promise<PurchaseCommitmentView> {
+    await this.prisma.$transaction((tx) => this.cancelCommitmentWithinTransaction(tx, organisationId, auth, id, input));
+    return this.get(organisationId, id);
+  }
+
+  /** Tx-composable sibling of cancelCommitment — see createCommitmentWithinTransaction's doc comment. */
+  async cancelCommitmentWithinTransaction(
+    tx: Prisma.TransactionClient,
+    organisationId: string,
+    auth: AuthContext,
+    id: string,
+    input: ReleaseOrCancelPurchaseCommitmentInput,
+  ): Promise<void> {
     if (!input.reason.trim()) {
       throw new ValidationError('A cancellation requires a reason.');
     }
 
-    await this.prisma.$transaction(async (tx) => {
-      const commitment = await tx.purchaseCommitment.findFirst({ where: { id, organisationId } });
-      if (!commitment) throw new NotFoundError('Purchase commitment not found');
-      if (commitment.status !== 'OPEN') {
-        throw new ConflictError(`This commitment is already ${commitment.status}.`);
-      }
-      await tx.$queryRaw`SELECT id FROM "purchase_commitments" WHERE id = ${commitment.id} FOR UPDATE`;
+    const commitment = await tx.purchaseCommitment.findFirst({ where: { id, organisationId } });
+    if (!commitment) throw new NotFoundError('Purchase commitment not found');
+    if (commitment.status !== 'OPEN') {
+      throw new ConflictError(`This commitment is already ${commitment.status}.`);
+    }
+    await tx.$queryRaw`SELECT id FROM "purchase_commitments" WHERE id = ${commitment.id} FOR UPDATE`;
 
-      const outstanding = outstandingOf(commitment);
+    const outstanding = outstandingOf(commitment);
 
-      await tx.purchaseCommitment.update({
-        where: { id: commitment.id },
-        data: { releasedAmount: commitment.releasedAmount.plus(outstanding), status: 'CANCELLED' },
-      });
-
-      await tx.purchaseCommitmentEvent.create({
-        data: {
-          purchaseCommitmentId: commitment.id,
-          organisationId,
-          propertyId: commitment.propertyId,
-          eventType: 'CANCELLED',
-          amount: outstanding.negated(),
-          reason: input.reason,
-          performedByUserId: auth.userId,
-          sourceType: 'MANUAL',
-          sourceId: randomUUID(),
-        },
-      });
-
-      await recordActivity(tx, {
-        organisationId,
-        propertyId: commitment.propertyId,
-        actorUserId: auth.userId,
-        eventType: 'PURCHASE_COMMITMENT_CANCELLED',
-        entityType: 'PurchaseCommitment',
-        entityId: commitment.id,
-        title: `Purchase commitment cancelled: ${commitment.publicReference}`,
-      });
+    await tx.purchaseCommitment.update({
+      where: { id: commitment.id },
+      data: { releasedAmount: commitment.releasedAmount.plus(outstanding), status: 'CANCELLED' },
     });
 
-    return this.get(organisationId, id);
+    await tx.purchaseCommitmentEvent.create({
+      data: {
+        purchaseCommitmentId: commitment.id,
+        organisationId,
+        propertyId: commitment.propertyId,
+        eventType: 'CANCELLED',
+        amount: outstanding.negated(),
+        reason: input.reason,
+        performedByUserId: auth.userId,
+        sourceType: 'MANUAL',
+        sourceId: randomUUID(),
+      },
+    });
+
+    await recordActivity(tx, {
+      organisationId,
+      propertyId: commitment.propertyId,
+      actorUserId: auth.userId,
+      eventType: 'PURCHASE_COMMITMENT_CANCELLED',
+      entityType: 'PurchaseCommitment',
+      entityId: commitment.id,
+      title: `Purchase commitment cancelled: ${commitment.publicReference}`,
+    });
   }
 }

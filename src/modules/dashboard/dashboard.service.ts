@@ -64,7 +64,7 @@ export type { AttentionItem, AttentionItemType, AttentionSeverity };
  *   assigned properties, never a peek at the whole organisation.
  */
 
-const ACTIVE_WORK_ORDER_STATUSES: WorkOrderStatus[] = ['READY', 'SCHEDULED', 'IN_PROGRESS'];
+const ACTIVE_WORK_ORDER_STATUSES: WorkOrderStatus[] = ['READY', 'ISSUED', 'SCHEDULED', 'IN_PROGRESS'];
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 

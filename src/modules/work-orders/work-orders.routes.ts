@@ -12,12 +12,20 @@ import {
 import { getPrismaClient } from '../../lib/prisma.js';
 import { asyncHandler } from '../../middlewares/asyncHandler.js';
 import {
+  acknowledgeWorkOrder,
   assignWorkOrderContractor,
+  cancelWorkOrder,
   createWorkOrder,
+  downloadWorkOrderIssuanceDocument,
   getWorkOrder,
   getWorkOrderByMaintenanceRequest,
   getWorkOrderContractorEligibility,
+  issueWorkOrder,
+  listWorkOrderIssuanceDeliveryAttempts,
+  listWorkOrderIssuanceDocuments,
   listWorkOrders,
+  previewWorkOrderIssuance,
+  resendWorkOrderIssuanceDocument,
   updateWorkOrderCost,
   updateWorkOrderStatus,
 } from './work-orders.controller.js';
@@ -81,4 +89,57 @@ workOrdersRouter.patch(
   resolveWorkOrderReference('id'),
   requireCapability('work_orders.manage', fromWorkOrderParam('id')),
   asyncHandler(updateWorkOrderCost),
+);
+// M6 — formal issuance is gated by its own capability (work_orders.issue),
+// distinct from work_orders.manage, mirroring quotes.approve's existing
+// separation of "manage the day-to-day record" from "the step that
+// creates a real financial commitment" — see capabilities.ts's own doc
+// comment on this capability.
+workOrdersRouter.get(
+  '/:id/issuance/preview',
+  resolveWorkOrderReference('id'),
+  requireCapability('work_orders.issue', fromWorkOrderParam('id')),
+  asyncHandler(previewWorkOrderIssuance),
+);
+workOrdersRouter.post(
+  '/:id/issuance',
+  resolveWorkOrderReference('id'),
+  requireCapability('work_orders.issue', fromWorkOrderParam('id')),
+  asyncHandler(issueWorkOrder),
+);
+workOrdersRouter.get(
+  '/:id/issuance/delivery-attempts',
+  resolveWorkOrderReference('id'),
+  requireCapability('work_orders.issue', fromWorkOrderParam('id')),
+  asyncHandler(listWorkOrderIssuanceDeliveryAttempts),
+);
+workOrdersRouter.post(
+  '/:id/issuance/resend',
+  resolveWorkOrderReference('id'),
+  requireCapability('work_orders.issue', fromWorkOrderParam('id')),
+  asyncHandler(resendWorkOrderIssuanceDocument),
+);
+workOrdersRouter.post(
+  '/:id/issuance/acknowledgement',
+  resolveWorkOrderReference('id'),
+  requireCapability('work_orders.issue', fromWorkOrderParam('id')),
+  asyncHandler(acknowledgeWorkOrder),
+);
+workOrdersRouter.get(
+  '/:id/issuance/documents',
+  resolveWorkOrderReference('id'),
+  requireCapability('work_orders.view', fromWorkOrderParam('id')),
+  asyncHandler(listWorkOrderIssuanceDocuments),
+);
+workOrdersRouter.get(
+  '/:id/issuance/documents/:documentId/download',
+  resolveWorkOrderReference('id'),
+  requireCapability('work_orders.view', fromWorkOrderParam('id')),
+  asyncHandler(downloadWorkOrderIssuanceDocument),
+);
+workOrdersRouter.post(
+  '/:id/cancel',
+  resolveWorkOrderReference('id'),
+  requireCapability('work_orders.manage', fromWorkOrderParam('id')),
+  asyncHandler(cancelWorkOrder),
 );

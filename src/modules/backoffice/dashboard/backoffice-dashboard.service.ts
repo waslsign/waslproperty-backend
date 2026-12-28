@@ -1,6 +1,6 @@
 import type { PrismaClient } from '@prisma/client';
 
-const ACTIVE_WORK_ORDER_STATUSES = ['READY', 'SCHEDULED', 'IN_PROGRESS'] as const;
+const ACTIVE_WORK_ORDER_STATUSES = ['READY', 'ISSUED', 'SCHEDULED', 'IN_PROGRESS'] as const;
 const OPEN_REQUEST_STATUSES = ['NEW', 'UNDER_REVIEW', 'IN_PROGRESS'] as const;
 
 /** Real platform-wide counts only — never a fabricated metric (no revenue,

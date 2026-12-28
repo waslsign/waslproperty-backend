@@ -568,8 +568,8 @@ async function findContractorCredentialsPendingVerification(
  * still-open or upcoming work order whose assigned contractor is no
  * longer eligible for it right now, which nothing else in this engine
  * would surface (assignment itself was validated at the time, not since).
- * Capped and scoped to SCHEDULED/IN_PROGRESS only (genuinely upcoming/
- * active work, not every historical DRAFT) to keep this bounded.
+ * Capped and scoped to ISSUED/SCHEDULED/IN_PROGRESS only (genuinely
+ * upcoming/active work, not every historical DRAFT) to keep this bounded.
  */
 async function findWorkOrderContractorNoLongerEligible(
   prisma: PrismaClient,
@@ -579,7 +579,7 @@ async function findWorkOrderContractorNoLongerEligible(
   const candidates = await prisma.workOrder.findMany({
     where: {
       organisationId,
-      status: { in: ['SCHEDULED', 'IN_PROGRESS'] },
+      status: { in: ['ISSUED', 'SCHEDULED', 'IN_PROGRESS'] },
       contractorId: { not: null },
     },
     select: {

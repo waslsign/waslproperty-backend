@@ -11,7 +11,7 @@ const STAFF_PREVIEW_LIMIT = 5;
 const PROPERTIES_PREVIEW_LIMIT = 5;
 const ACTIVITY_PREVIEW_LIMIT = 5;
 const OPEN_REQUEST_STATUSES = ['NEW', 'UNDER_REVIEW', 'IN_PROGRESS'] as const;
-const ACTIVE_WORK_ORDER_STATUSES = ['READY', 'SCHEDULED', 'IN_PROGRESS'] as const;
+const ACTIVE_WORK_ORDER_STATUSES = ['READY', 'ISSUED', 'SCHEDULED', 'IN_PROGRESS'] as const;
 
 export class BackofficeOrganisationsService {
   constructor(private readonly prisma: PrismaClient) {}

@@ -74,6 +74,12 @@ export async function resetDb() {
     // down.
     testPrisma.purchaseCommitmentEvent.deleteMany(),
     testPrisma.purchaseCommitment.deleteMany(),
+    // M6 — work_order_issuance_delivery_attempts references
+    // work_order_issuance_documents, which references work_orders — both
+    // must go before workOrder.deleteMany() below, same reasoning as the
+    // purchase-commitment pair just above.
+    testPrisma.workOrderIssuanceDeliveryAttempt.deleteMany(),
+    testPrisma.workOrderIssuanceDocument.deleteMany(),
     testPrisma.notification.deleteMany(),
     testPrisma.communicationDelivery.deleteMany(),
     testPrisma.communicationRecipient.deleteMany(),

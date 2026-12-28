@@ -125,10 +125,11 @@ describe('work orders', () => {
       .post('/api/v1/work-orders')
       .set(authHeader(accessToken))
       .send(payload);
-    await request(app)
-      .patch(`/api/v1/work-orders/${first.body.id}/status`)
+    const cancelRes = await request(app)
+      .post(`/api/v1/work-orders/${first.body.id}/cancel`)
       .set(authHeader(accessToken))
-      .send({ status: 'CANCELLED' });
+      .send({ reason: 'Raised in error' });
+    expect(cancelRes.status).toBe(200);
 
     const second = await request(app)
       .post('/api/v1/work-orders')
