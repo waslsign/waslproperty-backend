@@ -945,9 +945,8 @@ pushed.
 
 - **M6 (first pass):** backend `6000d42` (on top of `8ee27f2`) plus `5914eaa`, which records its
   hash; frontend `c3137f2` (on top of `9852af6`).
-- **M6 final remediation:** backend _(hash recorded by the follow-up commit)_ (on top of `5914eaa`), plus the
-  follow-up commit that records these hashes; frontend `afbe978` (on top of
-  `c3137f2`).
+- **M6 final remediation:** backend `5e5eeb3` (on top of `5914eaa`), plus the follow-up commit
+  that records these hashes; frontend `afbe978` (on top of `c3137f2`).
 
 `docs/marketing/waslprop-capabilities-brochure/` (untracked, unrelated) is deliberately not
 included.
