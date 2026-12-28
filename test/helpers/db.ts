@@ -73,11 +73,17 @@ export async function resetDb() {
     // financialBudgetLine/financialFund/financialConfiguration further
     // down.
     testPrisma.purchaseCommitmentEvent.deleteMany(),
+    // M6 final remediation — references purchase_commitments and
+    // work_orders, so it goes before both.
+    testPrisma.workOrderCancellationAssessment.deleteMany(),
     testPrisma.purchaseCommitment.deleteMany(),
     // M6 — work_order_issuance_delivery_attempts references
     // work_order_issuance_documents, which references work_orders — both
     // must go before workOrder.deleteMany() below, same reasoning as the
     // purchase-commitment pair just above.
+    // M6 final remediation — contractor document access tokens reference
+    // delivery attempts, issuance documents, work orders and contractors.
+    testPrisma.workOrderDocumentAccessToken.deleteMany(),
     testPrisma.workOrderIssuanceDeliveryAttempt.deleteMany(),
     testPrisma.workOrderIssuanceDocument.deleteMany(),
     testPrisma.notification.deleteMany(),

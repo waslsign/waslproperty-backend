@@ -24,6 +24,7 @@ import { workOrderVariationsRouter } from '../../modules/work-orders/work-order-
 import { savedAudiencesRouter } from '../../modules/saved-audiences/saved-audiences.routes.js';
 import { spacesRouter } from '../../modules/spaces/spaces.routes.js';
 import { workOrdersRouter } from '../../modules/work-orders/work-orders.routes.js';
+import { workOrderDocumentAccessRouter } from '../../modules/work-orders/work-order-document-access.routes.js';
 
 export const apiV1Router = Router();
 
@@ -56,3 +57,5 @@ apiV1Router.use('/purchase-commitments', purchaseCommitmentsRouter);
 apiV1Router.use('/committee-approval-requests', committeeRouter);
 apiV1Router.use('/committee/approval-requests', committeePortalRouter);
 apiV1Router.use('/committee-approval', committeeExternalAccessRouter);
+// M6 final remediation (design doc §20.8) — public contractor document link.
+apiV1Router.use('/work-order-documents', workOrderDocumentAccessRouter);

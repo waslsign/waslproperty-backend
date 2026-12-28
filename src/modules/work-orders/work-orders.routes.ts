@@ -19,13 +19,17 @@ import {
   downloadWorkOrderIssuanceDocument,
   getWorkOrder,
   getWorkOrderByMaintenanceRequest,
+  getWorkOrderCancellationAssessment,
   getWorkOrderContractorEligibility,
   issueWorkOrder,
   listWorkOrderIssuanceDeliveryAttempts,
   listWorkOrderIssuanceDocuments,
   listWorkOrders,
+  listWorkOrderDocumentAccessTokens,
   previewWorkOrderIssuance,
   resendWorkOrderIssuanceDocument,
+  retryWorkOrderIssuanceDocumentGeneration,
+  revokeWorkOrderDocumentAccessTokens,
   updateWorkOrderCost,
   updateWorkOrderStatus,
 } from './work-orders.controller.js';
@@ -90,6 +94,12 @@ workOrdersRouter.patch(
   requireCapability('work_orders.manage', fromWorkOrderParam('id')),
   asyncHandler(updateWorkOrderCost),
 );
+// M6 final remediation (design doc §20.1) — by default only
+// PROPERTY_MANAGER (a property role) and the ORGANISATION roles OWNER/ADMIN
+// hold work_orders.issue. OrgRole.OWNER (the customer organisation's
+// owner) is NOT PropertyRole.OWNER (a lot owner / resident property
+// owner), which — like COMMITTEE_MEMBER, TENANT, RESIDENT, AGENT and
+// FACILITY_MANAGER — never receives it by default.
 // M6 — formal issuance is gated by its own capability (work_orders.issue),
 // distinct from work_orders.manage, mirroring quotes.approve's existing
 // separation of "manage the day-to-day record" from "the step that
@@ -137,9 +147,42 @@ workOrdersRouter.get(
   requireCapability('work_orders.view', fromWorkOrderParam('id')),
   asyncHandler(downloadWorkOrderIssuanceDocument),
 );
+// M6 final remediation (design doc §20.4) — a FAILED revised document
+// version is re-queued for generation (and automatic delivery).
+workOrdersRouter.post(
+  '/:id/issuance/documents/:documentId/retry-generation',
+  resolveWorkOrderReference('id'),
+  requireCapability('work_orders.issue', fromWorkOrderParam('id')),
+  asyncHandler(retryWorkOrderIssuanceDocumentGeneration),
+);
+// M6 final remediation (design doc §20.8) — contractor document links
+// (state only, never token values) and staff revocation.
+workOrdersRouter.get(
+  '/:id/issuance/access-tokens',
+  resolveWorkOrderReference('id'),
+  requireCapability('work_orders.issue', fromWorkOrderParam('id')),
+  asyncHandler(listWorkOrderDocumentAccessTokens),
+);
+workOrdersRouter.post(
+  '/:id/issuance/access-tokens/revoke',
+  resolveWorkOrderReference('id'),
+  requireCapability('work_orders.issue', fromWorkOrderParam('id')),
+  asyncHandler(revokeWorkOrderDocumentAccessTokens),
+);
+// M6 final remediation (design doc §20.7) — the route requires
+// work_orders.manage; the service additionally requires work_orders.issue
+// once the work order is issued or has a commitment, and financials.manage
+// + financials.approve for any commitment release.
 workOrdersRouter.post(
   '/:id/cancel',
   resolveWorkOrderReference('id'),
   requireCapability('work_orders.manage', fromWorkOrderParam('id')),
   asyncHandler(cancelWorkOrder),
+);
+// Internal financial figures — financials.view, never just work_orders.view.
+workOrdersRouter.get(
+  '/:id/cancellation-assessment',
+  resolveWorkOrderReference('id'),
+  requireCapability('financials.view', fromWorkOrderParam('id')),
+  asyncHandler(getWorkOrderCancellationAssessment),
 );

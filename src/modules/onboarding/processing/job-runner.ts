@@ -52,12 +52,17 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
  * behind "prevention of duplicate extraction", not a convention callers
  * have to remember to uphold themselves. */
 export async function enqueueJob(
-  prisma: PrismaClient,
+  // A transaction client is accepted so a caller can make "this work must
+  // happen" durable in the SAME commit as the state change requiring it
+  // (M6 final remediation — the variation-authorising transaction enqueues
+  // document generation atomically with the PENDING document row).
+  prisma: PrismaClient | Prisma.TransactionClient,
   input: {
     organisationId: string;
     jobType: ProcessingJobType;
     idempotencyKey: string;
     payload: Prisma.InputJsonValue;
+    maxAttempts?: number;
   },
 ) {
   return prisma.processingJob.upsert({
@@ -69,6 +74,7 @@ export async function enqueueJob(
       idempotencyKey: input.idempotencyKey,
       payload: input.payload,
       status: 'PENDING',
+      ...(input.maxAttempts ? { maxAttempts: input.maxAttempts } : {}),
     },
   });
 }

@@ -276,6 +276,28 @@ export class QuotesService {
     }
   }
 
+  /**
+   * M6 final remediation (design doc §20.3) — a change to a work order's
+   * governing quote (revision, workflow change, withdrawal) takes the SAME
+   * work-order row lock formal issuance takes, and re-checks the freeze
+   * rule under it. Issuance and the quote change therefore serialise:
+   * either issuance commits first and the change is refused here, or the
+   * change commits first and issuance's in-transaction terms re-check
+   * refuses (409) the PDF it built from the old terms.
+   */
+  private async lockWorkOrderForGoverningQuoteChange(
+    tx: Prisma.TransactionClient,
+    quote: { workOrderId: string | null },
+  ) {
+    if (!quote.workOrderId) return;
+    await tx.$queryRaw`SELECT id FROM "work_orders" WHERE id = ${quote.workOrderId} FOR UPDATE`;
+    const workOrder = await tx.workOrder.findUniqueOrThrow({
+      where: { id: quote.workOrderId },
+      select: { status: true },
+    });
+    this.assertGoverningQuoteNotIssued({ workOrderId: quote.workOrderId, workOrder });
+  }
+
   async create(organisationId: string, input: CreateQuoteInput) {
     const workOrder = await this.prisma.workOrder.findFirst({
       where: { id: input.workOrderId, organisationId },
@@ -478,6 +500,7 @@ export class QuotesService {
     const ctx = quoteContext(quote);
 
     return this.prisma.$transaction(async (tx) => {
+      await this.lockWorkOrderForGoverningQuoteChange(tx, quote);
       const updated = await tx.contractorQuote.update({
         where: { id: quoteId },
         data: { status: 'WITHDRAWN', withdrawnAt: new Date() },
@@ -575,10 +598,13 @@ export class QuotesService {
       // — only approve() (gated by quotes.approve) does that, exactly
       // like WorkOrderVariationsService.setWorkflowMode, which also never
       // touches `status`.
-      return this.prisma.contractorQuote.update({
-        where: { id: quoteId },
-        data: { workflowMode: 'NONE' },
-        include: quoteInclude,
+      return this.prisma.$transaction(async (tx) => {
+        await this.lockWorkOrderForGoverningQuoteChange(tx, quote);
+        return tx.contractorQuote.update({
+          where: { id: quoteId },
+          data: { workflowMode: 'NONE' },
+          include: quoteInclude,
+        });
       });
     }
 
@@ -586,14 +612,17 @@ export class QuotesService {
       input.workflowMode === 'APPROVAL_ONLY' ||
       input.workflowMode === 'APPROVAL_THEN_SIGNATURE'
     ) {
-      return this.prisma.contractorQuote.update({
-        where: { id: quoteId },
-        data: {
-          workflowMode: input.workflowMode,
-          approvalStatus: 'PENDING',
-          status: 'UNDER_REVIEW',
-        },
-        include: quoteInclude,
+      return this.prisma.$transaction(async (tx) => {
+        await this.lockWorkOrderForGoverningQuoteChange(tx, quote);
+        return tx.contractorQuote.update({
+          where: { id: quoteId },
+          data: {
+            workflowMode: input.workflowMode,
+            approvalStatus: 'PENDING',
+            status: 'UNDER_REVIEW',
+          },
+          include: quoteInclude,
+        });
       });
     }
 
@@ -1028,6 +1057,7 @@ export class QuotesService {
       : null;
 
     const revised = await this.prisma.$transaction(async (tx) => {
+      await this.lockWorkOrderForGoverningQuoteChange(tx, quote);
       const created = await tx.contractorQuote.create({
         data: {
           organisationId,

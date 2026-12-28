@@ -8,6 +8,7 @@ import {
   cancelWorkOrderSchema,
   createWorkOrderSchema,
   issueWorkOrderSchema,
+  revokeDocumentAccessSchema,
   updateCostSchema,
   updateStatusSchema,
   workOrderQuerySchema,
@@ -119,6 +120,12 @@ export async function resendWorkOrderIssuanceDocument(req: Request, res: Respons
   res.json(result);
 }
 
+export async function getWorkOrderCancellationAssessment(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const assessment = await workOrdersService.getCancellationAssessment(auth.organisationId, req.params.id as string);
+  res.json(assessment);
+}
+
 export async function cancelWorkOrder(req: Request, res: Response) {
   const auth = requireAuth(req);
   const input = cancelWorkOrderSchema.parse(req.body);
@@ -147,4 +154,26 @@ export async function acknowledgeWorkOrder(req: Request, res: Response) {
   const input = acknowledgeWorkOrderSchema.parse(req.body);
   const workOrder = await workOrdersService.recordAcknowledgement(auth.organisationId, auth, req.params.id as string, input);
   res.json(workOrder);
+}
+
+export async function retryWorkOrderIssuanceDocumentGeneration(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const result = await workOrdersService.retryDocumentGeneration(
+    auth.organisationId,
+    auth,
+    req.params.id as string,
+    req.params.documentId as string,
+  );
+  res.json(result);
+}
+
+export async function listWorkOrderDocumentAccessTokens(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  res.json(await workOrdersService.listDocumentAccessTokens(auth.organisationId, req.params.id as string));
+}
+
+export async function revokeWorkOrderDocumentAccessTokens(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const input = revokeDocumentAccessSchema.parse(req.body ?? {});
+  res.json(await workOrdersService.revokeDocumentAccessTokens(auth.organisationId, auth, req.params.id as string, input.tokenId));
 }

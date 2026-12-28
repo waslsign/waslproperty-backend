@@ -11,3 +11,7 @@ coverage/
 # tesseract.js's downloaded OCR language model (M15) — fetched to the
 # process's working directory on first use; never a source artifact.
 *.traineddata
+
+# M6 final remediation — dev-only fault-injection switches (see
+# src/lib/devFaultInjection.ts); never a source artifact.
+.dev-faults/

@@ -58,6 +58,15 @@ export async function generateWorkOrderIssuanceDocument(
   input: WorkOrderIssuanceDocumentInput,
 ): Promise<WorkOrderIssuanceDocument> {
   const doc = await PDFDocument.create();
+  // M6 final remediation (design doc §20.3) — the PDF is a pure function of
+  // its snapshot: pdf-lib would otherwise stamp the wall-clock time into the
+  // document info, so re-rendering the stored snapshot could never reproduce
+  // the stored bytes (and their recorded sha256). Dated from the snapshot.
+  const documentDate = new Date(`${input.issuanceDate}T00:00:00.000Z`);
+  if (!Number.isNaN(documentDate.getTime())) {
+    doc.setCreationDate(documentDate);
+    doc.setModificationDate(documentDate);
+  }
   let page = doc.addPage([PAGE_WIDTH, PAGE_HEIGHT]);
   const font = await doc.embedFont(StandardFonts.Helvetica);
   const bold = await doc.embedFont(StandardFonts.HelveticaBold);

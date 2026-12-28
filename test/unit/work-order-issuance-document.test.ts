@@ -39,3 +39,36 @@ describe('generateWorkOrderIssuanceDocument', () => {
     expect(withVariation.bytes.length).toBeGreaterThan(plain.bytes.length);
   });
 });
+
+describe('M6 final remediation §20.3 — snapshot ↔ PDF consistency', () => {
+  it('renders deterministically from the normalised snapshot: re-rendering the stored JSON reproduces the recorded sha256 and the same text', async () => {
+    const { normaliseIssuanceSnapshot, sha256Hex } = await import('../../src/modules/work-orders/issuance-document-storage.js');
+    const { extractPdfText } = await import('../helpers/pdfText.js');
+    const snapshot = normaliseIssuanceSnapshot({
+      ...baseInput,
+      siteContactName: 'Jane Doe',
+      siteAccessInstructions: 'Use the loading dock.',
+      approvedVariationsAmount: '2000.00',
+      totalAmount: '10000.00',
+    });
+    const first = await generateWorkOrderIssuanceDocument(snapshot);
+    const recordedSha = sha256Hex(first.bytes);
+
+    // What the database stores and later reads back: JSON.
+    const stored = JSON.parse(JSON.stringify(snapshot));
+    await new Promise((resolve) => setTimeout(resolve, 1100)); // different wall clock second
+    const again = await generateWorkOrderIssuanceDocument(stored);
+    expect(sha256Hex(again.bytes)).toBe(recordedSha);
+
+    const text = extractPdfText(first.bytes);
+    expect(text).toContain('Use the loading dock.');
+    expect(text).toContain('Jane Doe');
+    expect(text).toContain('10000.00');
+    expect(extractPdfText(again.bytes)).toBe(text);
+
+    // A different snapshot never produces the recorded bytes.
+    const other = await generateWorkOrderIssuanceDocument({ ...stored, siteAccessInstructions: 'Ring the bell.' });
+    expect(sha256Hex(other.bytes)).not.toBe(recordedSha);
+    expect(extractPdfText(other.bytes)).not.toContain('Use the loading dock.');
+  });
+});

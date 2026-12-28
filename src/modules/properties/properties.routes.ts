@@ -208,8 +208,10 @@ import {
   createProperty,
   getProperty,
   getPropertyInsights,
+  getWorkOrderSiteDefaults,
   listProperties,
   updateProperty,
+  updateWorkOrderSiteDefaults,
 } from './properties.controller.js';
 
 export const propertiesRouter = Router();
@@ -377,6 +379,22 @@ propertiesRouter.put(
 // financial position for an existing strata scheme. financials.view/
 // financials.manage, mirroring strata.view/strata.manage's own narrower-
 // than-property.manage rationale (see capabilities.ts).
+// M6 final remediation (design doc §20.1) — the property's work-order site
+// defaults (prefill fallback for formal issuance). Gated by
+// work_orders.issue, not property.view/manage: they are contractor-facing
+// access details, never shown to lot owners or committee members.
+propertiesRouter.get(
+  '/:propertyId/work-order-site-defaults',
+  resolvePropertyReference('propertyId'),
+  requireCapability('work_orders.issue', fromParam('propertyId')),
+  asyncHandler(getWorkOrderSiteDefaults),
+);
+propertiesRouter.put(
+  '/:propertyId/work-order-site-defaults',
+  resolvePropertyReference('propertyId'),
+  requireCapability('work_orders.issue', fromParam('propertyId')),
+  asyncHandler(updateWorkOrderSiteDefaults),
+);
 propertiesRouter.get(
   '/:propertyId/financials',
   resolvePropertyReference('propertyId'),

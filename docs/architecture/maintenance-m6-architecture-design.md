@@ -474,6 +474,9 @@ below the already-consumed amount.
 
 ## 12. Cancellation and commitment release
 
+> **Superseded by §20.7.** `releaseCommitmentAmount` has been replaced by the structured
+> obligation assessment.
+
 New `WorkOrdersService.cancelWorkOrder(organisationId, actorUserId, workOrderId, { reason,
 releaseCommitmentAmount? })`:
 
@@ -513,6 +516,10 @@ releaseCommitmentAmount? })`:
 ---
 
 ## 13. Manual commitment bypass prevention
+
+> **Superseded by §20.2.** Manual create, adjust, consume, release and cancel are now refused
+> for maintenance-linked or issuance-origin commitments. Legacy commitments are reconciled with an
+> explicit `LEGACY_RECONCILIATION` event.
 
 **Revised during implementation** — the blanket-reject approach originally proposed below was found
 to directly break M2's own existing, approved, tested behaviour and was not implemented. Documenting
@@ -630,6 +637,8 @@ Separately: a second cancellation scenario with `consumedAmount > 0` demonstrate
 
 ## 17. Open judgment calls (documented defaults, per this project's own convention — not blockers)
 
+> Items 1, 2, 3 and 5 are resolved by §20.1, §20.2, §20.7 and §20.1 respectively.
+
 1. **Automatic vs. manager-triggered re-delivery** after a post-issuance variation regenerates the
    document (§11) — default: generation automatic, delivery manual. Flag for client confirmation.
 2. **Manual commitment endpoint restriction depth** (§13) — **resolved during implementation**: the
@@ -706,3 +715,468 @@ Changes made while implementing and validating M6 in the browser. The completion
 - **Stale active-status lists** now include `ISSUED`: maintenance-request rejection guard,
   dashboards, back-office stats, AI tool, attention engine, and data-explorer metadata.
 
+
+---
+
+## 20. Final remediation (governance, reliability, acceptance closure)
+
+Recorded 2026-12-28, before the remediation code was written, against the client's "M6 — Final
+Governance, Reliability and Acceptance Closure" spec. It is implemented in two backend phases.
+Phase A covers §20.1, §20.2, §20.5, §20.6 and §20.7. Phase B covers §20.3, §20.4, §20.8 and §20.9.
+Where the code forced a change to the coordinator's default, the change and the reason are stated
+in place and marked **Adjusted**. Each subsection was then revised to match the code as built and
+the live acceptance run (§20.11). The evidence is in `maintenance-m6-completion-report.md`, Part B.
+This section supersedes §6.2/§6.3 (storage key, best-effort regeneration), §7 (7-day presigned
+email link), §12 (free-form release amount), §13 (manual-commitment carve-out) and the §17
+judgment calls wherever they disagree.
+
+### 20.1 Client decisions (§1 of the spec)
+
+- **Revised-document delivery.** After a variation-triggered regeneration succeeds, the revised
+  document is delivered automatically through the durable job (§20.4). Manual resend stays. This
+  supersedes §17 item 1.
+- **Issuance authority.** By default only `PROPERTY_MANAGER` (a property role), and the
+  organisation roles `OWNER` and `ADMIN`, hold `work_orders.issue`. There are two different
+  "owners" in the code, and they must not be confused:
+  - `OrgRole.OWNER` (`OrganisationMembership.role`) is the **organisation owner**: the customer
+    account that runs the management business. `AuthorizationService.can` grants it every
+    capability.
+  - `PropertyRole.OWNER` (`PropertyMembership.role`) is a **lot owner / resident property owner**.
+    Its defaults (`DEFAULT_ROLE_CAPABILITIES.OWNER`) contain no `work_orders.*` capability.
+  
+  `COMMITTEE_MEMBER`, `OWNER` (lot owner), `TENANT`, `RESIDENT`, `AGENT` and `FACILITY_MANAGER`
+  never receive `work_orders.issue` by default, so committee membership or property ownership alone
+  never grants issuance. Backend tests check this against the real routes.
+  **Adjusted:** cancelling a work order that has been issued, or that already has a purchase
+  commitment, now also requires `work_orders.issue`. Cancelling before issuance with no commitment
+  still needs only `work_orders.manage`. The coordinator's §7 default ("cancel =
+  `work_orders.manage`") conflicted with the §1 requirement that a facility manager cannot cancel.
+  `FACILITY_MANAGER` holds `work_orders.manage` by default. The `work_orders.issue` capability's own
+  definition already says it covers "cancellation of an issued work order". The route only enforced
+  `work_orders.manage`, so the service now enforces the documented meaning.
+- **Site contact and access prefill.** The issuance preview returns a suggested
+  `siteContactName` and `siteAccessInstructions`, each with a `source`:
+  1. `MAINTENANCE_REQUEST`: new, nullable, staff-entered `MaintenanceRequest.siteContactName` and
+     `siteAccessInstructions` fields. **Adjusted:** the model had no field meant for this
+     purpose. `reportedOnBehalfOfName` and `reportedOnBehalfOfContact` hold the resident reporter's
+     own personal contact details, so they are deliberately **never** used. Neither is the
+     reporter's user profile (phone or email). The new fields are set only through the staff
+     `PATCH /maintenance-requests/:id` endpoint (`maintenance.manage`). They are removed from
+     maintenance-request responses for any caller without `work_orders.view` on the property, which
+     covers residents, tenants and lot owners.
+  2. `PROPERTY_DEFAULT`: new, nullable `Property.defaultSiteContactName` and
+     `defaultSiteAccessInstructions`. They are left out of the general property list and detail
+     responses, because lot owners and committee members hold `property.view`. They are read and
+     written only through `GET`/`PUT /properties/:propertyId/work-order-site-defaults`, which
+     require `work_orders.issue`.
+  3. `NONE`: an empty value.
+  
+  Issuance requires `siteDetailsConfirmed: true` in the body, and returns 422 without it. The
+  printed values are exactly the `siteContactName` and `siteAccessInstructions` in the issuance
+  body. The server no longer fills in values the manager did not submit. The issue modal shows each
+  source and has a confirmation checkbox. Its copy warns managers not to include alarm codes,
+  key-safe codes or passwords. No OTP or extra verification protects site details in M6. This is
+  recorded as a client confirmation item.
+
+### 20.2 Manual commitment governance (§2)
+
+- **Classification.** A new `PurchaseCommitment.origin` field (`PurchaseCommitmentOrigin`) takes
+  `MANUAL` or `WORK_ORDER_ISSUANCE`. The migration backfills every existing row as `MANUAL`.
+  Pre-remediation M6 issuance also wrote `sourceType = 'MANUAL'` on its `CREATED` event, so nothing
+  recorded in history can tell those rows apart. Labelling them `WORK_ORDER_ISSUANCE` would be
+  inference, so it is not done. Those rows are lifecycle-managed anyway, through the maintenance
+  link. From now on, issuance writes `origin = WORK_ORDER_ISSUANCE` and a `CREATED` event with
+  `sourceType = 'WORK_ORDER_ISSUANCE'` and `sourceId = workOrderId`.
+- **Lifecycle-managed** means the commitment's work order has a `maintenanceRequestId`, **or**
+  `origin = WORK_ORDER_ISSUANCE`.
+- **Manual endpoints.**
+  - Manual `POST /purchase-commitments` on a maintenance-linked work order returns 409: the
+    commitment is created automatically when the work order is formally issued.
+  - Manual `adjust`, `consume`, `release` and `cancel` on a lifecycle-managed commitment return
+    409, and each message names the legitimate path:
+    - authorised variation for adjust;
+    - M7 supplier-invoice matching for consume;
+    - the work-order cancellation obligation assessment for release and cancel.
+  - The service-level `*WithinTransaction` methods used by issuance, variation authorisation and
+    cancellation are unchanged and remain the only writers for these commitments.
+- **"Legitimate unrelated functionality", checked against the code.** Every creation path sets a
+  maintenance request:
+  - `POST /work-orders` requires `maintenanceRequestId` (`createWorkOrderSchema`);
+  - `QuoteRoundsService.award` copies the round's required `maintenanceRequestId`;
+  - the dev database has 0 work orders without one.
+  
+  The manual mutation endpoints therefore only still apply to work orders the schema allows but no
+  current API creates: `WorkOrder.maintenanceRequestId` is nullable, which covers legacy or
+  imported rows and any future general-purpose work order. The read endpoints (`GET /:id`,
+  `GET /by-work-order/:workOrderId`) are unchanged. This is stated plainly: after this remediation,
+  the manual commitment write endpoints are effectively retired for every work order that can be
+  created today.
+- **Legacy reconciliation.** An existing `MANUAL` commitment on a maintenance-linked work order
+  that has not been issued yet is reconciled at issuance. This is the existing §13 behaviour, now
+  made explicit:
+  - The `ADJUSTED` event carries `sourceType = 'LEGACY_RECONCILIATION'` and `sourceId = workOrderId`.
+  - Its reason text states that a pre-existing manual commitment was reconciled to the authorised
+    total, and that this implies no historical authorisation.
+  - A zero-delta reconciliation still writes an `ADJUSTED` event with amount 0, so the
+    reconciliation is never silent.
+  - `origin` stays `MANUAL`; history is never rewritten.
+  - A legacy commitment that is no longer `OPEN` cannot back the issuance, and issuance is refused
+    with 409. An issued, financially managed work order must have an open commitment (§20.5).
+  
+  A legacy `MANUAL` commitment whose work order is cancelled before issuance goes through the
+  cancellation assessment (§20.7).
+- **Legacy assessment.** `PurchaseCommitmentService.listLegacyManualCommitments` is read-only, and
+  the read-only script `npm run commitments:assess-legacy` (`prisma/assess-legacy-commitments.ts`)
+  prints the legacy `MANUAL` commitments on maintenance-linked work orders. On the dev database,
+  2026-12-28, before the migration: 10 commitments, all on maintenance-linked work orders, all
+  `MANUAL` after the backfill. By work-order status: READY 5, CANCELLED 3, ISSUED 1, DRAFT 1. All
+  belong to the synthetic M2/M3/M5/M6 validation organisations. Nothing is deleted or rewritten.
+
+### 20.3 Issuance and document storage concurrency (§3, phase B — as built)
+
+- **Unique, immutable keys.** Every render is stored at
+  `work-order-issuance/<org>/<wo>/v<N>-<randomUUID>.pdf`
+  (`issuance-document-storage.ts`). Two requests racing for version N can never compute the same
+  key, so a losing or failed request can never overwrite the object the winner's row references.
+- **Conditional create.** The installed `@aws-sdk/client-s3` (3.1127) supports `IfNoneMatch`;
+  `putObjectBytes(..., { ifNoneMatch: true })` sends `If-None-Match: *`, so even a key collision
+  fails (412) instead of overwriting. Protection therefore does not rely on database uniqueness.
+- **Snapshot = PDF input.** The document input is normalised to plain JSON *before* rendering, and
+  exactly that object is persisted as `snapshot`. The PDF's creation/modification dates come from
+  the snapshot's `issuanceDate` (pdf-lib would otherwise stamp wall-clock time), so re-rendering a
+  stored snapshot reproduces the stored bytes. `pdfSha256` (hex) and `pdfSizeBytes` are stored for
+  every newly generated version. Pre-remediation rows keep null hashes (nothing is fabricated).
+- **Terms re-check under the lock.** `issueWorkOrder` reads a *terms fingerprint* before it builds
+  the document: governing quote id + its `updatedAt` (any revision link, workflow, approval or
+  amount change bumps it) + the exact set of APPROVED variation ids, and the authorised total.
+  Inside the transaction, after `SELECT … FROM work_orders … FOR UPDATE`, it re-reads the
+  fingerprint and refuses with **409 `ISSUANCE_TERMS_CHANGED`** on any difference.
+- **Same lock on the other side.** `QuotesService.reviseQuote`, `withdraw` and `setWorkflowMode`
+  (NONE / APPROVAL_* branches) now take the work-order row lock inside their transaction and
+  re-check the freeze rule under it. `WorkOrderVariationsService.recordAuthorised` — reached by all
+  four authorisation paths — takes the same lock and **re-reads the work-order status under it**
+  (previously it trusted a pre-transaction read, so a variation authorised while issuance was
+  committing could skip the commitment adjustment). Whichever side commits first, the other sees it.
+  **Adjusted:** the SIGNATURE_ONLY quote branch (WaslSign start) does not take the lock — it makes an
+  external call first; the issuance-side fingerprint (quote `updatedAt`) still catches it.
+- **Cleanup.** Any failure after the upload (override 403/409, scheme-policy 409, allocation 422,
+  legacy-commitment 409, terms 409, concurrent-issuance 409, any DB error) triggers
+  `deleteObjectBestEffort(key)` for the request's own key before the error propagates. A failed
+  delete is logged with the key (`Failed to delete an unreferenced uploaded object`) and the
+  original error is still returned. The durable job does the same for its own upload, and a
+  duplicate job execution that loses the `PENDING → GENERATED` guard deletes its object.
+- **Residual orphans and dev sweep.** An orphan can remain only if the process dies between upload
+  and cleanup, or the delete itself fails (logged). The IAM policy cannot list the bucket prefix,
+  so a sweep starts from the logs/DB: (1) collect keys from `Failed to delete an unreferenced
+  uploaded object` log lines; (2) confirm each is absent from
+  `work_order_issuance_documents."storageKey"`; (3) delete by exact key with an operator
+  credential. Orphans are inert (never referenced, never linked to a contractor).
+- **Tests.** `test/integration/work-order-document-reliability.test.ts` (in-memory storage mock
+  honouring the conditional create; real DB; genuinely concurrent `Promise.all`; deterministic
+  interleavings by pausing an upload) and the unit test in `work-order-issuance-document.test.ts`
+  (re-render from stored JSON → same sha256 and text).
+
+### 20.4 Durable regeneration and delivery (§4, phase B — as built)
+
+- **Model.** `WorkOrderIssuanceDocument` gains `status` (`PENDING | GENERATED | FAILED`, existing
+  rows backfilled `GENERATED`), `generationError`, `generationRetryCount`, `createdAt`,
+  `generatedAt` (now nullable; backfilled), nullable `storageKey`/`pdfSha256`/`pdfSizeBytes`, and
+  `autoDeliveryClaimedAt`. `WorkOrderIssuanceDeliveryAttempt` gains `documentVersion` (backfilled
+  from its document). Migration `20261228120000_m6_final_remediation_documents`.
+- **In the authorising transaction.** `recordAuthorised` (NONE approve, APPROVAL_ONLY approve,
+  committee decision, WaslSign callback) adjusts the commitment, then
+  `WorkOrdersService.createPendingRevisionWithinTransaction` inserts version N+1 as `PENDING` with
+  its frozen snapshot computed *through the transaction client* (so it includes the variation being
+  authorised), bumps `issuedDocumentVersion`, and enqueues `WORK_ORDER_DOCUMENT_GENERATION`
+  (idempotency key `wo-doc:<docId>`, maxAttempts 3) via `enqueueJob(tx, …)` (`enqueueJob` now
+  accepts a transaction client). Site details, dates and conditions carry forward from the previous
+  version's snapshot. The old post-commit best-effort `regenerateIssuanceDocument` is removed.
+- **Job handler** (`runDocumentGeneration`): renders from the stored snapshot, stores under a new
+  unique key, then in one transaction (work-order row lock) marks `GENERATED` only if still
+  `PENDING`, and claims automatic delivery (`autoDeliveryClaimedAt`) only when no newer version
+  exists, the work order is not cancelled and has a contractor. Delivery runs after commit.
+  Errors throw → runner retries; `onFinalFailure` marks the version `FAILED` with the error, writes
+  `WORK_ORDER_DOCUMENT_GENERATION_FAILED` activity and notifies staff.
+- **Recovery.** `POST /work-orders/:id/issuance/documents/:documentId/retry-generation`
+  (`work_orders.issue`): `FAILED → PENDING`, new job `wo-doc:<id>:retry-<n>`.
+- **Current / pending / failed.** Current = latest `GENERATED`. `GET …/issuance/documents` returns
+  `{ latestVersion, currentVersion, pendingVersion, failedVersion, documents[] }`; only a
+  PENDING/FAILED version *newer than current* is reported. Resend refuses while one exists
+  (409 `REVISED_DOCUMENT_PENDING` / `REVISED_DOCUMENT_FAILED`), and refuses a cancelled work order;
+  otherwise it sends the current version. Staff download of a non-generated version → 409.
+- **Exactly-once effects.** `(workOrderId, version)` uniqueness + idempotent enqueue + the variation
+  status guard mean retries cannot duplicate versions, jobs or commitment adjustments; the guarded
+  `PENDING → GENERATED` update + delivery claim mean a duplicate job execution cannot deliver twice.
+  **Residual:** if the process dies after the claim commits but before the email, that version is
+  not auto-delivered (visible: no attempt row for it) — the manager resends.
+- **Runner in the live server.** `main.ts` → `getOnboardingJobRunner().start()` (the existing
+  ProcessingJob runner; 5 s poll) now registers the `WORK_ORDER_DOCUMENT_GENERATION` handler.
+  Tests drive it synchronously with `new ProcessingJobRunner(testPrisma, {...}).runOnce()`.
+- **Dev fault injection** (`lib/devFaultInjection.ts`): only when `NODE_ENV === 'development'` and
+  the file `.dev-faults/work-order-document-storage` exists (git-ignored; toggled at runtime with
+  `touch`/`rm`, no restart), every issuance-document upload throws "Simulated document storage
+  failure". Off by default; impossible under `production` or `test`.
+
+### 20.5 Financial allocation enforcement (§5, phase A)
+
+- **Applicability.** Applicability reuses M2's own test. A work order is *financially managed*
+  when its property's `FinancialConfiguration.status === 'ACTIVE'`. This is the exact condition
+  under which the M2 allocation UI (`FinancialAllocationSection`) appears, budgets can be created
+  (`BudgetsService`), and reports run. `isStrataManaged` is not required in addition, because
+  financial management can be activated for a non-strata property too
+  (`FinancialsService.startSetup`), and the controls apply equally there.
+- **Required items.** For a financially managed work order whose authorised total is above 0,
+  issuance requires each of the following:
+
+  | Code | Requirement |
+  |---|---|
+  | `FUND` | The maintenance request has a fund. |
+  | `EXPENSE_ACCOUNT` | The maintenance request has an expense account, and the account is still active and `EXPENSE`-classified. |
+  | `BUDGET_LINE` | Applies only when an `APPROVED`/`ACTIVE` budget covers the issuance date. The request must have a budget line, and that line must belong to the covering budget. |
+  | `CURRENCY` | The work order's currency equals the configuration's currency. |
+  | `ACCOUNTING_PERIOD` | An `OPEN` period covers the issuance date. |
+
+  If any item is missing, issuance returns 422. The response's `details.missing` lists every item
+  as `{ code, message }`. The preview response's `financialAllocation` block shows the same list,
+  and preview stays 200 so the UI can render it as a checklist.
+- **No approved budget.** M2 already allowed allocation without an approved budget: a fund,
+  account and period, but no budget line. That is kept. The commitment is then created through
+  `decideOverBudget`'s existing no-approved-budget rule: `WARN` gives a warning, and `RESTRICT`
+  needs an override reason plus `financials.approve`.
+- **Unchanged cases.** Non-financial properties issue without a commitment, as before. So do
+  properties whose configuration is not `ACTIVE`, and zero-cost jobs. **Adjusted:** before this
+  remediation, a commitment was attempted whenever allocation fields happened to be filled in, even
+  on a configuration that was not `ACTIVE`. That is now decided from the configuration instead, as
+  the client asked.
+- **Assertion inside the transaction.** For a financially managed job with a positive cost, the
+  issuance transaction finishes by checking that an `OPEN` commitment exists whose
+  `committedAmount` equals the authorised total. If not, the whole issuance rolls back. The
+  allocation check itself re-runs inside the transaction, after the work-order row lock, against
+  freshly read maintenance-request allocation fields.
+
+### 20.6 Budget override authority (§6, phase A)
+
+- **Verified.** At issuance, an over-budget commitment under `RESTRICT` needs both an
+  `overrideReason` and `financials.approve` for the issuing actor. The check lives in
+  `PurchaseCommitmentService.decideOverBudget`, and issuance reaches it through
+  `createCommitmentWithinTransaction` or `adjustCommitmentWithinTransaction`.
+  `PROPERTY_MANAGER` does not hold `financials.approve` by default. A manager who supplies a reason
+  without it gets 403, and the transaction rolls back: no status change, document row or
+  commitment is written.
+- **Recalculated under the lock.** `createCommitmentWithinTransaction` takes
+  `financial_configurations ... FOR UPDATE` before it calls `computeForBudgetLine`, inside the
+  issuance transaction. Two concurrent issuances against one budget line therefore serialise, and
+  the second sees the first's commitment. A stale preview figure is never used.
+- **Scheme financial authority.** The approval policy's `overBudgetRequiresCommittee` (per amount
+  band, organisation or property) is the existing "scheme-specific financial authority" concept.
+  M3 applies it at quote approval, using the budget position at that time. **New:** when issuance
+  finds the commitment would exceed available budget (not the no-approved-budget case), it
+  re-resolves the policy for the authorised total with `wouldGoNegative = true`. If the policy
+  requires committee approval for over-budget spend, and the governing quote has no `APPROVED`
+  committee request, issuance is refused with 409 whatever override is supplied. The manager must
+  revise or resubmit the quote so the committee requirement is re-evaluated against the current
+  budget. `overBudgetRequiresCommittee` **defaults to `true`** in both policy schemas. So by
+  default, a quote approved within budget that is over budget by issuance time cannot be issued
+  through an override at all: it needs committee approval. The `financials.approve` + reason
+  override is reachable only where the policy turns that flag off, or where the committee has
+  already approved an over-budget quote (the override is then still required under `RESTRICT`).
+- **Not present.** There is no per-user monetary override limit. The delegated authority limit
+  (`delegatedAuthorityLimit`) only bypasses committee approval within an amount band; it is not an
+  override ceiling.
+
+### 20.7 Cancellation obligation assessment (§7, phase A)
+
+- `releaseCommitmentAmount` is removed. There are no external API consumers, so the contract is
+  replaced cleanly with no shim. `POST /work-orders/:id/cancel` takes
+  `{ reason, obligationAssessment? }`, where `obligationAssessment` contains:
+  - `workPerformedAmount` and `workPerformedNotes?`;
+  - `cancellationChargesAmount` and `cancellationChargesNotes?`;
+  - `materialsAmount` and `materialsNotes?`;
+  - `otherObligationsAmount` and `otherObligationsDescription`, which is required when the amount
+    is above 0;
+  - `assessmentNotes?`;
+  - `expectedReleaseAmount?`, an optional optimistic-concurrency check.
+- **When the assessment is required.** It is required whenever the work order has an `OPEN`
+  commitment with outstanding above 0. Without it the request returns 422. When there is no
+  commitment, or nothing is outstanding, cancellation needs only a reason, as before. Sending an
+  assessment then returns 422, so no phantom assessment is ever recorded.
+- **Amounts.**
+  - Retained = workPerformed + cancellationCharges + materials + otherObligations.
+  - Release = outstanding − retained, computed by the server.
+  - Retained must be between 0 and outstanding.
+  - The "consumed floor" is satisfied by construction: outstanding already excludes
+    `consumedAmount`, so anything recognised is never releasable.
+  - A "no obligations" cancellation is an explicit all-zero assessment, never an omitted field.
+  - If `expectedReleaseAmount` differs from the server's figure, the request returns 409, because
+    the outstanding amount changed after the manager reviewed it.
+- **Persistence.** A new `WorkOrderCancellationAssessment` row is written: one per work order,
+  insert-only, with no update path. It records the actor, the timestamp, `outstandingBeforeAmount`,
+  each line amount and note, `retainedAmount`, `releasedAmount`, `currencyCode`, and the
+  `purchaseCommitmentId`. Any release reuses `PurchaseCommitmentEvent` (`RELEASED`,
+  `sourceType = 'WORK_ORDER_CANCELLATION'`, `sourceId = assessment.id`) and the existing activity
+  event.
+- **Retained amounts.** A retained amount stays outstanding on the still-`OPEN` commitment, so it
+  keeps encumbering the budget line. The assessment row's `retainedForInvoiceMatching = true` flags
+  it for M7 supplier-invoice matching. No new commitment status was needed. "Open, on a cancelled
+  work order, with an assessment that retained X" is unambiguous and queryable.
+- **Authority.**
+  - Cancelling needs `work_orders.manage`, plus `work_orders.issue` once the work order is issued
+    or has a commitment (§20.1).
+  - Any release above 0 additionally needs **both** `financials.manage` and `financials.approve`.
+    M6 required only `financials.manage`; releasing an encumbrance is a financial-exposure decision
+    on the same footing as an override.
+  - Without those capabilities, a manager can still cancel with full retention (release 0).
+- **Reading it back.** `GET /work-orders/:id/cancellation-assessment` (`financials.view`) returns
+  the assessment, or null. The figures are not embedded in the work-order payload, which
+  `work_orders.view` holders such as committee members and facility managers can read.
+
+### 20.8 Contractor document access — policy (§8, phase B — as built)
+
+- **Link.** The delivery email (issuance, automatic revised-version delivery, manual resend)
+  carries `${FRONTEND_URL}/external/work-order-documents/<rawToken>` — the same convention as the
+  committee (`/committee-approval/<token>`) and RFQ links — and never an S3 URL.
+- **Token** (`WorkOrderDocumentAccessToken`): 32 random bytes, only the sha256 stored; scoped to
+  organisation, work order, contractor and **one document version**; one token per delivery attempt
+  (`deliveryAttemptId`); expires after **30 days**; `revokedAt/revokedReason/revokedByUserId`,
+  `lastAccessedAt`, `accessCount`.
+- **Public API** (no authentication; same posture as the committee external routes):
+  `GET /api/v1/work-order-documents/:token` (non-confidential envelope: organisation, property,
+  WO reference/title, contractor, version, `superseded`, `latestVersion`, link expiry — no amounts,
+  no site details) and `POST /api/v1/work-order-documents/:token/download` (returns a **60-second**
+  presigned URL for exactly that version, increments `accessCount`, records
+  `WORK_ORDER_DOCUMENT_ACCESSED` activity and a log line). Every call re-checks: not revoked, not
+  expired, document ↔ token work order/organisation, work order ↔ organisation, work order still
+  assigned to the token's contractor, work order not cancelled, document `GENERATED`. Any failure is
+  the same 404. Rate limits: 30 per 15 min per IP on each route, plus 20 downloads per hour per link.
+- **Revocation.** All of a work order's links are revoked inside `cancelWorkOrder`'s transaction
+  (`CANCELLED`) and inside `assignContractor`'s transaction when the contractor changes
+  (`CONTRACTOR_CHANGED`; the live contractor check also blocks them). Staff:
+  `GET /work-orders/:id/issuance/access-tokens` and
+  `POST /work-orders/:id/issuance/access-tokens/revoke { tokenId? }` (`work_orders.issue`).
+- **Historical versions.** A link for version N keeps opening version N after a revision (it is a
+  document the contractor was legitimately sent); the page is told `superseded: true` and the
+  latest version number. Staff keep authenticated download of every generated version.
+- **Site details.** No OTP in M6 (§20.1): the PDF carries only the manager-confirmed site contact
+  and access instructions, and the issue modal warns against codes/passwords. Client confirmation
+  item.
+- **Dev capture.** With email suppressed and `NODE_ENV=development`, the access link is logged
+  (`devCapturedAccessLink`) so the external page can be exercised locally; never in production/test.
+  **Operational rule:** the gate is `NODE_ENV`, not the hostname. A hosted environment (staging,
+  demo, UAT) that runs with `NODE_ENV=development` and email suppressed would write live
+  contractor links to its logs. Hosted environments must therefore run `NODE_ENV=production`. The
+  same rule keeps the fault-injection switch (§20.4) unreachable there.
+
+### 20.9 Permission matrix (§9, phase B — as built)
+
+`test/integration/work-order-permission-matrix.test.ts` asserts exact statuses on the real routes.
+"PM without issuance" is the same property manager after the organisation removes
+`work_orders.issue` from `PROPERTY_MANAGER` (role-permission override). "Other scheme" = a property
+manager of property B only. 403 = capability refused; 404 = the work order is not in the caller's
+organisation.
+
+| Operation | Org owner | Org admin | Authorised PM | PM w/o issue | Facility mgr | Committee | Lot owner | Resident | Other scheme | Other org |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Preview | 200 | 200 | 200 | 403 | 403 | 403 | 403 | 403 | 403 | 404 |
+| Issue | 200 | 200 | 200 | 403 | 403 | 403 | 403 | 403 | 403 | 404 |
+| Documents list | 200 | 200 | 200 | 200 | 200 | 200 | 403 | 403 | 403 | 404 |
+| Download | 200 | 200 | 200 | 200 | 200 | 200 | 403 | 403 | 403 | 404 |
+| Delivery attempts | 200 | 200 | 200 | 403 | 403 | 403 | 403 | 403 | 403 | 404 |
+| Resend | 200 | 200 | 200 | 403 | 403 | 403 | 403 | 403 | 403 | 404 |
+| Access links list / revoke | 200 | 200 | 200 | 403 | 403 | 403 | 403 | 403 | 403 | 404 |
+| Acknowledgement | 200 | 200 | 200 | 403 | 403 | 403 | 403 | 403 | 403 | 404 |
+| Retry-generation | 200 | 200 | 200 | 403 | 403 | 403 | 403 | 403 | 403 | 404 |
+| Site defaults GET / PUT | 200 | 200 | 200 | 403 | 403 | 403 | 403 | 403 | 403 | 404 |
+| Cancellation-assessment read | 200 | 200 | 200 | 200 | 403 | 403 | 200 ¹ | 403 | 403 | 404 |
+| Cancel issued WO | 200 | 200 | 200 (full retention) | 403 ² | 403 ² | 403 | 403 | 403 | 403 | 404 |
+| Commitment release on cancel | 200 | 200 | 403 ³ | 403 | 403 | 403 | 403 | 403 | 403 | 404 |
+
+¹ `PropertyRole.OWNER` (lot owner) holds `financials.view` by default since M2 (owners may inspect
+scheme finances); the assessment is gated by `financials.view`, so lot owners can read it. Flagged
+for client confirmation; not changed here. ² `CANCELLATION_REQUIRES_ISSUE_AUTHORITY`.
+³ `COMMITMENT_RELEASE_REQUIRES_FINANCIAL_APPROVAL` (PM lacks `financials.approve`).
+For access links, the list is asserted 200 for all three authorised personas and revoke is refused
+for every other persona. A successful revoke is asserted only for the organisation owner. Admin and
+PM hold the same capability.
+
+External links: unknown, cross-contractor, cross-organisation, wrong document/version, PENDING or
+FAILED version, expired and revoked links all → 404 on both public routes; a valid link yields only
+its own version's key. Data isolation: for the committee member and facility manager (no
+`financials.view`), `GET /work-orders/:id`, `GET /work-orders` and the documents list contain no
+budget-line id, fund id, planned/available figures; `maintenanceRequest.financial*` are null;
+`GET /purchase-commitments/by-work-order/:id` is 403. Every generated snapshot uses only the
+contractor-facing key allowlist, and neither snapshot nor PDF text contains budget figures or the
+words budget/committee/available.
+
+### 20.10 API additions for the UI (phase B)
+
+- `hasPurchaseCommitment: boolean` on `GET /work-orders`, `GET /work-orders/:id` and
+  `GET /work-orders/by-request/:id` — true when any commitment (any status) exists; no amounts.
+- Machine-readable `error.code` on governance refusals (HTTP statuses unchanged; carried by the
+  existing `AppError.code` — the `ForbiddenError`/`ConflictError`/`ValidationError` constructors
+  gained an optional third `code` argument): `BUDGET_OVERRIDE_REQUIRES_APPROVAL` (403),
+  `BUDGET_OVERRIDE_REASON_REQUIRED` (409), `OVER_BUDGET_REQUIRES_COMMITTEE` (409),
+  `FINANCIAL_ALLOCATION_INCOMPLETE` (422), `SITE_DETAILS_CONFIRMATION_REQUIRED` (422 — the issue
+  schema now accepts `siteDetailsConfirmed` as an optional boolean and the service enforces it, so
+  the refusal carries the code), `ISSUANCE_TERMS_CHANGED` (409), `REVISED_DOCUMENT_PENDING` (409),
+  `REVISED_DOCUMENT_FAILED` (409), `COMMITMENT_LIFECYCLE_MANAGED` (409),
+  `OBLIGATION_ASSESSMENT_REQUIRED` (422), `COMMITMENT_RELEASE_REQUIRES_FINANCIAL_APPROVAL` (403),
+  `CANCELLATION_REQUIRES_ISSUE_AUTHORITY` (403).
+
+### 20.11 As-built notes from live acceptance (2026-12-28)
+
+The live acceptance used the dev stack, a committee-required policy and the synthetic "M6
+Remediation Acceptance Org". It found no defects and needed no code change. It did record these
+behaviours, which are noted here so nobody rediscovers them:
+
+- **Issuance before committee approval is refused by the status gate, not a committee-specific
+  code.** While the committee request is pending, the work order stays `DRAFT`. Both
+  `GET …/issuance/preview` and `POST …/issuance` therefore return **409 `CONFLICT`** ("Cannot issue
+  a work order in Draft status — it must be Ready first") from `prepareIssuance`'s status check.
+  Nothing is written: no status change, document or commitment. The committee requirement itself
+  blocks one step earlier: direct quote approval → 409, and `PATCH status READY` → 409 "its quote's
+  workflow is pending". The refusal is correct. A dedicated `error.code` (for example
+  `COMMITTEE_APPROVAL_PENDING`) can be added if the client wants the reason to be
+  machine-readable.
+- **Durable job timing.** The runner polls every 5 s and has no backoff between attempts.
+  - A first-try success took ≈3.6 s from the variation decision to `GENERATED` (one tick).
+  - Under the injected storage fault, the 3 attempts ran on consecutive ticks and the version
+    became `FAILED` 12.2 s after the approval.
+  - After the marker was removed and Retry clicked, the version was `GENERATED` and auto-delivered
+    ≈1.5 s later.
+  - `ProcessingJob.attempts` counts failed attempts only, so it stays 0 on a first-try success.
+- **Fault-injection switch.** `.dev-faults/work-order-document-storage` (git-ignored; §20.4). The
+  fault is thrown before `putObjectBytes`, so failed attempts create no S3 objects. Its only gate
+  is `NODE_ENV === 'development'`; see the hosted-environment rule in §20.8.
+- **Dev link capture is fragile.** `devCapturedAccessLink` goes to the dev server's stdout. In the
+  acceptance session that file had been deleted while the process still held it open, so the link
+  was minted by giving the existing token row a fresh raw value with a matching hash, the same
+  approach as the M5 live validation. Scope, version, expiry and revocation state were not touched.
+- **Frontend as built.** All of this is additions to existing pages and cards, using the shared
+  `src/components/ui/*` components; Stitch was unavailable.
+  - **Issue modal:** site-detail prefill with its source, the confirmation checkbox with the
+    no-codes/passwords warning, and the allocation checklist.
+  - **Cancel modal:** the four-line obligation assessment in integer cents, an explicit "No
+    obligations remain" choice, and release shown before confirm and gated on `financials.manage`
+    + `financials.approve`.
+  - **Cards:** the assessment card, and the commitment panel's origin / lifecycle-managed note.
+    The manual create form is removed.
+  - **Formal issuance card:** version states (Current, Current — revised version N
+    pending/failed, Superseded, Generating…, Generation failed + Retry generation), polling while
+    pending, and download/resend disabled while a revision is pending or failed.
+  - **Delivery history:** each attempt shows its version and link state, with revoke for all
+    links or one link.
+  - **Site details:** a site-details card on the manager request page, and a site-defaults card
+    on Edit property.
+  - **New page:** the public `/external/work-order-documents/:token` page. It reuses a shared
+    `ExternalPageShell` extracted from the committee external page. This is the one new page and
+    it needs a Stitch pass.
+- **UX observations for the Stitch pass** (not defects):
+  - In the cancel modal, a blank obligation line shows "—" for retained and release until every
+    line is entered explicitly. This is consistent with the "explicit assessment" rule, but it
+    needs a hint.
+  - There is no "retain all" shortcut.
+  - `RELEASED` commitment events display as negative amounts ("AUD -6,500.00"), the existing M2
+    convention.
+  - The variation committee pack's "AUD 25,000 available … committed elsewhere" figure
+    deliberately excludes the work order's own commitment (M3's no-double-counting rule), but can
+    be misread as current availability.

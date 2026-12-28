@@ -11,6 +11,12 @@ import { registry, SECURITY_CUSTOMER } from '../registry.js';
 
 const TAG = 'Purchase Commitments';
 
+/** M6 final remediation (design doc §20.2) — appended to every manual write. */
+const LIFECYCLE_NOTE =
+  ' M6 final remediation: refused with 409 for a lifecycle-managed commitment (its work order is ' +
+  'maintenance-linked, or origin = WORK_ORDER_ISSUANCE). Those change only through formal issuance, ' +
+  'authorised variations, the work-order cancellation obligation assessment, or M7 invoice matching.';
+
 const commitmentIdParam = registry.register('PurchaseCommitmentIdParam', z.object({ id: z.string() }));
 const workOrderIdParam = registry.register('PurchaseCommitmentWorkOrderIdParam', z.object({ workOrderId: z.string() }));
 
@@ -24,7 +30,10 @@ registry.registerPath({
     'M2 — requires `financials.manage` on the named work order’s property. Encumbrance only: ' +
     'never posts a JournalEntry. At most one commitment per workOrderId (unique). Exceeding ' +
     'available budget under `budgetControlMode = RESTRICT` (the default) is rejected unless the ' +
-    'caller also holds `financials.approve` and supplies `overrideReason`.',
+    'caller also holds `financials.approve` and supplies `overrideReason`.' +
+    ' M6 final remediation: refused with 409 when the work order is maintenance-linked — that ' +
+    'commitment is created automatically at formal issuance. Every work order the API can create today ' +
+    'is maintenance-linked.',
   security: SECURITY_CUSTOMER,
   request: { body: { content: { 'application/json': { schema: createPurchaseCommitmentSchema } } } },
   responses: {
@@ -83,7 +92,7 @@ registry.registerPath({
   description:
     'Requires `financials.approve` — a stronger gate than the other commitment actions, since an ' +
     'upward adjustment increases financial exposure. Mandatory reason. An upward adjustment that ' +
-    'exceeds available budget follows the same RESTRICT/override rule as creation.',
+    'exceeds available budget follows the same RESTRICT/override rule as creation.' + LIFECYCLE_NOTE,
   security: SECURITY_CUSTOMER,
   request: {
     params: commitmentIdParam,
@@ -108,7 +117,7 @@ registry.registerPath({
   description:
     'Requires `financials.manage`. Not yet called automatically by anything in M2 (invoice-' +
     'closeout wiring is M7) — exposed for manual use and so a future producer can call it ' +
-    'idempotently via sourceType/sourceId/sourceEventVersion.',
+    'idempotently via sourceType/sourceId/sourceEventVersion.' + LIFECYCLE_NOTE,
   security: SECURITY_CUSTOMER,
   request: {
     params: commitmentIdParam,
@@ -130,7 +139,7 @@ registry.registerPath({
   operationId: 'releasePurchaseCommitment',
   tags: [TAG],
   summary: 'Releases some or all of a commitment’s unused outstanding balance.',
-  description: 'Requires `financials.manage`. Omit `amount` to release everything outstanding. Mandatory reason.',
+  description: 'Requires `financials.manage`. Omit `amount` to release everything outstanding. Mandatory reason.' + LIFECYCLE_NOTE,
   security: SECURITY_CUSTOMER,
   request: {
     params: commitmentIdParam,
@@ -152,7 +161,7 @@ registry.registerPath({
   operationId: 'cancelPurchaseCommitment',
   tags: [TAG],
   summary: 'Cancels a commitment, releasing its entire remaining outstanding balance.',
-  description: 'Requires `financials.manage`. Mandatory reason.',
+  description: 'Requires `financials.manage`. Mandatory reason.' + LIFECYCLE_NOTE,
   security: SECURITY_CUSTOMER,
   request: {
     params: commitmentIdParam,

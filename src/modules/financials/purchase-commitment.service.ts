@@ -1,6 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { Prisma, type PrismaClient, type PurchaseCommitmentStatus } from '@prisma/client';
-import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '../../errors/AppError.js';
+import {
+  Prisma,
+  type PrismaClient,
+  type PurchaseCommitmentOrigin,
+  type PurchaseCommitmentStatus,
+} from '@prisma/client';
+import { ConflictError, ForbiddenError, GovernanceErrorCode, NotFoundError, ValidationError } from '../../errors/AppError.js';
 import { withPublicReference } from '../../lib/public-reference.js';
 import type { AuthContext } from '../../middlewares/auth.middleware.js';
 import { recordActivity } from '../activity/activity.js';
@@ -31,6 +36,17 @@ import { BudgetAvailabilityService } from './budget-availability.service.js';
  * sourceType/sourceId/sourceEventVersion and are a no-op (returning the
  * current view) on a repeated call with the same key — see
  * PurchaseCommitmentEvent's own @@unique.
+ *
+ * M6 final remediation (design doc §20.2) — manual-vs-lifecycle governance.
+ * A commitment is LIFECYCLE-MANAGED when its work order is
+ * maintenance-linked (has a maintenanceRequestId) or it was created by
+ * formal issuance (origin = WORK_ORDER_ISSUANCE). The public, manually
+ * invoked methods below (createCommitment / adjustCommitment /
+ * consumeCommitment / releaseCommitment / cancelCommitment — the
+ * /purchase-commitments API) refuse such commitments with a 409 naming the
+ * legitimate path; the *WithinTransaction siblings used by issuance,
+ * variation authorisation and the cancellation obligation assessment are
+ * the only writers for them.
  */
 
 export interface PurchaseCommitmentEventView {
@@ -38,6 +54,10 @@ export interface PurchaseCommitmentEventView {
   eventType: string;
   amount: string;
   reason: string | null;
+  /** What produced the event: MANUAL, WORK_ORDER_ISSUANCE,
+   * LEGACY_RECONCILIATION, WORK_ORDER_VARIATION, WORK_ORDER_CANCELLATION,
+   * or a future M7 invoice source. */
+  sourceType: string;
   performedByUserId: string | null;
   createdAt: string;
 }
@@ -55,6 +75,10 @@ export interface PurchaseCommitmentView {
   releasedAmount: string;
   outstandingAmount: string;
   status: PurchaseCommitmentStatus;
+  origin: PurchaseCommitmentOrigin;
+  /** True when manual adjust/consume/release/cancel is refused — see this
+   * module's doc comment. */
+  lifecycleManaged: boolean;
   currencyCode: string;
   /** True only on the response to the action that caused it — surfaced so
    * the caller can show "this was approved over budget" without a second
@@ -71,6 +95,67 @@ export interface CreatePurchaseCommitmentInput {
   financialFundId?: string;
   amount: string;
   overrideReason?: string;
+}
+
+/** Where a commitment event came from — recorded on PurchaseCommitmentEvent
+ * (sourceType/sourceId) so every lifecycle-driven change is attributable to
+ * the issuance, reconciliation, variation or cancellation that caused it. */
+export interface CommitmentEventSource {
+  sourceType: string;
+  sourceId: string;
+}
+
+/** Called by authorizeAgainstBudget immediately BEFORE the existing
+ * over-budget decision (decideOverBudget) whenever the proposed exposure
+ * exceeds an APPROVED budget line's availability — lets a caller layer an
+ * additional authority rule on top (issuance's scheme-policy committee
+ * check, design doc §20.6). Never called for the no-approved-budget case. */
+export type OverBudgetHook = (context: { available: string }) => Promise<void>;
+
+export interface CommitmentWriteOptions {
+  origin?: PurchaseCommitmentOrigin;
+  source?: CommitmentEventSource;
+  beforeOverBudgetDecision?: OverBudgetHook;
+}
+
+export interface LegacyManualCommitmentView {
+  id: string;
+  publicReference: string;
+  organisationId: string;
+  propertyId: string;
+  workOrderId: string;
+  workOrderPublicReference: string;
+  workOrderStatus: string;
+  maintenanceRequestId: string;
+  committedAmount: string;
+  outstandingAmount: string;
+  status: PurchaseCommitmentStatus;
+  createdAt: string;
+  /** What the controlled reconciliation path will do with it. */
+  reconciliationPath: 'RECONCILE_AT_ISSUANCE' | 'LIFECYCLE_MANAGED_AFTER_ISSUANCE' | 'CANCELLATION_ASSESSMENT_OR_NONE';
+}
+
+type ManualAction = 'create' | 'adjust' | 'consume' | 'release' | 'cancel';
+
+const MANUAL_REFUSAL: Record<ManualAction, string> = {
+  create:
+    'This work order is maintenance-linked: its purchase commitment is created automatically when the work order is formally issued. Manual creation is not available.',
+  adjust:
+    'This commitment is managed by its work order lifecycle. Its amount changes only through formal issuance or an authorised work order variation, not a manual adjustment.',
+  consume:
+    'This commitment is managed by its work order lifecycle. Consumption will be recorded by supplier invoice matching (M7), not manually.',
+  release:
+    'This commitment is managed by its work order lifecycle. Unused commitment is released only through the work order’s cancellation obligation assessment (POST /work-orders/{id}/cancel).',
+  cancel:
+    'This commitment is managed by its work order lifecycle. It can only be released through the work order’s cancellation obligation assessment (POST /work-orders/{id}/cancel), not cancelled manually.',
+};
+
+/** See this module's doc comment. */
+export function isLifecycleManaged(commitment: {
+  origin: PurchaseCommitmentOrigin;
+  workOrder: { maintenanceRequestId: string | null };
+}): boolean {
+  return commitment.origin === 'WORK_ORDER_ISSUANCE' || commitment.workOrder.maintenanceRequestId !== null;
 }
 
 export interface AdjustPurchaseCommitmentInput {
@@ -93,6 +178,7 @@ export interface ConsumePurchaseCommitmentInput {
 
 const COMMITMENT_INCLUDE = {
   events: { orderBy: { createdAt: 'asc' as const } },
+  workOrder: { select: { maintenanceRequestId: true } },
 } satisfies Prisma.PurchaseCommitmentInclude;
 
 type CommitmentWithEvents = Prisma.PurchaseCommitmentGetPayload<{ include: typeof COMMITMENT_INCLUDE }>;
@@ -119,6 +205,8 @@ function toView(commitment: CommitmentWithEvents, overBudgetWarning = false): Pu
     releasedAmount: commitment.releasedAmount.toFixed(2),
     outstandingAmount: outstandingOf(commitment).toFixed(2),
     status: commitment.status,
+    origin: commitment.origin,
+    lifecycleManaged: isLifecycleManaged(commitment),
     currencyCode: commitment.currencyCode,
     overBudgetWarning,
     createdAt: commitment.createdAt.toISOString(),
@@ -128,6 +216,7 @@ function toView(commitment: CommitmentWithEvents, overBudgetWarning = false): Pu
       eventType: e.eventType,
       amount: e.amount.toFixed(2),
       reason: e.reason,
+      sourceType: e.sourceType,
       performedByUserId: e.performedByUserId,
       createdAt: e.createdAt.toISOString(),
     })),
@@ -161,6 +250,63 @@ export class PurchaseCommitmentService {
       include: COMMITMENT_INCLUDE,
     });
     return commitment ? toView(commitment) : null;
+  }
+
+  /**
+   * Design doc §20.2 — read-only legacy assessment: every MANUAL commitment
+   * on a maintenance-linked work order (created through the M2 manual
+   * endpoint before the remediation closed it, or backfilled MANUAL by the
+   * remediation migration). Never mutates anything. Scoped to one
+   * organisation when given; the dev assessment script calls it unscoped.
+   */
+  async listLegacyManualCommitments(organisationId?: string): Promise<LegacyManualCommitmentView[]> {
+    const rows = await this.prisma.purchaseCommitment.findMany({
+      where: {
+        origin: 'MANUAL',
+        workOrder: { maintenanceRequestId: { not: null } },
+        ...(organisationId ? { organisationId } : {}),
+      },
+      include: { workOrder: { select: { publicReference: true, status: true, maintenanceRequestId: true } } },
+      orderBy: { createdAt: 'asc' },
+    });
+    return rows.map((row) => ({
+      id: row.id,
+      publicReference: row.publicReference,
+      organisationId: row.organisationId,
+      propertyId: row.propertyId,
+      workOrderId: row.workOrderId,
+      workOrderPublicReference: row.workOrder.publicReference,
+      workOrderStatus: row.workOrder.status,
+      maintenanceRequestId: row.workOrder.maintenanceRequestId!,
+      committedAmount: row.committedAmount.toFixed(2),
+      outstandingAmount: outstandingOf(row).toFixed(2),
+      status: row.status,
+      createdAt: row.createdAt.toISOString(),
+      reconciliationPath:
+        row.workOrder.status === 'DRAFT' || row.workOrder.status === 'READY'
+          ? 'RECONCILE_AT_ISSUANCE'
+          : row.workOrder.status === 'CANCELLED'
+            ? 'CANCELLATION_ASSESSMENT_OR_NONE'
+            : 'LIFECYCLE_MANAGED_AFTER_ISSUANCE',
+    }));
+  }
+
+  /** §20.2 — refuses a MANUAL (API-invoked) mutation of a lifecycle-managed
+   * commitment. Read inside the caller's transaction. */
+  private async assertManualMutationAllowed(
+    tx: Prisma.TransactionClient,
+    organisationId: string,
+    commitmentId: string,
+    action: Exclude<ManualAction, 'create'>,
+  ): Promise<void> {
+    const commitment = await tx.purchaseCommitment.findFirst({
+      where: { id: commitmentId, organisationId },
+      select: { origin: true, workOrder: { select: { maintenanceRequestId: true } } },
+    });
+    if (!commitment) throw new NotFoundError('Purchase commitment not found');
+    if (isLifecycleManaged(commitment)) {
+      throw new ConflictError(MANUAL_REFUSAL[action], undefined, GovernanceErrorCode.COMMITMENT_LIFECYCLE_MANAGED);
+    }
   }
 
   /** Resolves (and validates) the fund + optional budget line a new
@@ -204,6 +350,7 @@ export class PurchaseCommitmentService {
     proposedOutstandingDelta: Prisma.Decimal,
     overrideReason: string | undefined,
     excludeCommitmentId?: string,
+    beforeOverBudgetDecision?: OverBudgetHook,
   ): Promise<{ overBudgetWarning: boolean }> {
     if (!financialBudgetLineId) {
       // No approved budget to compare against at all — treated the same
@@ -225,6 +372,9 @@ export class PurchaseCommitmentService {
     const remainingAfter = new Prisma.Decimal(availability.available).minus(proposedOutstandingDelta);
     if (remainingAfter.greaterThanOrEqualTo(0)) {
       return { overBudgetWarning: false };
+    }
+    if (beforeOverBudgetDecision) {
+      await beforeOverBudgetDecision({ available: availability.available });
     }
     return this.decideOverBudget(
       tx,
@@ -251,11 +401,19 @@ export class PurchaseCommitmentService {
     // approve holder lets this through — "do not silently allow an
     // over-budget commitment" (client's M2 §5).
     if (!overrideReason || !overrideReason.trim()) {
-      throw new ConflictError(`${message} Provide an authorised override reason to proceed.`);
+      throw new ConflictError(
+        `${message} Provide an authorised override reason to proceed.`,
+        undefined,
+        GovernanceErrorCode.BUDGET_OVERRIDE_REASON_REQUIRED,
+      );
     }
     const canApprove = await this.authz.can(auth, 'financials.approve', propertyId);
     if (!canApprove) {
-      throw new ForbiddenError('Overriding a budget restriction requires financials.approve.');
+      throw new ForbiddenError(
+        'Overriding a budget restriction requires financials.approve.',
+        undefined,
+        GovernanceErrorCode.BUDGET_OVERRIDE_REQUIRES_APPROVAL,
+      );
     }
     return { overBudgetWarning: true };
   }
@@ -265,9 +423,20 @@ export class PurchaseCommitmentService {
     auth: AuthContext,
     input: CreatePurchaseCommitmentInput,
   ): Promise<PurchaseCommitmentView> {
-    const { commitmentId, overBudgetWarning } = await this.prisma.$transaction((tx) =>
-      this.createCommitmentWithinTransaction(tx, organisationId, auth, input),
-    );
+    const { commitmentId, overBudgetWarning } = await this.prisma.$transaction(async (tx) => {
+      // §20.2 — manual creation is refused for a maintenance-linked work
+      // order; issuance (createCommitmentWithinTransaction, called directly)
+      // is the only creator for those.
+      const workOrder = await tx.workOrder.findFirst({
+        where: { id: input.workOrderId, organisationId },
+        select: { maintenanceRequestId: true },
+      });
+      if (!workOrder) throw new NotFoundError('Work order not found');
+      if (workOrder.maintenanceRequestId) {
+        throw new ConflictError(MANUAL_REFUSAL.create, undefined, GovernanceErrorCode.COMMITMENT_LIFECYCLE_MANAGED);
+      }
+      return this.createCommitmentWithinTransaction(tx, organisationId, auth, input);
+    });
 
     const commitment = await this.prisma.purchaseCommitment.findFirst({
       where: { id: commitmentId, organisationId },
@@ -293,6 +462,7 @@ export class PurchaseCommitmentService {
     organisationId: string,
     auth: AuthContext,
     input: CreatePurchaseCommitmentInput,
+    options: CommitmentWriteOptions = {},
   ): Promise<{ commitmentId: string; overBudgetWarning: boolean }> {
     const workOrder = await tx.workOrder.findFirst({ where: { id: input.workOrderId, organisationId } });
     if (!workOrder) throw new NotFoundError('Work order not found');
@@ -338,7 +508,12 @@ export class PurchaseCommitmentService {
       financialBudgetLineId,
       amount,
       input.overrideReason,
+      undefined,
+      options.beforeOverBudgetDecision,
     );
+
+    const origin = options.origin ?? 'MANUAL';
+    const source = options.source ?? { sourceType: 'MANUAL', sourceId: randomUUID() };
 
     const commitment = await withPublicReference('PCOM', (publicReference) =>
       tx.purchaseCommitment.create({
@@ -353,6 +528,7 @@ export class PurchaseCommitmentService {
           originalCommittedAmount: amount,
           committedAmount: amount,
           currencyCode: workOrder.currencyCode,
+          origin,
         },
       }),
     );
@@ -366,8 +542,8 @@ export class PurchaseCommitmentService {
         amount,
         reason: overBudgetWarning ? (input.overrideReason ?? null) : null,
         performedByUserId: auth.userId,
-        sourceType: 'MANUAL',
-        sourceId: randomUUID(),
+        sourceType: source.sourceType,
+        sourceId: source.sourceId,
       },
     });
     if (overBudgetWarning && input.overrideReason) {
@@ -380,8 +556,9 @@ export class PurchaseCommitmentService {
           amount,
           reason: input.overrideReason,
           performedByUserId: auth.userId,
-          sourceType: 'MANUAL',
-          sourceId: randomUUID(),
+          sourceType: source.sourceType,
+          // Distinct key from the CREATED event above (same source).
+          sourceId: `${source.sourceId}:override`,
         },
       });
     }
@@ -413,9 +590,10 @@ export class PurchaseCommitmentService {
       throw new ValidationError('An adjustment must be non-zero.');
     }
 
-    const overBudgetWarning = await this.prisma.$transaction((tx) =>
-      this.adjustCommitmentWithinTransaction(tx, organisationId, auth, id, input),
-    );
+    const overBudgetWarning = await this.prisma.$transaction(async (tx) => {
+      await this.assertManualMutationAllowed(tx, organisationId, id, 'adjust');
+      return this.adjustCommitmentWithinTransaction(tx, organisationId, auth, id, input);
+    });
 
     const commitment = await this.prisma.purchaseCommitment.findFirst({
       where: { id, organisationId },
@@ -432,6 +610,7 @@ export class PurchaseCommitmentService {
     auth: AuthContext,
     id: string,
     input: AdjustPurchaseCommitmentInput,
+    options: Pick<CommitmentWriteOptions, 'source' | 'beforeOverBudgetDecision'> = {},
   ): Promise<boolean> {
     if (!input.reason.trim()) {
       throw new ValidationError('An adjustment requires a reason.');
@@ -440,6 +619,7 @@ export class PurchaseCommitmentService {
     if (deltaAmount.isZero()) {
       throw new ValidationError('An adjustment must be non-zero.');
     }
+    const source = options.source ?? { sourceType: 'MANUAL', sourceId: randomUUID() };
 
     const commitment = await tx.purchaseCommitment.findFirst({ where: { id, organisationId } });
     if (!commitment) throw new NotFoundError('Purchase commitment not found');
@@ -474,6 +654,7 @@ export class PurchaseCommitmentService {
         newOutstanding,
         input.overrideReason,
         commitment.id,
+        options.beforeOverBudgetDecision,
       ));
     }
 
@@ -494,8 +675,8 @@ export class PurchaseCommitmentService {
         amount: deltaAmount,
         reason: input.reason,
         performedByUserId: auth.userId,
-        sourceType: 'MANUAL',
-        sourceId: randomUUID(),
+        sourceType: source.sourceType,
+        sourceId: source.sourceId,
       },
     });
     if (overBudgetWarning && input.overrideReason) {
@@ -508,8 +689,8 @@ export class PurchaseCommitmentService {
           amount: deltaAmount,
           reason: input.overrideReason,
           performedByUserId: auth.userId,
-          sourceType: 'MANUAL',
-          sourceId: randomUUID(),
+          sourceType: source.sourceType,
+          sourceId: `${source.sourceId}:override`,
         },
       });
     }
@@ -542,6 +723,7 @@ export class PurchaseCommitmentService {
     const sourceEventVersion = input.sourceEventVersion ?? 1;
 
     await this.prisma.$transaction(async (tx) => {
+      await this.assertManualMutationAllowed(tx, organisationId, id, 'consume');
       const commitment = await tx.purchaseCommitment.findFirst({ where: { id, organisationId } });
       if (!commitment) throw new NotFoundError('Purchase commitment not found');
       await tx.$queryRaw`SELECT id FROM "purchase_commitments" WHERE id = ${commitment.id} FOR UPDATE`;
@@ -713,7 +895,10 @@ export class PurchaseCommitmentService {
     id: string,
     input: ReleaseOrCancelPurchaseCommitmentInput,
   ): Promise<PurchaseCommitmentView> {
-    await this.prisma.$transaction((tx) => this.releaseCommitmentWithinTransaction(tx, organisationId, auth, id, input));
+    await this.prisma.$transaction(async (tx) => {
+      await this.assertManualMutationAllowed(tx, organisationId, id, 'release');
+      await this.releaseCommitmentWithinTransaction(tx, organisationId, auth, id, input);
+    });
     return this.get(organisationId, id);
   }
 
@@ -724,10 +909,12 @@ export class PurchaseCommitmentService {
     auth: AuthContext,
     id: string,
     input: ReleaseOrCancelPurchaseCommitmentInput,
+    options: Pick<CommitmentWriteOptions, 'source'> = {},
   ): Promise<void> {
     if (!input.reason.trim()) {
       throw new ValidationError('A release requires a reason.');
     }
+    const source = options.source ?? { sourceType: 'MANUAL', sourceId: randomUUID() };
 
     const commitment = await tx.purchaseCommitment.findFirst({ where: { id, organisationId } });
     if (!commitment) throw new NotFoundError('Purchase commitment not found');
@@ -762,8 +949,8 @@ export class PurchaseCommitmentService {
         amount: amount.negated(),
         reason: input.reason,
         performedByUserId: auth.userId,
-        sourceType: 'MANUAL',
-        sourceId: randomUUID(),
+        sourceType: source.sourceType,
+        sourceId: source.sourceId,
       },
     });
 
@@ -784,7 +971,10 @@ export class PurchaseCommitmentService {
     id: string,
     input: ReleaseOrCancelPurchaseCommitmentInput,
   ): Promise<PurchaseCommitmentView> {
-    await this.prisma.$transaction((tx) => this.cancelCommitmentWithinTransaction(tx, organisationId, auth, id, input));
+    await this.prisma.$transaction(async (tx) => {
+      await this.assertManualMutationAllowed(tx, organisationId, id, 'cancel');
+      await this.cancelCommitmentWithinTransaction(tx, organisationId, auth, id, input);
+    });
     return this.get(organisationId, id);
   }
 

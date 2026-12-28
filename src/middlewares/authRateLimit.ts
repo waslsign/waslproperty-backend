@@ -132,3 +132,42 @@ export function createContractorClarificationRateLimiter() {
     },
   });
 }
+
+/**
+ * M6 final remediation (design doc §20.8) — the public contractor
+ * work-order-document link. Same two-layer shape as the committee external
+ * routes: a per-IP bound against spraying guessed tokens, and a per-token
+ * bound on how many short-lived download URLs one link can mint.
+ */
+export function createWorkOrderDocumentAccessIpRateLimiter() {
+  return rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: skipInTest,
+    message: {
+      error: {
+        code: 'TOO_MANY_REQUESTS',
+        message: 'Too many attempts from this network. Please wait a few minutes and try again.',
+      },
+    },
+  });
+}
+
+export function createWorkOrderDocumentDownloadRateLimiter() {
+  return rateLimit({
+    windowMs: 60 * 60 * 1000,
+    limit: 20,
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: skipInTest,
+    keyGenerator: (req) => `wo-document:${req.params.token}`,
+    message: {
+      error: {
+        code: 'TOO_MANY_REQUESTS',
+        message: 'Too many downloads for this link. Please wait before trying again.',
+      },
+    },
+  });
+}

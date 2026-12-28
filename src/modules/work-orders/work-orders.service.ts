@@ -1,10 +1,20 @@
 import { Prisma, type PrismaClient, type WorkOrderStatus } from '@prisma/client';
 import { recordActivity } from '../activity/activity.js';
-import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '../../errors/AppError.js';
+import { ConflictError, ForbiddenError, GovernanceErrorCode, NotFoundError, ValidationError } from '../../errors/AppError.js';
 import type { PaginatedResult } from '../../lib/pagination.js';
 import { withPublicReference } from '../../lib/public-reference.js';
-import { putObjectBytes, presignGet } from '../../lib/s3.js';
-import { generateWorkOrderIssuanceDocument, type WorkOrderIssuanceDocumentInput } from '../../lib/workOrderIssuanceDocument.js';
+import { deleteObjectBestEffort, presignGet } from '../../lib/s3.js';
+import type { WorkOrderIssuanceDocumentInput } from '../../lib/workOrderIssuanceDocument.js';
+import { env } from '../../config/env.js';
+import {
+  generateWorkOrderDocumentAccessToken,
+  hashWorkOrderDocumentAccessToken,
+  workOrderDocumentAccessTokenExpiresAt,
+  WORK_ORDER_DOCUMENT_TOKEN_TTL_DAYS,
+} from '../../lib/tokens.js';
+import { enqueueJob, type JobHandlerEntry } from '../onboarding/processing/job-runner.js';
+import { notifyOrgStaff } from '../notifications/notifications.js';
+import { normaliseIssuanceSnapshot, renderAndStoreIssuanceDocument } from './issuance-document-storage.js';
 import { emailService, isEmailSendSuppressed } from '../../lib/email.js';
 import { logger } from '../../lib/logger.js';
 import { ContractorsService } from '../contractors/contractors.service.js';
@@ -15,12 +25,14 @@ import { notifyUser } from '../notifications/notifications.js';
 import { canReleaseWorkOrder, deriveWorkflowResult } from '../quotes/workflow-result.js';
 import { ApprovalPolicyService } from '../approval-policy/approval-policy.service.js';
 import { BudgetAvailabilityService } from '../financials/budget-availability.service.js';
-import { PurchaseCommitmentService } from '../financials/purchase-commitment.service.js';
+import { PurchaseCommitmentService, type OverBudgetHook } from '../financials/purchase-commitment.service.js';
 import { WorkOrderVariationsService } from './work-order-variations.service.js';
+import { assessIssuanceFinancialAllocation, type IssuanceFinancialAllocation } from './issuance-financial-allocation.js';
 import type {
   AcknowledgeWorkOrderInput,
   AssignContractorInput,
   CancelWorkOrderInput,
+  ObligationAssessmentInput,
   CreateWorkOrderInput,
   IssueWorkOrderInput,
   UpdateCostInput,
@@ -126,12 +138,101 @@ function stripFinancialAllocation<
   };
 }
 
+/** Document content a caller may supply — everything in the issuance body
+ * except the confirmation flag and the override reason (which feeds the
+ * commitment, not the document). */
+type IssuanceDocumentContentInput = Partial<Omit<IssueWorkOrderInput, 'siteDetailsConfirmed' | 'overrideReason'>>;
+
+/** M6 final remediation (design doc §20.1) — where a suggested site detail
+ * came from. MAINTENANCE_REQUEST = the request's own staff-entered,
+ * purpose-built site fields (never the resident reporter's personal
+ * contact details); PROPERTY_DEFAULT = Property.defaultSite*; NONE = empty. */
+export type SiteDetailSource = 'MAINTENANCE_REQUEST' | 'PROPERTY_DEFAULT' | 'NONE';
+export interface SiteDetailSuggestion {
+  value: string | null;
+  source: SiteDetailSource;
+}
+
+function suggestSiteDetail(requestValue: string | null | undefined, propertyDefault: string | null | undefined): SiteDetailSuggestion {
+  if (requestValue) return { value: requestValue, source: 'MAINTENANCE_REQUEST' };
+  if (propertyDefault) return { value: propertyDefault, source: 'PROPERTY_DEFAULT' };
+  return { value: null, source: 'NONE' };
+}
+
+/** The public shape of the preview's financialAllocation block. */
+function allocationView(allocation: IssuanceFinancialAllocation) {
+  return {
+    financiallyManaged: allocation.financiallyManaged,
+    applicable: allocation.applicable,
+    reason: allocation.reason,
+    complete: allocation.complete,
+    missing: allocation.missing,
+    budgetLineRequired: allocation.budgetLineRequired,
+  };
+}
+
+function money(value: Prisma.Decimal): string {
+  return value.toFixed(2);
+}
+
 function formatStatusLabel(status: string): string {
   return status
     .toLowerCase()
     .split('_')
     .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
     .join(' ');
+}
+
+/** §20.4 — attempts per generation job before the version is marked FAILED. */
+export const WORK_ORDER_DOCUMENT_GENERATION_MAX_ATTEMPTS = 3;
+
+/** §20.8 — the externally meaningful state of a contractor access link. */
+function accessTokenStateView(token: {
+  id: string;
+  expiresAt: Date;
+  revokedAt: Date | null;
+  revokedReason: string | null;
+  lastAccessedAt: Date | null;
+  accessCount: number;
+}) {
+  const state = token.revokedAt ? 'REVOKED' : token.expiresAt.getTime() < Date.now() ? 'EXPIRED' : 'ACTIVE';
+  return {
+    id: token.id,
+    state: state as 'ACTIVE' | 'REVOKED' | 'EXPIRED',
+    expiresAt: token.expiresAt,
+    revokedAt: token.revokedAt,
+    revokedReason: token.revokedReason,
+    lastAccessedAt: token.lastAccessedAt,
+    accessCount: token.accessCount,
+  };
+}
+
+/** §20.8 — revokes every still-active contractor access link of a work
+ * order (or one, by id). Used inside cancelWorkOrder's and
+ * assignContractor's transactions and by the staff revoke endpoint. */
+export async function revokeWorkOrderDocumentAccessTokens(
+  tx: Prisma.TransactionClient,
+  workOrderId: string,
+  reason: 'CANCELLED' | 'CONTRACTOR_CHANGED' | 'STAFF_REVOKED',
+  revokedByUserId: string | null,
+  tokenId?: string,
+): Promise<number> {
+  const result = await tx.workOrderDocumentAccessToken.updateMany({
+    where: { workOrderId, revokedAt: null, ...(tokenId ? { id: tokenId } : {}) },
+    data: { revokedAt: new Date(), revokedReason: reason, revokedByUserId },
+  });
+  return result.count;
+}
+
+/** §20.4 — registered with the existing ProcessingJob runner
+ * (onboarding-job-scheduler.ts), exactly like the quote-extraction handler. */
+export function createWorkOrderDocumentGenerationJobHandler(prisma: PrismaClient): JobHandlerEntry {
+  const service = new WorkOrdersService(prisma);
+  const documentIdOf = (payload: Prisma.JsonValue) => (payload as { documentId?: string } | null)?.documentId ?? '';
+  return {
+    run: async (payload) => (await service.runDocumentGeneration(documentIdOf(payload))) as unknown as Prisma.InputJsonValue,
+    onFinalFailure: async (payload, lastError) => service.onDocumentGenerationFinalFailure(documentIdOf(payload), lastError),
+  };
 }
 
 export class WorkOrdersService {
@@ -498,7 +599,7 @@ export class WorkOrdersService {
     organisationId: string,
     auth: AuthContext,
     query: WorkOrderQuery,
-  ): Promise<PaginatedResult<Prisma.WorkOrderGetPayload<{ include: typeof workOrderInclude }>>> {
+  ): Promise<PaginatedResult<Prisma.WorkOrderGetPayload<{ include: typeof workOrderInclude }> & { hasPurchaseCommitment: boolean }>> {
     const accessible = await this.authz.getAccessiblePropertyIds(auth, 'work_orders.view');
     if (accessible !== 'ALL' && accessible.length === 0) {
       return { items: [], page: query.page, pageSize: query.pageSize, total: 0 };
@@ -536,19 +637,40 @@ export class WorkOrdersService {
     // since a portfolio manager's financials.view grant can differ
     // property to property.
     const financialsAccessible = await this.authz.getAccessiblePropertyIds(auth, 'financials.view');
-    const visibleItems = items.map((item) =>
-      financialsAccessible === 'ALL' || financialsAccessible.includes(item.propertyId)
-        ? item
-        : stripFinancialAllocation(item),
+    const committed = new Set(
+      (
+        await this.prisma.purchaseCommitment.findMany({
+          where: { workOrderId: { in: items.map((i) => i.id) } },
+          select: { workOrderId: true },
+        })
+      ).map((c) => c.workOrderId),
     );
+    const visibleItems = items.map((item) => ({
+      ...(financialsAccessible === 'ALL' || financialsAccessible.includes(item.propertyId)
+        ? item
+        : stripFinancialAllocation(item)),
+      hasPurchaseCommitment: committed.has(item.id),
+    }));
 
     return { items: visibleItems, page: query.page, pageSize: query.pageSize, total };
+  }
+
+  /** M6 final remediation — whether ANY purchase commitment (any status)
+   * exists for the work order. A boolean only (no amounts), so it is shown to
+   * every work_orders.view holder: the UI needs it to know that cancelling
+   * will require work_orders.issue (design doc §20.1) for users who cannot
+   * read the commitment itself. */
+  private async hasPurchaseCommitment(workOrderId: string) {
+    return (await this.prisma.purchaseCommitment.count({ where: { workOrderId } })) > 0;
   }
 
   async getById(organisationId: string, auth: AuthContext, workOrderId: string) {
     const workOrder = await this.getOwned(organisationId, workOrderId);
     const canViewFinancials = await this.authz.can(auth, 'financials.view', workOrder.propertyId);
-    return canViewFinancials ? workOrder : stripFinancialAllocation(workOrder);
+    return {
+      ...(canViewFinancials ? workOrder : stripFinancialAllocation(workOrder)),
+      hasPurchaseCommitment: await this.hasPurchaseCommitment(workOrder.id),
+    };
   }
 
   async findByMaintenanceRequestId(organisationId: string, auth: AuthContext, maintenanceRequestId: string) {
@@ -558,7 +680,10 @@ export class WorkOrdersService {
     });
     if (!workOrder) return workOrder;
     const canViewFinancials = await this.authz.can(auth, 'financials.view', workOrder.propertyId);
-    return canViewFinancials ? workOrder : stripFinancialAllocation(workOrder);
+    return {
+      ...(canViewFinancials ? workOrder : stripFinancialAllocation(workOrder)),
+      hasPurchaseCommitment: await this.hasPurchaseCommitment(workOrder.id),
+    };
   }
 
   async updateStatus(
@@ -703,6 +828,12 @@ export class WorkOrdersService {
         data: { contractorId: contractor.id },
       });
 
+      // §20.8 — a different contractor must never keep (or gain) access to
+      // documents issued to the previous one.
+      if (workOrder.contractorId && workOrder.contractorId !== contractor.id) {
+        await revokeWorkOrderDocumentAccessTokens(tx, workOrderId, 'CONTRACTOR_CHANGED', actorUserId);
+      }
+
       await recordActivity(tx, {
         organisationId,
         propertyId: workOrder.propertyId,
@@ -768,11 +899,14 @@ export class WorkOrdersService {
    * ContractorQuote has no numeric version column of its own (revisions
    * form a linked list — see its own doc comment on previousQuoteId), so
    * this is computed on demand rather than adding one purely for display. */
-  private async describeQuoteRevision(quoteId: string): Promise<string> {
+  private async describeQuoteRevision(
+    quoteId: string,
+    client: PrismaClient | Prisma.TransactionClient = this.prisma,
+  ): Promise<string> {
     let depth = 0;
     let currentId: string | null = quoteId;
     while (currentId) {
-      const row: { previousQuoteId: string | null } | null = await this.prisma.contractorQuote.findUnique({
+      const row: { previousQuoteId: string | null } | null = await client.contractorQuote.findUnique({
         where: { id: currentId },
         select: { previousQuoteId: true },
       });
@@ -783,7 +917,7 @@ export class WorkOrdersService {
     // Contractor-facing label — never the internal quote id. Prefer the
     // contractor's own quotation number/date as printed on their document;
     // fall back to the date WaslProp received it.
-    const quote = await this.prisma.contractorQuote.findUnique({
+    const quote = await client.contractorQuote.findUnique({
       where: { id: quoteId },
       select: { quotationReference: true, quotationDate: true, submittedAt: true, createdAt: true },
     });
@@ -854,19 +988,20 @@ export class WorkOrdersService {
     organisationId: string,
     workOrder: Prisma.WorkOrderGetPayload<{ include: typeof workOrderInclude }>,
     governingQuote: ReturnType<WorkOrdersService['governingQuote']>,
+    client: PrismaClient | Prisma.TransactionClient = this.prisma,
   ) {
     // §8 — the real amount to commit/print is the current authorised
     // total (original amount + every APPROVED variation), never the
     // quote's own amount in isolation — a variation can legitimately be
     // recorded (and approved) before issuance, since WorkOrderVariationsService.create
     // only ever blocks on a CANCELLED work order, not on status < ISSUED.
-    const commercialSummary = await this.variations.getCommercialSummary(organisationId, workOrder.id);
+    const commercialSummary = await this.variations.getCommercialSummary(organisationId, workOrder.id, client);
 
-    const organisation = await this.prisma.organisation.findUniqueOrThrow({
+    const organisation = await client.organisation.findUniqueOrThrow({
       where: { id: organisationId },
       select: { name: true },
     });
-    const property = await this.prisma.property.findUniqueOrThrow({
+    const property = await client.property.findUniqueOrThrow({
       where: { id: workOrder.propertyId },
       select: {
         name: true,
@@ -878,17 +1013,17 @@ export class WorkOrdersService {
         country: true,
       },
     });
-    const financialConfiguration = await this.prisma.financialConfiguration.findUnique({
+    const financialConfiguration = await client.financialConfiguration.findUnique({
       where: { propertyId: workOrder.propertyId },
       select: { defaultWorkOrderConditions: true },
     });
     const attachments = governingQuote
-      ? await this.prisma.contractorQuoteAttachment.findMany({
+      ? await client.contractorQuoteAttachment.findMany({
           where: { contractorQuoteId: governingQuote.id, status: 'ACTIVE' },
           select: { fileName: true },
         })
       : [];
-    const revisionLabel = governingQuote ? await this.describeQuoteRevision(governingQuote.id) : null;
+    const revisionLabel = governingQuote ? await this.describeQuoteRevision(governingQuote.id, client) : null;
 
     return {
       governingQuote,
@@ -904,7 +1039,7 @@ export class WorkOrdersService {
   private buildIssuanceDocumentInput(
     workOrder: Prisma.WorkOrderGetPayload<{ include: typeof workOrderInclude }>,
     prepared: Awaited<ReturnType<WorkOrdersService['loadIssuanceContent']>>,
-    input: IssueWorkOrderInput,
+    input: IssuanceDocumentContentInput,
     issuedByName: string,
     issuanceDate: Date,
   ) {
@@ -941,8 +1076,11 @@ export class WorkOrdersService {
       approvedVariationsAmount: approvedVariationsAmount.isZero() ? null : approvedVariationsAmount.toFixed(2),
       totalAmount: totalAmount.toFixed(2),
       currencyCode: workOrder.currencyCode,
-      siteContactName: input.siteContactName ?? workOrder.siteContactName ?? null,
-      siteAccessInstructions: input.siteAccessInstructions ?? workOrder.siteAccessInstructions ?? null,
+      // §20.1 — exactly what the caller supplied (the manager-confirmed
+      // values at issuance; the previous version's values on regeneration),
+      // never silently filled in from anywhere else.
+      siteContactName: input.siteContactName ?? null,
+      siteAccessInstructions: input.siteAccessInstructions ?? null,
       commencementDate: input.commencementDate ? input.commencementDate.toISOString().slice(0, 10) : null,
       completionDate: input.completionDate ? input.completionDate.toISOString().slice(0, 10) : null,
       warrantyInfo: governingQuote?.warrantyInfo ?? null,
@@ -954,10 +1092,81 @@ export class WorkOrdersService {
   }
 
   /**
+   * §20.1 — suggested site contact / access instructions for the issue
+   * modal, each with its source. Never reads the resident reporter's
+   * personal contact details (reportedOnBehalfOf*, the reporter's profile).
+   */
+  private async suggestSiteDetails(workOrder: { maintenanceRequestId: string | null; propertyId: string }) {
+    const request = workOrder.maintenanceRequestId
+      ? await this.prisma.maintenanceRequest.findUnique({
+          where: { id: workOrder.maintenanceRequestId },
+          select: { siteContactName: true, siteAccessInstructions: true },
+        })
+      : null;
+    const property = await this.prisma.property.findUniqueOrThrow({
+      where: { id: workOrder.propertyId },
+      select: { defaultSiteContactName: true, defaultSiteAccessInstructions: true },
+    });
+    return {
+      siteContactName: suggestSiteDetail(request?.siteContactName, property.defaultSiteContactName),
+      siteAccessInstructions: suggestSiteDetail(request?.siteAccessInstructions, property.defaultSiteAccessInstructions),
+      /** Issuance requires siteDetailsConfirmed: true. */
+      confirmationRequired: true as const,
+    };
+  }
+
+  /** The allocation fields issuance commits against, read with `client`
+   * (the issuance transaction re-reads them after its row lock). */
+  private async readAllocation(
+    client: PrismaClient | Prisma.TransactionClient,
+    maintenanceRequestId: string | null,
+  ) {
+    if (!maintenanceRequestId) return null;
+    return client.maintenanceRequest.findUnique({
+      where: { id: maintenanceRequestId },
+      select: { financialFundId: true, expenseAccountId: true, financialBudgetLineId: true, procurementPath: true },
+    });
+  }
+
+  /**
+   * §20.3 — what the issued terms depend on: the governing quote (same
+   * selection as governingQuote(): newest not REJECTED/EXPIRED), its
+   * updatedAt (any revision-link, workflow, approval or amount change bumps
+   * it), and the exact set of APPROVED variations; plus the authorised
+   * total. Compared before vs. inside the issuance transaction.
+   */
+  private async readIssuanceTermsFingerprint(client: PrismaClient | Prisma.TransactionClient, workOrderId: string) {
+    const workOrder = await client.workOrder.findUniqueOrThrow({
+      where: { id: workOrderId },
+      select: { estimatedCost: true },
+    });
+    const quote = await client.contractorQuote.findFirst({
+      where: { workOrderId, status: { notIn: ['REJECTED', 'EXPIRED'] } },
+      orderBy: { createdAt: 'desc' },
+      select: { id: true, updatedAt: true },
+    });
+    const approved = await client.workOrderVariation.findMany({
+      where: { workOrderId, status: 'APPROVED' },
+      select: { id: true, amountDelta: true },
+      orderBy: { id: 'asc' },
+    });
+    const authorisedTotal = approved
+      .reduce((sum, v) => sum.plus(v.amountDelta), new Prisma.Decimal(workOrder.estimatedCost ?? 0))
+      .toFixed(2);
+    return {
+      key: [quote?.id ?? 'none', quote?.updatedAt.toISOString() ?? '', approved.map((v) => v.id).join(',')].join('|'),
+      authorisedTotal,
+    };
+  }
+
+  /**
    * Read-only dry run of issueWorkOrder — same checks, same document
    * content, zero writes (no status change, no document/commitment
    * created). Powers the frontend's "formal preview" (design doc §14)
-   * before a manager commits to issuing.
+   * before a manager commits to issuing. M6 final remediation adds the
+   * suggested site details (§20.1) and the financial allocation checklist
+   * (§20.5) — an incomplete allocation is reported here (200) so the UI
+   * can show it, while issuance itself refuses it (422).
    */
   async previewIssuance(organisationId: string, auth: AuthContext, workOrderId: string) {
     const workOrder = await this.getOwned(organisationId, workOrderId);
@@ -966,14 +1175,42 @@ export class WorkOrdersService {
       where: { id: auth.userId },
       select: { firstName: true, lastName: true },
     });
+    const siteDetails = await this.suggestSiteDetails(workOrder);
+    const issuanceDate = new Date();
     const document = this.buildIssuanceDocumentInput(
       workOrder,
       prepared,
-      {},
+      {
+        siteContactName: siteDetails.siteContactName.value ?? undefined,
+        siteAccessInstructions: siteDetails.siteAccessInstructions.value ?? undefined,
+      },
       `${issuer.firstName} ${issuer.lastName}`,
-      new Date(),
+      issuanceDate,
     );
-    return { document, commercialSummary: prepared.commercialSummary, eligibility: prepared.eligibility };
+    const allocation = await assessIssuanceFinancialAllocation(this.prisma, {
+      organisationId,
+      propertyId: workOrder.propertyId,
+      workOrderCurrencyCode: workOrder.currencyCode,
+      authorisedTotal: new Prisma.Decimal(prepared.commercialSummary.authorisedTotal),
+      issuanceDate,
+      allocation: await this.readAllocation(this.prisma, workOrder.maintenanceRequestId),
+    });
+    const existingCommitment = await this.prisma.purchaseCommitment.findUnique({
+      where: { workOrderId },
+      select: { origin: true },
+    });
+    const commitmentAction: 'CREATE' | 'RECONCILE_LEGACY' | 'NONE' = !allocation.applicable
+      ? 'NONE'
+      : existingCommitment
+        ? 'RECONCILE_LEGACY'
+        : 'CREATE';
+    return {
+      document,
+      commercialSummary: prepared.commercialSummary,
+      eligibility: prepared.eligibility,
+      siteDetails,
+      financialAllocation: { ...allocationView(allocation), commitmentAction },
+    };
   }
 
   /**
@@ -994,6 +1231,22 @@ export class WorkOrdersService {
     workOrderId: string,
     input: IssueWorkOrderInput,
   ) {
+    // §20.1 — the issuing manager must explicitly confirm the site contact /
+    // access details (schema-enforced at the route; re-asserted here for
+    // any internal caller).
+    if (input.siteDetailsConfirmed !== true) {
+      throw new ValidationError(
+        'Confirm the site contact and access details before issuing.',
+        undefined,
+        GovernanceErrorCode.SITE_DETAILS_CONFIRMATION_REQUIRED,
+      );
+    }
+    // §20.3 — read BEFORE the document content: the transaction below
+    // re-reads it under the row lock and refuses (409) if the governing
+    // quote, its revision/workflow state, or the variation set changed in
+    // between, so the stored PDF can never describe terms other than the
+    // ones actually committed.
+    const termsAtStart = await this.readIssuanceTermsFingerprint(this.prisma, workOrderId);
     const workOrder = await this.getOwned(organisationId, workOrderId);
     const prepared = await this.prepareIssuance(organisationId, workOrder);
     const issuer = await this.prisma.user.findUniqueOrThrow({
@@ -1010,20 +1263,39 @@ export class WorkOrdersService {
     );
 
     // Generated and uploaded BEFORE the transaction starts — S3 is never
-    // transactional with Postgres (see design doc §9), so the DB write
-    // below is the one atomic commit point; a failure generating/
-    // uploading the PDF simply never reaches it, leaving nothing to roll
-    // back. An upload that succeeds but is followed by a failed
-    // transaction (e.g. a budget override is required) leaves one
-    // harmless, never-referenced object in S3 — acceptable, exactly like
-    // every other presigned-upload flow in this codebase tolerates an
-    // orphaned object when its own registration step never completes.
-    const nextVersion = (workOrder.issuedDocumentVersion ?? 0) + 1;
-    const { bytes } = await generateWorkOrderIssuanceDocument(documentInput);
-    const storageKey = `work-order-issuance/${organisationId}/${workOrderId}/v${nextVersion}.pdf`;
-    await putObjectBytes(storageKey, Buffer.from(bytes), 'application/pdf');
+    // transactional with Postgres (design doc §9), so the DB write below is
+    // the one atomic commit point. M6 final remediation (§20.3): the key is
+    // unique per attempt (v<N>-<uuid>.pdf) and written with a conditional
+    // create, so a losing or failed request can never overwrite the object
+    // a successful issuance references; and any failure after the upload
+    // deletes the just-uploaded object (best effort — see the catch below).
+    // §20.5 — fail fast (before any PDF is generated or uploaded) on an
+    // incomplete allocation; re-checked authoritatively inside the
+    // transaction below.
+    const preCheck = await assessIssuanceFinancialAllocation(this.prisma, {
+      organisationId,
+      propertyId: workOrder.propertyId,
+      workOrderCurrencyCode: workOrder.currencyCode,
+      authorisedTotal: new Prisma.Decimal(prepared.commercialSummary.authorisedTotal),
+      issuanceDate,
+      allocation: await this.readAllocation(this.prisma, workOrder.maintenanceRequestId),
+    });
+    if (preCheck.applicable && !preCheck.complete) {
+      throw new ValidationError(
+        `Cannot issue this work order: its financial allocation is incomplete — ${preCheck.missing.map((m) => m.message).join(' ')}`,
+        { missing: preCheck.missing },
+        GovernanceErrorCode.FINANCIAL_ALLOCATION_INCOMPLETE,
+      );
+    }
 
-    const { documentId } = await this.prisma.$transaction(async (tx) => {
+    const nextVersion = (workOrder.issuedDocumentVersion ?? 0) + 1;
+    // The persisted snapshot is exactly the object the PDF is rendered from.
+    const snapshot = normaliseIssuanceSnapshot(documentInput);
+    const stored = await renderAndStoreIssuanceDocument(organisationId, workOrderId, nextVersion, snapshot);
+
+    let documentId: string;
+    try {
+      ({ documentId } = await this.prisma.$transaction(async (tx) => {
       // Row-locked so two concurrent issuance requests for the same work
       // order can never both succeed (§9) — the loser's re-check below
       // always sees the winner's already-committed ISSUED status.
@@ -1035,6 +1307,47 @@ export class WorkOrdersService {
         );
       }
 
+      // §20.3 — the terms the PDF was built from must still be the terms
+      // being committed. Quote revision / workflow changes and variation
+      // authorisation take this same row lock, so after it nothing can
+      // change them until this transaction ends.
+      const termsNow = await this.readIssuanceTermsFingerprint(tx, workOrderId);
+      if (
+        termsNow.key !== termsAtStart.key ||
+        termsNow.authorisedTotal !== new Prisma.Decimal(prepared.commercialSummary.authorisedTotal).toFixed(2)
+      ) {
+        throw new ConflictError(
+          'The work order’s commercial terms changed while it was being issued (the governing quotation, its approval, or an approved variation). Please review the preview and try again.',
+          undefined,
+          GovernanceErrorCode.ISSUANCE_TERMS_CHANGED,
+        );
+      }
+
+      // §20.5 — allocation enforcement, re-run INSIDE the transaction after
+      // the row lock against freshly read allocation fields (a preview, or
+      // the pre-transaction read above, can be stale). Applicability comes
+      // from the property's FinancialConfiguration, never from whether
+      // allocation fields happen to be populated.
+      const authorisedTotal = new Prisma.Decimal(prepared.commercialSummary.authorisedTotal);
+      const allocationFields = await this.readAllocation(tx, workOrder.maintenanceRequestId);
+      const allocation = await assessIssuanceFinancialAllocation(tx, {
+        organisationId,
+        propertyId: workOrder.propertyId,
+        workOrderCurrencyCode: workOrder.currencyCode,
+        authorisedTotal,
+        issuanceDate,
+        allocation: allocationFields,
+      });
+      if (allocation.applicable && !allocation.complete) {
+        throw new ValidationError(
+          `Cannot issue this work order: its financial allocation is incomplete — ${allocation.missing
+            .map((m) => m.message)
+            .join(' ')}`,
+          { missing: allocation.missing },
+          GovernanceErrorCode.FINANCIAL_ALLOCATION_INCOMPLETE,
+        );
+      }
+
       await tx.workOrder.update({
         where: { id: workOrderId },
         data: {
@@ -1042,8 +1355,8 @@ export class WorkOrdersService {
           issuedAt: issuanceDate,
           issuedByUserId: auth.userId,
           issuedDocumentVersion: nextVersion,
-          siteContactName: documentInput.siteContactName ?? undefined,
-          siteAccessInstructions: documentInput.siteAccessInstructions ?? undefined,
+          siteContactName: documentInput.siteContactName,
+          siteAccessInstructions: documentInput.siteAccessInstructions,
         },
       });
 
@@ -1052,52 +1365,134 @@ export class WorkOrdersService {
           organisationId,
           workOrderId,
           version: nextVersion,
-          storageKey,
-          snapshot: documentInput as unknown as Prisma.InputJsonValue,
+          status: 'GENERATED',
+          storageKey: stored.storageKey,
+          pdfSha256: stored.pdfSha256,
+          pdfSizeBytes: stored.pdfSizeBytes,
+          snapshot: snapshot as unknown as Prisma.InputJsonValue,
+          generatedAt: new Date(),
           generatedByUserId: auth.userId,
         },
       });
 
-      // §8 — only for a work order with a real financial allocation
-      // (client's "applicable financial properties") and a non-zero
-      // authorised total; a general-property or genuinely free work order
-      // issues with no commitment at all, exactly as before M6. If a
-      // commitment already exists (e.g. created manually in advance via
-      // M2's own endpoint — see PurchaseCommitmentService's own doc
-      // comment on why that guard is intentionally left unchanged), this
-      // never creates a second one (the schema's own one-per-work-order
-      // uniqueness would reject it); instead it reconciles the existing
-      // commitment's amount to the now-authoritative authorisedTotal, so a
-      // manual pre-issuance commitment can never silently under- or
-      // over-represent the actual authorised spend once issuance resolves
-      // the real figure.
-      const authorisedTotal = new Prisma.Decimal(prepared.commercialSummary.authorisedTotal);
-      const hasFinancialAllocation = Boolean(
-        workOrder.maintenanceRequest?.financialFundId || workOrder.maintenanceRequest?.financialBudgetLineId,
-      );
+      // §20.6 — scheme-specific financial authority: when the commitment
+      // would exceed an approved budget line's availability, re-resolve the
+      // approval policy against the CURRENT budget position. If the policy
+      // requires committee approval for over-budget expenditure and the
+      // governing quote has none, no override reason or capability can
+      // bypass it. Runs inside the financial_configurations lock (called
+      // from PurchaseCommitmentService.authorizeAgainstBudget).
+      const governingQuote = prepared.governingQuote;
+      const beforeOverBudgetDecision: OverBudgetHook = async ({ available }) => {
+        const requirement = await this.approvalPolicy.resolveWithPolicyContext({
+          organisationId,
+          propertyId: workOrder.propertyId,
+          amount: authorisedTotal.toString(),
+          currencyCode: workOrder.currencyCode,
+          procurementPath: allocationFields?.procurementPath ?? 'DIRECT_WORK',
+          isVariation: false,
+          budgetImpact: { available, wouldGoNegative: true },
+        });
+        if (!requirement.overBudgetTriggeredCommittee) return;
+        const committeeApproved =
+          governingQuote && workOrder.maintenanceRequestId
+            ? await tx.committeeApprovalRequest.findFirst({
+                where: {
+                  maintenanceRequestId: workOrder.maintenanceRequestId,
+                  status: 'APPROVED',
+                  submissionPack: { variationId: null, selectedQuoteId: governingQuote.id },
+                },
+                select: { id: true },
+              })
+            : null;
+        if (!committeeApproved) {
+          throw new ConflictError(
+            `Cannot issue this work order: it would exceed the available budget (${available} available), and this scheme’s approval policy requires committee approval for over-budget expenditure, which this quotation does not have. Revise or resubmit the quotation for committee approval before issuing.`,
+            undefined,
+            GovernanceErrorCode.OVER_BUDGET_REQUIRES_COMMITTEE,
+          );
+        }
+      };
+
+      // §8/§20.5 — a financially managed, positive-cost work order always
+      // gets exactly one commitment; anything else issues without one.
+      // An existing commitment here can only be a LEGACY manual one (the
+      // manual create endpoint now refuses maintenance-linked work orders —
+      // design doc §20.2): it is reconciled to the authorised total with an
+      // explicit LEGACY_RECONCILIATION event, its origin stays MANUAL, and
+      // no second commitment is ever created.
       let commitmentCreated = false;
       let commitmentReconciled = false;
-      if (hasFinancialAllocation && authorisedTotal.greaterThan(0)) {
+      if (allocation.applicable) {
         const existingCommitment = await tx.purchaseCommitment.findUnique({ where: { workOrderId } });
         if (!existingCommitment) {
-          await this.purchaseCommitments.createCommitmentWithinTransaction(tx, organisationId, auth, {
-            workOrderId,
-            financialBudgetLineId: workOrder.maintenanceRequest?.financialBudgetLineId ?? undefined,
-            financialFundId: workOrder.maintenanceRequest?.financialFundId ?? undefined,
-            amount: authorisedTotal.toString(),
-            overrideReason: input.overrideReason,
-          });
+          await this.purchaseCommitments.createCommitmentWithinTransaction(
+            tx,
+            organisationId,
+            auth,
+            {
+              workOrderId,
+              financialBudgetLineId: allocationFields?.financialBudgetLineId ?? undefined,
+              financialFundId: allocationFields?.financialFundId ?? undefined,
+              amount: authorisedTotal.toString(),
+              overrideReason: input.overrideReason,
+            },
+            {
+              origin: 'WORK_ORDER_ISSUANCE',
+              source: { sourceType: 'WORK_ORDER_ISSUANCE', sourceId: workOrderId },
+              beforeOverBudgetDecision,
+            },
+          );
           commitmentCreated = true;
         } else {
-          const deltaAmount = authorisedTotal.minus(existingCommitment.committedAmount);
-          if (!deltaAmount.isZero() && existingCommitment.status === 'OPEN') {
-            await this.purchaseCommitments.adjustCommitmentWithinTransaction(tx, organisationId, auth, existingCommitment.id, {
-              deltaAmount: deltaAmount.toString(),
-              reason: `Reconciled to the authorised total at Work Order issuance (was pre-existing manual commitment).`,
-              overrideReason: input.overrideReason,
-            });
-            commitmentReconciled = true;
+          if (existingCommitment.status !== 'OPEN') {
+            throw new ConflictError(
+              `Cannot issue this work order: its pre-existing manual purchase commitment ${existingCommitment.publicReference} is ${existingCommitment.status} and cannot back the issuance. A financially managed work order must have an open commitment.`,
+            );
           }
+          const previousAmount = existingCommitment.committedAmount;
+          const deltaAmount = authorisedTotal.minus(previousAmount);
+          const reconciliationReason =
+            `Legacy reconciliation at formal issuance: pre-existing manual commitment (created before the M6 issuance governance) ` +
+            `reconciled from ${money(previousAmount)} to the authorised total ${money(authorisedTotal)}. ` +
+            `The commitment's origin remains MANUAL; this implies no historical authorisation of the original amount.`;
+          const source = { sourceType: 'LEGACY_RECONCILIATION', sourceId: workOrderId };
+          if (!deltaAmount.isZero()) {
+            await this.purchaseCommitments.adjustCommitmentWithinTransaction(
+              tx,
+              organisationId,
+              auth,
+              existingCommitment.id,
+              { deltaAmount: deltaAmount.toString(), reason: reconciliationReason, overrideReason: input.overrideReason },
+              { source, beforeOverBudgetDecision },
+            );
+          } else {
+            // Amount already matches — still recorded, so a reconciliation
+            // is never silent in the commitment's own history.
+            await tx.purchaseCommitmentEvent.create({
+              data: {
+                purchaseCommitmentId: existingCommitment.id,
+                organisationId,
+                propertyId: existingCommitment.propertyId,
+                eventType: 'ADJUSTED',
+                amount: new Prisma.Decimal(0),
+                reason: reconciliationReason,
+                performedByUserId: auth.userId,
+                ...source,
+              },
+            });
+          }
+          commitmentReconciled = true;
+        }
+
+        // §20.5 — never issue a financially managed, positive-cost work
+        // order without its commitment: verified before commit, so any
+        // path that failed to produce it rolls the whole issuance back.
+        const committed = await tx.purchaseCommitment.findUnique({ where: { workOrderId } });
+        if (!committed || committed.status !== 'OPEN' || !committed.committedAmount.equals(authorisedTotal)) {
+          throw new ConflictError(
+            'Cannot issue this work order: its purchase commitment could not be established for the authorised total.',
+          );
         }
       }
 
@@ -1110,11 +1505,18 @@ export class WorkOrdersService {
         entityType: 'WorkOrder',
         entityId: workOrder.id,
         title: `Work order issued: ${workOrder.title}`,
-        description: `${workOrder.contractor!.name} · ${authorisedTotal.toFixed(2)} ${workOrder.currencyCode}${commitmentCreated ? ' · commitment created' : ''}${commitmentReconciled ? ' · existing commitment reconciled to authorised total' : ''}`,
+        description: `${workOrder.contractor!.name} · ${authorisedTotal.toFixed(2)} ${workOrder.currencyCode}${commitmentCreated ? ' · commitment created' : ''}${commitmentReconciled ? ' · legacy manual commitment reconciled to authorised total' : ''}`,
       });
 
       return { documentId: document.id };
-    });
+      }));
+    } catch (err) {
+      // §20.3 — nothing references the object this request uploaded (the
+      // transaction rolled back), and the key is unique to this request, so
+      // deleting it can never touch another request's document.
+      await deleteObjectBestEffort(stored.storageKey);
+      throw err;
+    }
 
     // §7 — deliberately outside the transaction above: a delivery failure
     // (the contractor's mail server rejects it, etc.) must never reverse
@@ -1128,96 +1530,245 @@ export class WorkOrdersService {
   }
 
   /**
-   * Design doc §6.3/§11 — once issued, a material change to the authorised
-   * terms (today: a variation approved post-issuance) produces a NEW
-   * document version (N+1) reflecting the revised total; version N is
-   * never modified. Generation is automatic; re-delivery to the contractor
-   * stays a manager decision via the resend action (§17 item 1).
+   * M6 final remediation (design doc §20.4) — replaces the old best-effort,
+   * post-commit regenerateIssuanceDocument. Called INSIDE every
+   * variation-authorising transaction (WorkOrderVariationsService.
+   * recordAuthorised, which has already taken the work-order row lock): if
+   * the work order has been formally issued, records version N+1 as PENDING
+   * with its frozen snapshot — computed here, inside the transaction, so it
+   * includes the variation being authorised — and enqueues the durable
+   * WORK_ORDER_DOCUMENT_GENERATION job (idempotency key wo-doc:<docId>).
+   * The (workOrderId, version) uniqueness plus the idempotent enqueue mean a
+   * retried transaction can never duplicate a version or a job.
    *
-   * Called by WorkOrderVariationsService AFTER its authorising transaction
-   * has committed — S3 is never transactional with Postgres, so the
-   * variation/commitment change is the authoritative commit and this is a
-   * best-effort follow-up: a failure here is logged and leaves the previous
-   * version current (the variation itself is never rolled back). Values
-   * only known at issuance time (commencement/completion dates,
-   * conditions) are carried forward from the previous version's snapshot.
-   * Returns the new version number, or null when nothing was generated.
+   * Values only known at issuance (site details the manager confirmed,
+   * commencement/completion dates, conditions) are carried forward from the
+   * previous version's snapshot, never re-suggested. Returns the new
+   * document row, or null when nothing needs generating.
    */
-  async regenerateIssuanceDocument(
+  async createPendingRevisionWithinTransaction(
+    tx: Prisma.TransactionClient,
     organisationId: string,
     actorUserId: string | null,
     workOrderId: string,
-  ): Promise<number | null> {
-    const workOrder = await this.getOwned(organisationId, workOrderId);
-    if (!workOrder.issuedAt || !workOrder.issuedDocumentVersion || workOrder.status === 'CANCELLED') {
-      return null;
-    }
-    const previous = await this.prisma.workOrderIssuanceDocument.findFirstOrThrow({
-      where: { organisationId, workOrderId, version: workOrder.issuedDocumentVersion },
-      select: { snapshot: true, generatedByUserId: true },
+  ) {
+    await tx.$queryRaw`SELECT id FROM "work_orders" WHERE id = ${workOrderId} FOR UPDATE`;
+    const workOrder = await tx.workOrder.findFirst({
+      where: { id: workOrderId, organisationId },
+      include: workOrderInclude,
     });
+    if (!workOrder || !workOrder.issuedAt || workOrder.status === 'CANCELLED') return null;
+    const previous = await tx.workOrderIssuanceDocument.findFirst({
+      where: { organisationId, workOrderId },
+      orderBy: { version: 'desc' },
+      select: { version: true, snapshot: true, generatedByUserId: true },
+    });
+    if (!previous) return null;
     const previousSnapshot = previous.snapshot as unknown as WorkOrderIssuanceDocumentInput;
-    const content = await this.loadIssuanceContent(organisationId, workOrder, this.governingQuote(workOrder));
+    const content = await this.loadIssuanceContent(organisationId, workOrder, this.governingQuote(workOrder), tx);
     const generatedBy = actorUserId
-      ? await this.prisma.user.findUnique({ where: { id: actorUserId }, select: { firstName: true, lastName: true } })
+      ? await tx.user.findUnique({ where: { id: actorUserId }, select: { firstName: true, lastName: true } })
       : null;
-    const documentInput: WorkOrderIssuanceDocumentInput = {
+    const snapshot = normaliseIssuanceSnapshot({
       ...this.buildIssuanceDocumentInput(
         workOrder,
         content,
-        {},
+        {
+          siteContactName: previousSnapshot.siteContactName ?? undefined,
+          siteAccessInstructions: previousSnapshot.siteAccessInstructions ?? undefined,
+        },
         generatedBy ? `${generatedBy.firstName} ${generatedBy.lastName}` : previousSnapshot.issuedByName,
         new Date(),
       ),
       commencementDate: previousSnapshot.commencementDate ?? null,
       completionDate: previousSnapshot.completionDate ?? null,
       conditions: previousSnapshot.conditions ?? content.financialConfiguration?.defaultWorkOrderConditions ?? null,
-    };
-
-    const nextVersion = workOrder.issuedDocumentVersion + 1;
-    const { bytes } = await generateWorkOrderIssuanceDocument(documentInput);
-    const storageKey = `work-order-issuance/${organisationId}/${workOrderId}/v${nextVersion}.pdf`;
-    await putObjectBytes(storageKey, Buffer.from(bytes), 'application/pdf');
-
-    return this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM "work_orders" WHERE id = ${workOrderId} FOR UPDATE`;
-      const fresh = await tx.workOrder.findUniqueOrThrow({
-        where: { id: workOrderId },
-        select: { issuedDocumentVersion: true, status: true },
-      });
-      // A concurrent regeneration already took this version number — the
-      // loser's uploaded object is left unreferenced (same tolerance as
-      // issueWorkOrder's own pre-transaction upload).
-      if (fresh.issuedDocumentVersion !== workOrder.issuedDocumentVersion || fresh.status === 'CANCELLED') {
-        return null;
-      }
-      await tx.workOrder.update({ where: { id: workOrderId }, data: { issuedDocumentVersion: nextVersion } });
-      await tx.workOrderIssuanceDocument.create({
-        data: {
-          organisationId,
-          workOrderId,
-          version: nextVersion,
-          storageKey,
-          snapshot: documentInput as unknown as Prisma.InputJsonValue,
-          // System-triggered regeneration (e.g. a WaslSign signature callback
-          // or committee decision completing the variation) has no acting
-          // user — attributed to the previous version's author instead.
-          generatedByUserId: actorUserId ?? previous.generatedByUserId,
-        },
-      });
-      return nextVersion;
     });
+    const version = previous.version + 1;
+    const document = await tx.workOrderIssuanceDocument.create({
+      data: {
+        organisationId,
+        workOrderId,
+        version,
+        status: 'PENDING',
+        snapshot: snapshot as unknown as Prisma.InputJsonValue,
+        // System-triggered authorisation (committee decision, WaslSign
+        // callback) has no acting user — attributed to the previous
+        // version's author instead.
+        generatedByUserId: actorUserId ?? previous.generatedByUserId,
+      },
+    });
+    await tx.workOrder.update({ where: { id: workOrderId }, data: { issuedDocumentVersion: version } });
+    await enqueueJob(tx, {
+      organisationId,
+      jobType: 'WORK_ORDER_DOCUMENT_GENERATION',
+      idempotencyKey: `wo-doc:${document.id}`,
+      payload: { documentId: document.id },
+      maxAttempts: WORK_ORDER_DOCUMENT_GENERATION_MAX_ATTEMPTS,
+    });
+    return document;
+  }
+
+  /**
+   * §20.4 — the durable job's body. Renders the PENDING version from its
+   * stored snapshot (never from live data), stores it under a fresh unique
+   * key, and marks it GENERATED only if it is still PENDING (a duplicate or
+   * concurrent execution loses that guarded update and deletes its own
+   * upload). In the same transaction it claims automatic delivery when the
+   * version is still the latest and the work order is not cancelled — so
+   * exactly one execution ever delivers, and a superseded version is never
+   * delivered. Any thrown error is retried by the runner; once retries are
+   * exhausted onDocumentGenerationFinalFailure marks the version FAILED.
+   */
+  async runDocumentGeneration(documentId: string) {
+    const document = await this.prisma.workOrderIssuanceDocument.findUnique({ where: { id: documentId } });
+    if (!document) return { outcome: 'NOT_FOUND' as const };
+    if (document.status !== 'PENDING') return { outcome: `ALREADY_${document.status}` as const };
+
+    const snapshot = document.snapshot as unknown as WorkOrderIssuanceDocumentInput;
+    const stored = await renderAndStoreIssuanceDocument(document.organisationId, document.workOrderId, document.version, snapshot);
+
+    let result: { generated: boolean; deliver: boolean };
+    try {
+      result = await this.prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "work_orders" WHERE id = ${document.workOrderId} FOR UPDATE`;
+        const now = new Date();
+        const marked = await tx.workOrderIssuanceDocument.updateMany({
+          where: { id: documentId, status: 'PENDING' },
+          data: {
+            status: 'GENERATED',
+            storageKey: stored.storageKey,
+            pdfSha256: stored.pdfSha256,
+            pdfSizeBytes: stored.pdfSizeBytes,
+            generatedAt: now,
+            generationError: null,
+          },
+        });
+        if (marked.count === 0) return { generated: false, deliver: false };
+        const newer = await tx.workOrderIssuanceDocument.count({
+          where: { workOrderId: document.workOrderId, version: { gt: document.version } },
+        });
+        const workOrder = await tx.workOrder.findUniqueOrThrow({
+          where: { id: document.workOrderId },
+          select: { status: true, contractorId: true, propertyId: true, spaceId: true, title: true },
+        });
+        const deliver = newer === 0 && workOrder.status !== 'CANCELLED' && workOrder.contractorId !== null;
+        if (deliver) {
+          await tx.workOrderIssuanceDocument.update({ where: { id: documentId }, data: { autoDeliveryClaimedAt: now } });
+        }
+        await recordActivity(tx, {
+          organisationId: document.organisationId,
+          propertyId: workOrder.propertyId,
+          spaceId: workOrder.spaceId,
+          eventType: 'WORK_ORDER_DOCUMENT_GENERATED',
+          entityType: 'WorkOrder',
+          entityId: document.workOrderId,
+          title: `Revised work order document generated: version ${document.version}`,
+          description: deliver
+            ? 'Delivered to the contractor automatically.'
+            : newer > 0
+              ? `Not delivered — superseded by a later version.`
+              : 'Not delivered — the work order is cancelled or has no contractor.',
+        });
+        return { generated: true, deliver };
+      });
+    } catch (err) {
+      await deleteObjectBestEffort(stored.storageKey);
+      throw err;
+    }
+    if (!result.generated) {
+      // A concurrent/duplicate execution already stored and recorded this
+      // version; this execution's object is unreferenced.
+      await deleteObjectBestEffort(stored.storageKey);
+      return { outcome: 'ALREADY_GENERATED' as const };
+    }
+    if (result.deliver) {
+      const delivery = await this.deliverIssuanceDocument(document.organisationId, null, documentId);
+      return { outcome: 'GENERATED_AND_DELIVERED' as const, deliveryStatus: delivery.status };
+    }
+    return { outcome: 'GENERATED_NOT_DELIVERED' as const };
+  }
+
+  /** §20.4 — runner onFinalFailure: the version becomes FAILED with the
+   * last error (actionable through retry-generation); staff are notified. */
+  async onDocumentGenerationFinalFailure(documentId: string, lastError: string) {
+    await this.prisma.$transaction(async (tx) => {
+      const document = await tx.workOrderIssuanceDocument.findUnique({
+        where: { id: documentId },
+        include: { workOrder: { select: { propertyId: true, spaceId: true, title: true } } },
+      });
+      if (!document) return;
+      const marked = await tx.workOrderIssuanceDocument.updateMany({
+        where: { id: documentId, status: 'PENDING' },
+        data: { status: 'FAILED', generationError: lastError.slice(0, 2000) },
+      });
+      if (marked.count === 0) return;
+      await recordActivity(tx, {
+        organisationId: document.organisationId,
+        propertyId: document.workOrder.propertyId,
+        spaceId: document.workOrder.spaceId,
+        eventType: 'WORK_ORDER_DOCUMENT_GENERATION_FAILED',
+        entityType: 'WorkOrder',
+        entityId: document.workOrderId,
+        title: `Revised work order document failed to generate: version ${document.version}`,
+        description: lastError.slice(0, 500),
+      });
+      await notifyOrgStaff(tx, document.organisationId, {
+        title: `Revised work order document failed to generate for ${document.workOrder.title}`,
+        body: 'Retry generation from the work order’s formal issuance card.',
+        entityType: 'WorkOrder',
+        entityId: document.workOrderId,
+      });
+    });
+  }
+
+  /** §20.4 — POST .../issuance/documents/:documentId/retry-generation
+   * (work_orders.issue). FAILED → PENDING and a fresh job (per-retry
+   * idempotency key, so the original dead-lettered job never blocks it). */
+  async retryDocumentGeneration(organisationId: string, auth: AuthContext, workOrderId: string, documentId: string) {
+    await this.getOwned(organisationId, workOrderId);
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "work_orders" WHERE id = ${workOrderId} FOR UPDATE`;
+      const document = await tx.workOrderIssuanceDocument.findFirst({ where: { id: documentId, organisationId, workOrderId } });
+      if (!document) throw new NotFoundError('Issuance document not found');
+      if (document.status !== 'FAILED') {
+        throw new ConflictError(
+          `Only a document whose generation failed can be retried — version ${document.version} is ${document.status.toLowerCase()}.`,
+        );
+      }
+      const retryCount = document.generationRetryCount + 1;
+      await tx.workOrderIssuanceDocument.update({
+        where: { id: documentId },
+        data: { status: 'PENDING', generationError: null, generationRetryCount: retryCount },
+      });
+      await enqueueJob(tx, {
+        organisationId,
+        jobType: 'WORK_ORDER_DOCUMENT_GENERATION',
+        idempotencyKey: `wo-doc:${documentId}:retry-${retryCount}`,
+        payload: { documentId },
+        maxAttempts: WORK_ORDER_DOCUMENT_GENERATION_MAX_ATTEMPTS,
+      });
+      await recordActivity(tx, {
+        organisationId,
+        actorUserId: auth.userId,
+        eventType: 'WORK_ORDER_DOCUMENT_GENERATED',
+        entityType: 'WorkOrder',
+        entityId: workOrderId,
+        title: `Document generation retried: version ${document.version}`,
+      });
+    });
+    return this.listIssuanceDocuments(organisationId, workOrderId);
   }
 
   /**
    * Sends (or resends) one formal issuance document to its work order's
-   * contractor, recording the attempt unconditionally. actorUserId is
-   * null for the automatic send issueWorkOrder triggers immediately after
-   * issuance, and set for a manager-triggered resend (design doc §7 —
-   * "distinguish formal issuance from successful delivery" / "clear retry
-   * action"). Never throws on a delivery failure — the caller (issuance
-   * itself, or the resend endpoint) always gets a normal response either
-   * way; the delivery OUTCOME is what the recorded attempt row is for.
+   * contractor, recording the attempt unconditionally. actorUserId is null
+   * for an automatic send (issuance, or a regenerated version's automatic
+   * delivery) and set for a manager-triggered resend. Never throws on a
+   * delivery failure — the delivery OUTCOME is what the recorded attempt row
+   * is for. M6 final remediation (design doc §20.8): the email carries an
+   * application link backed by a WorkOrderDocumentAccessToken minted for
+   * this attempt and this exact document version — never a raw S3 URL.
    */
   async deliverIssuanceDocument(organisationId: string, actorUserId: string | null, documentId: string) {
     const document = await this.prisma.workOrderIssuanceDocument.findFirst({
@@ -1227,31 +1778,54 @@ export class WorkOrdersService {
       },
     });
     if (!document) throw new NotFoundError('Issuance document not found');
+    if (document.status !== 'GENERATED' || !document.storageKey) {
+      throw new ConflictError(`Version ${document.version} of this document has not been generated, so it cannot be sent.`);
+    }
+    if (document.workOrder.status === 'CANCELLED') {
+      throw new ConflictError('This work order is cancelled — its document can no longer be sent to the contractor.');
+    }
     const contractor = document.workOrder.contractor;
     if (!contractor) throw new ConflictError('This work order has no contractor to deliver to');
+
+    // Minted before the send so the emailed link is valid the moment it
+    // arrives; linked to the attempt row once that exists.
+    const rawToken = generateWorkOrderDocumentAccessToken();
+    const token = await this.prisma.workOrderDocumentAccessToken.create({
+      data: {
+        organisationId,
+        workOrderId: document.workOrderId,
+        contractorId: contractor.id,
+        documentId: document.id,
+        tokenHash: hashWorkOrderDocumentAccessToken(rawToken),
+        expiresAt: workOrderDocumentAccessTokenExpiresAt(),
+      },
+    });
+    const accessLink = `${env.FRONTEND_URL}/external/work-order-documents/${rawToken}`;
 
     let status: 'SENT' | 'FAILED' | 'SUPPRESSED' = 'SENT';
     let failureReason: string | null = null;
     if (isEmailSendSuppressed()) {
       // The environment's kill switch (EMAIL_SEND_DISABLED / NODE_ENV=test)
       // means nothing leaves this process — recorded as SUPPRESSED, never
-      // as SENT, so the attempt history never claims a send that did not
-      // happen (design doc §7.2).
+      // as SENT (design doc §7.2).
       status = 'SUPPRESSED';
+      if (env.NODE_ENV === 'development') {
+        // Local capture of the suppressed email's only actionable content,
+        // development only, so the external access page can be exercised
+        // without sending mail. Never in production or tests.
+        logger.warn(
+          { workOrderId: document.workOrderId, documentVersion: document.version, devCapturedAccessLink: accessLink },
+          'Work order document email suppressed — dev-only capture of the contractor access link',
+        );
+      }
     } else {
       try {
-        // A presigned read link, exactly like every other document this
-        // codebase hands a contractor/resident (see lib/s3.ts's own doc
-        // comment on why the backend never attaches raw bytes to an email —
-        // SendEmailInput has no attachment primitive at all today, and
-        // adding one purely for this would be new infra the design doc's
-        // §9 says to avoid without a demonstrated gap).
-        const downloadUrl = await presignGet(document.storageKey, 7 * 24 * 60 * 60);
+        const versionLabel = document.version > 1 ? ` (revised — version ${document.version})` : '';
         await emailService.send({
           to: contractor.email,
-          subject: `Work Order issued: ${document.workOrder.title}`,
-          html: `<p>A formal work order has been issued to you for <strong>${document.workOrder.property.name}</strong>.</p><p><a href="${downloadUrl}">View the work order document</a> (link valid for 7 days).</p>`,
-          text: `A formal work order has been issued to you for ${document.workOrder.property.name}. View it here: ${downloadUrl} (link valid for 7 days).`,
+          subject: `Work Order issued${versionLabel}: ${document.workOrder.title}`,
+          html: `<p>A formal work order${versionLabel} has been issued to you for <strong>${document.workOrder.property.name}</strong>.</p><p><a href="${accessLink}">View the work order document</a></p><p>This secure link is for you only and is valid for ${WORK_ORDER_DOCUMENT_TOKEN_TTL_DAYS} days. It stops working if the work order is cancelled or reassigned.</p>`,
+          text: `A formal work order${versionLabel} has been issued to you for ${document.workOrder.property.name}. View it here: ${accessLink} — this secure link is for you only and is valid for ${WORK_ORDER_DOCUMENT_TOKEN_TTL_DAYS} days. It stops working if the work order is cancelled or reassigned.`,
         });
       } catch (error) {
         status = 'FAILED';
@@ -1260,70 +1834,189 @@ export class WorkOrdersService {
       }
     }
 
-    await this.prisma.workOrderIssuanceDeliveryAttempt.create({
-      data: {
-        organisationId,
-        workOrderIssuanceDocumentId: document.id,
-        recipientContractorId: contractor.id,
-        recipientEmail: contractor.email,
-        status,
-        failureReason,
-        performedByUserId: actorUserId,
-      },
+    await this.prisma.$transaction(async (tx) => {
+      const attempt = await tx.workOrderIssuanceDeliveryAttempt.create({
+        data: {
+          organisationId,
+          workOrderIssuanceDocumentId: document.id,
+          documentVersion: document.version,
+          recipientContractorId: contractor.id,
+          recipientEmail: contractor.email,
+          status,
+          failureReason,
+          performedByUserId: actorUserId,
+        },
+      });
+      await tx.workOrderDocumentAccessToken.update({ where: { id: token.id }, data: { deliveryAttemptId: attempt.id } });
     });
 
-    return { status, failureReason };
+    return { status, failureReason, documentId: document.id, documentVersion: document.version };
   }
 
   /** Every delivery attempt ever made for a work order's issuance
-   * documents, newest first — powers the frontend's delivery status/
-   * resend history (design doc §7/§14). */
+   * documents, newest first — each with the exact document version it
+   * delivered and its access token's state (never the token itself). */
   async listIssuanceDeliveryAttempts(organisationId: string, workOrderId: string) {
     await this.getOwned(organisationId, workOrderId);
-    return this.prisma.workOrderIssuanceDeliveryAttempt.findMany({
+    const attempts = await this.prisma.workOrderIssuanceDeliveryAttempt.findMany({
       where: { organisationId, issuanceDocument: { workOrderId } },
       orderBy: { attemptedAt: 'desc' },
-      include: { issuanceDocument: { select: { version: true } } },
+      include: {
+        issuanceDocument: { select: { version: true } },
+        accessToken: {
+          select: { id: true, expiresAt: true, revokedAt: true, revokedReason: true, lastAccessedAt: true, accessCount: true },
+        },
+      },
     });
+    return attempts.map((attempt) => ({
+      ...attempt,
+      documentId: attempt.workOrderIssuanceDocumentId,
+      documentVersion: attempt.documentVersion,
+      accessToken: attempt.accessToken ? accessTokenStateView(attempt.accessToken) : null,
+    }));
   }
 
-  /** Manual resend of the CURRENT (highest-version) issuance document —
-   * never creates a new work order or commitment (design doc §7 — "retry
-   * must not create another work order/commitment"), only another
-   * delivery attempt row against the same document. */
+  /** §20.4 — current (latest GENERATED) / latest / pending / failed. Only a
+   * PENDING or FAILED version NEWER than the current one counts as
+   * "pending"/"failed": it means the current document is outdated. */
+  private async readDocumentVersionState(organisationId: string, workOrderId: string) {
+    const documents = await this.prisma.workOrderIssuanceDocument.findMany({
+      where: { organisationId, workOrderId },
+      orderBy: { version: 'desc' },
+      select: { id: true, version: true, status: true },
+    });
+    const current = documents.find((d) => d.status === 'GENERATED') ?? null;
+    const newer = documents.filter((d) => d.version > (current?.version ?? 0));
+    return {
+      documents,
+      current,
+      latestVersion: documents[0]?.version ?? null,
+      currentVersion: current?.version ?? null,
+      pendingVersion: newer.find((d) => d.status === 'PENDING')?.version ?? null,
+      failedVersion: newer.find((d) => d.status === 'FAILED')?.version ?? null,
+    };
+  }
+
+  /** Manual resend of the CURRENT (latest GENERATED) issuance document —
+   * never creates a new work order, document or commitment, only another
+   * delivery attempt. §20.4: refused while a newer version is PENDING or
+   * FAILED, so an outdated document is never sent as the latest authorised
+   * version. */
   async resendIssuanceDocument(organisationId: string, actorUserId: string, workOrderId: string) {
     const workOrder = await this.getOwned(organisationId, workOrderId);
     if (!workOrder.issuedDocumentVersion) {
       throw new ConflictError('This work order has not been issued yet');
     }
-    const document = await this.prisma.workOrderIssuanceDocument.findFirstOrThrow({
-      where: { organisationId, workOrderId, version: workOrder.issuedDocumentVersion },
-    });
-    return this.deliverIssuanceDocument(organisationId, actorUserId, document.id);
+    const state = await this.readDocumentVersionState(organisationId, workOrderId);
+    if (state.pendingVersion !== null) {
+      throw new ConflictError(
+        `A revised document (version ${state.pendingVersion}) is being prepared — resend once it has been generated; it is delivered automatically.`,
+        { pendingVersion: state.pendingVersion, currentVersion: state.currentVersion },
+        GovernanceErrorCode.REVISED_DOCUMENT_PENDING,
+      );
+    }
+    if (state.failedVersion !== null) {
+      throw new ConflictError(
+        `The revised document (version ${state.failedVersion}) failed to generate — retry generation first; version ${state.currentVersion ?? '-'} is outdated.`,
+        { failedVersion: state.failedVersion, currentVersion: state.currentVersion },
+        GovernanceErrorCode.REVISED_DOCUMENT_FAILED,
+      );
+    }
+    if (!state.current) throw new ConflictError('No generated document exists for this work order');
+    return this.deliverIssuanceDocument(organisationId, actorUserId, state.current.id);
   }
 
-  /** Every formal issuance document version for a work order, newest first. */
+  /** Every formal issuance document version for a work order, newest first,
+   * with its generation status, plus which version is current and whether a
+   * newer one is pending or failed (§20.4). */
   async listIssuanceDocuments(organisationId: string, workOrderId: string) {
     await this.getOwned(organisationId, workOrderId);
-    return this.prisma.workOrderIssuanceDocument.findMany({
+    const state = await this.readDocumentVersionState(organisationId, workOrderId);
+    const documents = await this.prisma.workOrderIssuanceDocument.findMany({
       where: { organisationId, workOrderId },
       orderBy: { version: 'desc' },
       select: {
         id: true,
         version: true,
+        status: true,
+        createdAt: true,
         generatedAt: true,
+        generationError: true,
+        pdfSha256: true,
+        pdfSizeBytes: true,
         generatedByUser: { select: { id: true, firstName: true, lastName: true } },
       },
     });
+    return {
+      latestVersion: state.latestVersion,
+      currentVersion: state.currentVersion,
+      pendingVersion: state.pendingVersion,
+      failedVersion: state.failedVersion,
+      documents: documents.map((d) => ({ ...d, isCurrent: d.version === state.currentVersion })),
+    };
   }
 
+  /** Staff download of any GENERATED version (historical versions stay
+   * available to staff — §20.8). */
   async getIssuanceDocumentDownloadUrl(organisationId: string, workOrderId: string, documentId: string) {
     const document = await this.prisma.workOrderIssuanceDocument.findFirst({
       where: { id: documentId, organisationId, workOrderId },
-      select: { storageKey: true },
+      select: { storageKey: true, status: true, version: true },
     });
     if (!document) throw new NotFoundError('Issuance document not found');
+    if (document.status !== 'GENERATED' || !document.storageKey) {
+      throw new ConflictError(`Version ${document.version} has not been generated yet, so there is nothing to download.`);
+    }
     return { url: await presignGet(document.storageKey, 300) };
+  }
+
+  /** §20.8 — staff view of the contractor access links minted for this
+   * work order (never the token values). */
+  async listDocumentAccessTokens(organisationId: string, workOrderId: string) {
+    await this.getOwned(organisationId, workOrderId);
+    const tokens = await this.prisma.workOrderDocumentAccessToken.findMany({
+      where: { organisationId, workOrderId },
+      orderBy: { createdAt: 'desc' },
+      include: {
+        document: { select: { version: true } },
+        contractor: { select: { id: true, name: true, companyName: true } },
+      },
+    });
+    return tokens.map((t) => ({
+      ...accessTokenStateView(t),
+      documentId: t.documentId,
+      documentVersion: t.document.version,
+      deliveryAttemptId: t.deliveryAttemptId,
+      contractor: t.contractor,
+      createdAt: t.createdAt,
+    }));
+  }
+
+  /** §20.8 — staff revocation (work_orders.issue): one token, or every
+   * active token of the work order when tokenId is omitted. */
+  async revokeDocumentAccessTokens(organisationId: string, auth: AuthContext, workOrderId: string, tokenId?: string) {
+    const workOrder = await this.getOwned(organisationId, workOrderId);
+    if (tokenId) {
+      const token = await this.prisma.workOrderDocumentAccessToken.findFirst({ where: { id: tokenId, organisationId, workOrderId } });
+      if (!token) throw new NotFoundError('Access link not found');
+    }
+    const revokedCount = await this.prisma.$transaction(async (tx) => {
+      const count = await revokeWorkOrderDocumentAccessTokens(tx, workOrderId, 'STAFF_REVOKED', auth.userId, tokenId);
+      if (count > 0) {
+        await recordActivity(tx, {
+          organisationId,
+          propertyId: workOrder.propertyId,
+          spaceId: workOrder.spaceId,
+          actorUserId: auth.userId,
+          eventType: 'WORK_ORDER_DOCUMENT_ACCESS_REVOKED',
+          entityType: 'WorkOrder',
+          entityId: workOrderId,
+          title: `Contractor document link${count === 1 ? '' : 's'} revoked (${count})`,
+        });
+      }
+      return count;
+    });
+    return { revokedCount };
   }
 
   /**
@@ -1373,24 +2066,24 @@ export class WorkOrdersService {
   }
 
   /**
-   * §12 — cancellation + commitment release. Distinguishes:
-   *  - pre-issuance (DRAFT/READY): no commitment exists yet, nothing to
-   *    release.
-   *  - post-issuance, no work started (ISSUED): the full outstanding
-   *    commitment is normally releasable.
-   *  - work already started/partially consumed (SCHEDULED/IN_PROGRESS)
-   *    or invoices already exist (consumedAmount > 0 — M7 invoice
-   *    matching will be the only thing that ever sets this above zero):
-   *    only the UNUSED portion (outstanding, after consumedAmount) may
-   *    ever be released — releaseCommitmentWithinTransaction's own
-   *    "would release more than outstanding" guard already enforces the
-   *    ceiling; releaseCommitmentAmount is never auto-computed here
-   *    (never silently "release everything") precisely so a caller must
-   *    explicitly state how much of the exposure they believe is now
-   *    unused, with that amount still capped by the service itself.
-   * A historical WorkOrder/PurchaseCommitment row is never deleted —
-   * cancellation only ever changes status + releases unused headroom,
-   * preserving the full append-only audit trail (design doc §12).
+   * §12, revised by the M6 final remediation (design doc §20.7) —
+   * cancellation with an explicit obligation assessment. Never treats
+   * consumedAmount = 0 as proof that no contractual obligations remain:
+   *  - No commitment, or nothing outstanding: a reason only.
+   *  - An OPEN commitment with outstanding > 0 (issued work, or a legacy
+   *    manual commitment on a not-yet-issued work order): the caller must
+   *    assess work performed, contractor cancellation charges, materials
+   *    and other obligations. Retained = their sum (0 ≤ retained ≤
+   *    outstanding; consumed amounts are already outside outstanding, so
+   *    the recognised floor holds by construction). Release = outstanding −
+   *    retained, computed here. The retained amount stays outstanding on
+   *    the still-OPEN commitment, flagged for M7 invoice matching.
+   * Authority: work_orders.manage (route); plus work_orders.issue once the
+   * work order is issued or has a commitment (§20.1 — a facility manager
+   * holds work_orders.manage but must not cancel an issued work order);
+   * plus financials.manage AND financials.approve for any release > 0 —
+   * without them the manager can still cancel with full retention.
+   * Nothing is ever deleted; the assessment row is insert-only.
    */
   async cancelWorkOrder(organisationId: string, auth: AuthContext, workOrderId: string, input: CancelWorkOrderInput) {
     const actorUserId = auth.userId;
@@ -1399,17 +2092,59 @@ export class WorkOrdersService {
     if (!allowed.includes('CANCELLED')) {
       throw new ConflictError(`Cannot cancel a work order in ${formatStatusLabel(workOrder.status)} status`);
     }
-    // The route only requires work_orders.manage; releasing committed funds
-    // needs the same financials.manage the standalone release endpoint does.
-    if (input.releaseCommitmentAmount && !(await this.authz.can(auth, 'financials.manage', workOrder.propertyId))) {
-      throw new ForbiddenError('Releasing a purchase commitment requires financials.manage.');
+    const hasCommitment = (await this.prisma.purchaseCommitment.count({ where: { workOrderId } })) > 0;
+    if ((workOrder.issuedAt || hasCommitment) && !(await this.authz.can(auth, 'work_orders.issue', workOrder.propertyId))) {
+      throw new ForbiddenError(
+        'Cancelling an issued work order, or one with a purchase commitment, requires work_orders.issue.',
+        undefined,
+        GovernanceErrorCode.CANCELLATION_REQUIRES_ISSUE_AUTHORITY,
+      );
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const cancelled = await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM "work_orders" WHERE id = ${workOrderId} FOR UPDATE`;
       const locked = await tx.workOrder.findUniqueOrThrow({ where: { id: workOrderId }, select: { status: true } });
       if (!VALID_TRANSITIONS[locked.status].includes('CANCELLED')) {
         throw new ConflictError(`Cannot cancel a work order in ${formatStatusLabel(locked.status)} status`);
+      }
+
+      const commitment = await tx.purchaseCommitment.findUnique({ where: { workOrderId } });
+      let outstanding = new Prisma.Decimal(0);
+      if (commitment) {
+        await tx.$queryRaw`SELECT id FROM "purchase_commitments" WHERE id = ${commitment.id} FOR UPDATE`;
+        const fresh = await tx.purchaseCommitment.findUniqueOrThrow({ where: { id: commitment.id } });
+        if (fresh.status === 'OPEN') {
+          outstanding = fresh.committedAmount.minus(fresh.consumedAmount).minus(fresh.releasedAmount);
+        }
+      }
+      const assessmentRequired = commitment !== null && outstanding.greaterThan(0);
+
+      let assessmentSummary = '';
+      if (!assessmentRequired && input.obligationAssessment) {
+        throw new ValidationError(
+          'This work order has no outstanding purchase commitment — cancel it with a reason only, without an obligation assessment.',
+        );
+      }
+      if (assessmentRequired) {
+        if (!input.obligationAssessment) {
+          throw new ValidationError(
+            `This work order has an outstanding purchase commitment of ${money(outstanding)} ${commitment!.currencyCode}. ` +
+              'Assess the remaining contractual obligations (work performed, cancellation charges, materials, other obligations — all zero if none remain) before cancelling.',
+            { outstandingAmount: money(outstanding), currencyCode: commitment!.currencyCode },
+            GovernanceErrorCode.OBLIGATION_ASSESSMENT_REQUIRED,
+          );
+        }
+        const assessment = await this.recordCancellationAssessment(
+          tx,
+          organisationId,
+          auth,
+          workOrder,
+          commitment!,
+          outstanding,
+          input.obligationAssessment,
+          input.reason,
+        );
+        assessmentSummary = ` · obligations assessed: ${money(assessment.retainedAmount)} retained, ${money(assessment.releasedAmount)} released`;
       }
 
       await tx.workOrder.update({
@@ -1422,16 +2157,9 @@ export class WorkOrdersService {
         },
       });
 
-      const commitment = await tx.purchaseCommitment.findUnique({ where: { workOrderId } });
-      if (commitment && commitment.status === 'OPEN' && input.releaseCommitmentAmount) {
-        await this.purchaseCommitments.releaseCommitmentWithinTransaction(
-          tx,
-          organisationId,
-          auth,
-          commitment.id,
-          { amount: input.releaseCommitmentAmount.toString(), reason: `Work order cancelled: ${input.reason}` },
-        );
-      }
+      // §20.8 — every contractor access link dies with the work order, in
+      // the same commit as the cancellation.
+      await revokeWorkOrderDocumentAccessTokens(tx, workOrderId, 'CANCELLED', actorUserId);
 
       await recordActivity(tx, {
         organisationId,
@@ -1442,7 +2170,7 @@ export class WorkOrdersService {
         entityType: 'WorkOrder',
         entityId: workOrder.id,
         title: `Work order cancelled: ${workOrder.title}`,
-        description: input.reason,
+        description: `${input.reason}${assessmentSummary}`,
       });
 
       if (workOrder.maintenanceRequestId) {
@@ -1463,5 +2191,130 @@ export class WorkOrdersService {
 
       return tx.workOrder.findUniqueOrThrow({ where: { id: workOrderId }, include: workOrderInclude });
     });
+
+    const canViewFinancials = await this.authz.can(auth, 'financials.view', cancelled.propertyId);
+    return canViewFinancials ? cancelled : stripFinancialAllocation(cancelled);
+  }
+
+  /** §20.7 — validates the assessment, persists it (insert-only), and
+   * releases the server-computed unused amount, all inside the caller's
+   * cancellation transaction with the commitment row already locked. */
+  private async recordCancellationAssessment(
+    tx: Prisma.TransactionClient,
+    organisationId: string,
+    auth: AuthContext,
+    workOrder: { id: string; propertyId: string },
+    commitment: { id: string; currencyCode: string },
+    outstanding: Prisma.Decimal,
+    input: ObligationAssessmentInput,
+    cancellationReason: string,
+  ) {
+    const workPerformed = new Prisma.Decimal(input.workPerformedAmount);
+    const cancellationCharges = new Prisma.Decimal(input.cancellationChargesAmount);
+    const materials = new Prisma.Decimal(input.materialsAmount);
+    const otherObligations = new Prisma.Decimal(input.otherObligationsAmount);
+    if (otherObligations.greaterThan(0) && !input.otherObligationsDescription) {
+      throw new ValidationError('Describe the other outstanding obligations you are retaining an amount for.');
+    }
+    const retained = workPerformed.plus(cancellationCharges).plus(materials).plus(otherObligations);
+    if (retained.greaterThan(outstanding)) {
+      throw new ValidationError(
+        `The assessed obligations (${money(retained)}) exceed the outstanding commitment (${money(outstanding)} ${commitment.currencyCode}).`,
+        { outstandingAmount: money(outstanding), retainedAmount: money(retained) },
+      );
+    }
+    const release = outstanding.minus(retained);
+    if (input.expectedReleaseAmount !== undefined && !new Prisma.Decimal(input.expectedReleaseAmount).equals(release)) {
+      throw new ConflictError(
+        `The outstanding commitment changed since this assessment was prepared: the release would now be ${money(release)}, not ${money(new Prisma.Decimal(input.expectedReleaseAmount))}. Review the assessment and try again.`,
+        { outstandingAmount: money(outstanding), releaseAmount: money(release) },
+      );
+    }
+    if (release.greaterThan(0)) {
+      const [canManage, canApprove] = await Promise.all([
+        this.authz.can(auth, 'financials.manage', workOrder.propertyId),
+        this.authz.can(auth, 'financials.approve', workOrder.propertyId),
+      ]);
+      if (!canManage || !canApprove) {
+        throw new ForbiddenError(
+          `Releasing ${money(release)} of the purchase commitment requires financials.manage and financials.approve. You can still cancel with the full outstanding amount retained (release 0).`,
+          { releaseAmount: money(release) },
+          GovernanceErrorCode.COMMITMENT_RELEASE_REQUIRES_FINANCIAL_APPROVAL,
+        );
+      }
+    }
+
+    const assessment = await tx.workOrderCancellationAssessment.create({
+      data: {
+        organisationId,
+        propertyId: workOrder.propertyId,
+        workOrderId: workOrder.id,
+        purchaseCommitmentId: commitment.id,
+        currencyCode: commitment.currencyCode,
+        outstandingBeforeAmount: outstanding,
+        workPerformedAmount: workPerformed,
+        workPerformedNotes: input.workPerformedNotes ?? null,
+        cancellationChargesAmount: cancellationCharges,
+        cancellationChargesNotes: input.cancellationChargesNotes ?? null,
+        materialsAmount: materials,
+        materialsNotes: input.materialsNotes ?? null,
+        otherObligationsAmount: otherObligations,
+        otherObligationsDescription: input.otherObligationsDescription ?? null,
+        assessmentNotes: input.assessmentNotes ?? null,
+        retainedAmount: retained,
+        releasedAmount: release,
+        retainedForInvoiceMatching: retained.greaterThan(0),
+        assessedByUserId: auth.userId,
+      },
+    });
+
+    if (release.greaterThan(0)) {
+      await this.purchaseCommitments.releaseCommitmentWithinTransaction(
+        tx,
+        organisationId,
+        auth,
+        commitment.id,
+        {
+          amount: release.toFixed(2),
+          reason: `Work order cancelled — unused commitment released after obligation assessment (retained ${money(retained)}): ${cancellationReason}`,
+        },
+        { source: { sourceType: 'WORK_ORDER_CANCELLATION', sourceId: assessment.id } },
+      );
+    }
+    return assessment;
+  }
+
+  /** §20.7 — the cancellation obligation assessment, or null when the work
+   * order was cancelled without one (no outstanding commitment) or is not
+   * cancelled. Route-gated by financials.view: these are internal financial
+   * figures, deliberately not embedded in the work-order payload. */
+  async getCancellationAssessment(organisationId: string, workOrderId: string) {
+    await this.getOwned(organisationId, workOrderId);
+    const assessment = await this.prisma.workOrderCancellationAssessment.findFirst({
+      where: { organisationId, workOrderId },
+      include: { assessedByUser: { select: { id: true, firstName: true, lastName: true } } },
+    });
+    if (!assessment) return null;
+    return {
+      id: assessment.id,
+      workOrderId: assessment.workOrderId,
+      purchaseCommitmentId: assessment.purchaseCommitmentId,
+      currencyCode: assessment.currencyCode,
+      outstandingBeforeAmount: money(assessment.outstandingBeforeAmount),
+      workPerformedAmount: money(assessment.workPerformedAmount),
+      workPerformedNotes: assessment.workPerformedNotes,
+      cancellationChargesAmount: money(assessment.cancellationChargesAmount),
+      cancellationChargesNotes: assessment.cancellationChargesNotes,
+      materialsAmount: money(assessment.materialsAmount),
+      materialsNotes: assessment.materialsNotes,
+      otherObligationsAmount: money(assessment.otherObligationsAmount),
+      otherObligationsDescription: assessment.otherObligationsDescription,
+      assessmentNotes: assessment.assessmentNotes,
+      retainedAmount: money(assessment.retainedAmount),
+      releasedAmount: money(assessment.releasedAmount),
+      retainedForInvoiceMatching: assessment.retainedForInvoiceMatching,
+      assessedBy: assessment.assessedByUser,
+      assessedAt: assessment.assessedAt.toISOString(),
+    };
   }
 }

@@ -33,3 +33,20 @@ export const updatePropertySchema = createPropertySchema.partial().extend({
   status: z.nativeEnum(PropertyStatus).optional(),
 });
 export type UpdatePropertyInput = z.infer<typeof updatePropertySchema>;
+
+/** M6 final remediation (design doc §20.1) — property-level fallbacks for
+ * a formal work order's site contact / access instructions (prefill only;
+ * the issuing manager always confirms). Full replacement: an empty string
+ * or null clears a value. Never alarm codes, key-safe codes or passwords. */
+const optionalDefaultText = (max: number) =>
+  z
+    .string()
+    .trim()
+    .max(max)
+    .nullable()
+    .transform((value) => (value ? value : null));
+export const workOrderSiteDefaultsSchema = z.object({
+  defaultSiteContactName: optionalDefaultText(200),
+  defaultSiteAccessInstructions: optionalDefaultText(2000),
+});
+export type WorkOrderSiteDefaultsInput = z.infer<typeof workOrderSiteDefaultsSchema>;

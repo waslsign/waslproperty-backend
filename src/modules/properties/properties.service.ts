@@ -8,7 +8,13 @@ import type { PaginatedResult, PaginationQuery } from '../../lib/pagination.js';
 import { AuthorizationService } from '../authorization/authorization.service.js';
 import { assertOrganisationFeature } from '../organisations/organisation-features.js';
 import { resolveLegacyIsStrataManagedTransition } from '../strata/strata.service.js';
-import type { CreatePropertyInput, UpdatePropertyInput } from './properties.schemas.js';
+import type { CreatePropertyInput, UpdatePropertyInput, WorkOrderSiteDefaultsInput } from './properties.schemas.js';
+
+/** M6 final remediation (design doc §20.1) — the work-order site defaults
+ * are never part of a general property response (lot owners and committee
+ * members hold property.view); they are read/written only through the
+ * work_orders.issue-gated work-order-site-defaults endpoints below. */
+const OMIT_SITE_DEFAULTS = { defaultSiteContactName: true, defaultSiteAccessInstructions: true } as const;
 
 /** True when the input is trying to set/change any strata-specific field —
  * the trigger for the STRATA_MANAGEMENT feature check. A request that only
@@ -78,6 +84,7 @@ export class PropertiesService {
         skip: (query.page - 1) * query.pageSize,
         take: query.pageSize,
         include: { _count: { select: { spaces: true } } },
+        omit: OMIT_SITE_DEFAULTS,
       }),
       this.prisma.property.count({ where }),
     ]);
@@ -114,6 +121,7 @@ export class PropertiesService {
             ...input,
             ...(strataStatus ? { strataStatus } : {}),
           },
+          omit: OMIT_SITE_DEFAULTS,
         }),
       );
 
@@ -149,6 +157,7 @@ export class PropertiesService {
     const property = await this.prisma.property.findFirst({
       where: { id: propertyId, organisationId, status: 'ACTIVE' },
       include: { _count: { select: { spaces: true } } },
+      omit: OMIT_SITE_DEFAULTS,
     });
     if (!property) {
       throw new NotFoundError('Property not found');
@@ -309,6 +318,7 @@ export class PropertiesService {
       const property = await tx.property.update({
         where: { id: propertyId },
         data: { ...input, ...(strataStatus ? { strataStatus } : {}) },
+        omit: OMIT_SITE_DEFAULTS,
       });
 
       await recordActivity(tx, {
@@ -325,8 +335,53 @@ export class PropertiesService {
       return property;
     });
   }
+
+  /** §20.1 — the property's work-order site defaults (prefill fallback for
+   * formal issuance). Route-gated by work_orders.issue. */
+  async getWorkOrderSiteDefaults(organisationId: string, propertyId: string) {
+    const property = await this.prisma.property.findFirst({
+      where: { id: propertyId, organisationId },
+      select: { id: true, defaultSiteContactName: true, defaultSiteAccessInstructions: true },
+    });
+    if (!property) throw new NotFoundError('Property not found');
+    return {
+      propertyId: property.id,
+      defaultSiteContactName: property.defaultSiteContactName,
+      defaultSiteAccessInstructions: property.defaultSiteAccessInstructions,
+    };
+  }
+
+  async updateWorkOrderSiteDefaults(
+    organisationId: string,
+    actorUserId: string,
+    propertyId: string,
+    input: WorkOrderSiteDefaultsInput,
+  ) {
+    const existing = await this.prisma.property.findFirst({ where: { id: propertyId, organisationId }, select: { id: true } });
+    if (!existing) throw new NotFoundError('Property not found');
+    await this.prisma.$transaction(async (tx) => {
+      const property = await tx.property.update({
+        where: { id: propertyId },
+        data: input,
+        select: { id: true, name: true },
+      });
+      await recordActivity(tx, {
+        organisationId,
+        propertyId: property.id,
+        actorUserId,
+        eventType: 'PROPERTY_UPDATED',
+        entityType: 'Property',
+        entityId: property.id,
+        title: `${property.name}: work order site defaults updated`,
+        description: 'Updated: defaultSiteContactName, defaultSiteAccessInstructions',
+      });
+    });
+    return this.getWorkOrderSiteDefaults(organisationId, propertyId);
+  }
 }
 
 type PaginatedPropertiesResult = Promise<
-  PaginatedResult<Prisma.PropertyGetPayload<{ include: { _count: { select: { spaces: true } } } }>>
+  PaginatedResult<
+    Prisma.PropertyGetPayload<{ include: { _count: { select: { spaces: true } } }; omit: typeof OMIT_SITE_DEFAULTS }>
+  >
 >;

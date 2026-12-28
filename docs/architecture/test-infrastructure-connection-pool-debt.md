@@ -69,3 +69,15 @@ time).
 - First documented: `test/setup.ts` comment (pre-M3, exact date not recorded).
 - Investigated further and stray-process contributing factor identified: 2026-12-26, during M3
   (external OTP access / committee portal / notifications) validation.
+- Recurred in M6, 2026-12-28. First pass: full run 1 had 14 flaky failures across 6 files, and
+  full run 2 had 4 failures across 3 files; every file passed in isolation. See
+  `maintenance-m6-completion-report.md` §17.
+- Recurred in the M6 final remediation, 2026-12-28. Full run 1 (98 files): 1,405 passed, 5 failed,
+  1 skipped. All 5 failures were in fixture-setup helpers (`addFund` / `createAccount` /
+  `createRound` / `approveBudget`), in `financial-reminder-delivery` (2), `financial-reports` (2)
+  and `quote-extraction` (1). Isolated reruns: 40/40, 24/24, 12/12. A grouped targeted run also
+  hit 2 setup flakes, in `budget-availability` and `purchase-commitments`, and both passed alone
+  (8/8, 20/20). Still open. The remediation recommendations above are unchanged and remain
+  unactioned. The client's §11 non-blocking items are kept in the "Deferred / M8 register" of
+  `maintenance-m6-completion-report.md` (Part B.11), because no general technical-debt register
+  exists.

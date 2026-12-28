@@ -89,8 +89,12 @@ export class WorkOrderVariationsService {
     this.purchaseCommitments = new PurchaseCommitmentService(prisma);
   }
 
-  private async getOwnedWorkOrder(organisationId: string, workOrderId: string) {
-    const workOrder = await this.prisma.workOrder.findFirst({
+  private async getOwnedWorkOrder(
+    organisationId: string,
+    workOrderId: string,
+    client: PrismaClient | Prisma.TransactionClient = this.prisma,
+  ) {
+    const workOrder = await client.workOrder.findFirst({
       where: { id: workOrderId, organisationId },
     });
     if (!workOrder) {
@@ -138,10 +142,17 @@ export class WorkOrderVariationsService {
    * every Approval & Acceptance gate this variation's workflow implies has
    * actually completed (see finalizeIfComplete) — never merely that
    * someone clicked a button. Computed fresh on every call, never cached
-   * on the Work Order itself. */
-  async getCommercialSummary(organisationId: string, workOrderId: string) {
-    const workOrder = await this.getOwnedWorkOrder(organisationId, workOrderId);
-    const variations = await this.prisma.workOrderVariation.findMany({
+   * on the Work Order itself. `client` lets a caller read it inside its
+   * own transaction (M6 final remediation — the PENDING revised document's
+   * frozen snapshot must include the variation the same transaction just
+   * authorised, which is not yet visible outside it). */
+  async getCommercialSummary(
+    organisationId: string,
+    workOrderId: string,
+    client: PrismaClient | Prisma.TransactionClient = this.prisma,
+  ) {
+    const workOrder = await this.getOwnedWorkOrder(organisationId, workOrderId, client);
+    const variations = await client.workOrderVariation.findMany({
       where: { organisationId, workOrderId },
     });
 
@@ -482,7 +493,6 @@ export class WorkOrderVariationsService {
         await this.recordApprovedAndAuthorised(tx, organisationId, actorUserId, workOrder, updated);
         return updated;
       });
-      await this.refreshIssuanceDocumentAfterAuthorisation(organisationId, actorUserId, authorised.workOrderId);
       return authorised;
     }
 
@@ -529,7 +539,6 @@ export class WorkOrderVariationsService {
         await this.recordAuthorised(tx, organisationId, workOrder, updated, actorUserId);
         return updated;
       });
-      await this.refreshIssuanceDocumentAfterAuthorisation(organisationId, actorUserId, finalised.workOrderId);
       return finalised;
     }
 
@@ -612,7 +621,6 @@ export class WorkOrderVariationsService {
         await this.recordAuthorised(tx, organisationId, workOrder, updated, null);
         return updated;
       });
-      await this.refreshIssuanceDocumentAfterAuthorisation(organisationId, null, finalised.workOrderId);
       return finalised;
     }
 
@@ -771,30 +779,6 @@ export class WorkOrderVariationsService {
     });
   }
 
-  /**
-   * M6 (design doc §6.3/§11) — post-commit follow-up to every path that
-   * authorises a variation: if the work order has already been formally
-   * issued, generate the next issuance document version showing the
-   * revised authorised total. Deliberately outside the authorising
-   * transaction (S3 is not transactional) and never throws — the variation
-   * and its commitment adjustment are already committed; a generation
-   * failure is logged and the previous version simply stays current.
-   * WorkOrdersService is imported lazily because it already depends on
-   * this service (circular at module-evaluation time otherwise).
-   */
-  private async refreshIssuanceDocumentAfterAuthorisation(
-    organisationId: string,
-    actorUserId: string | null,
-    workOrderId: string,
-  ) {
-    try {
-      const { WorkOrdersService } = await import('./work-orders.service.js');
-      await new WorkOrdersService(this.prisma).regenerateIssuanceDocument(organisationId, actorUserId, workOrderId);
-    } catch (err) {
-      logger.error({ err, workOrderId }, 'Failed to regenerate the work order issuance document after a variation was authorised');
-    }
-  }
-
   /** Shared finalisation for the two "gate just passed, nothing else
    * required" cases (NONE, and — via recordAuthorised below —
    * APPROVAL_ONLY once approved). Records both the gate-level event and
@@ -862,7 +846,17 @@ export class WorkOrderVariationsService {
     // PurchaseCommitmentService.applyAuthorisedAdjustmentWithinTransaction's
     // own doc comment for why this bypasses the interactive over-budget
     // gate a manually-initiated adjustment goes through.
-    if (['ISSUED', 'SCHEDULED', 'IN_PROGRESS', 'COMPLETED'].includes(workOrder.status)) {
+    //
+    // M6 final remediation (design doc §20.3/§20.4) — the work-order row
+    // lock serialises this authorisation against formal issuance (and
+    // against any other variation authorisation): whichever commits first,
+    // the other sees it. The status is therefore re-read under the lock,
+    // never taken from the caller's pre-transaction read — otherwise a
+    // variation authorised while issuance was committing would see READY,
+    // skip the commitment adjustment, and leave the issued commitment short.
+    await tx.$queryRaw`SELECT id FROM "work_orders" WHERE id = ${workOrder.id} FOR UPDATE`;
+    const locked = await tx.workOrder.findUniqueOrThrow({ where: { id: workOrder.id }, select: { status: true } });
+    if (['ISSUED', 'SCHEDULED', 'IN_PROGRESS', 'COMPLETED'].includes(locked.status)) {
       const commitment = await tx.purchaseCommitment.findUnique({ where: { workOrderId: workOrder.id } });
       if (commitment) {
         await this.purchaseCommitments.applyAuthorisedAdjustmentWithinTransaction(
@@ -876,6 +870,22 @@ export class WorkOrderVariationsService {
         );
       }
     }
+
+    // M6 final remediation (design doc §20.4) — durable regeneration: in
+    // THIS transaction (all four authorising paths reach it — NONE approve,
+    // APPROVAL_ONLY approve, committee decision, WaslSign callback), record
+    // version N+1 as PENDING with its frozen snapshot and enqueue the
+    // ProcessingJob that renders, stores and delivers it. Either the
+    // variation, its commitment adjustment and the generation requirement
+    // all commit, or none do. WorkOrdersService is imported lazily because it
+    // already depends on this service (circular at module-evaluation time).
+    const { WorkOrdersService } = await import('./work-orders.service.js');
+    await new WorkOrdersService(this.prisma).createPendingRevisionWithinTransaction(
+      tx,
+      organisationId,
+      actorUserId,
+      workOrder.id,
+    );
   }
 
   private async startSignatureWorkflow(
@@ -1119,10 +1129,6 @@ export class WorkOrderVariationsService {
       // decided yet (see the ActivityEvent doc comment's "avoid noisy
       // events" guidance).
     });
-
-    if (nowCompleting) {
-      await this.refreshIssuanceDocumentAfterAuthorisation(variation.organisationId, null, variation.workOrderId);
-    }
 
     return { handled: true as const };
   }

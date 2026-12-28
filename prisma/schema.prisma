@@ -149,6 +149,9 @@ model Organisation {
   /// M6 — Formal Work Order Issuance and Financial Commitments.
   workOrderIssuanceDocuments       WorkOrderIssuanceDocument[]
   workOrderIssuanceDeliveryAttempts WorkOrderIssuanceDeliveryAttempt[]
+  /// M6 final remediation (design doc §20.7).
+  workOrderCancellationAssessments WorkOrderCancellationAssessment[]
+  workOrderDocumentAccessTokens    WorkOrderDocumentAccessToken[]
 
   @@map("organisations")
 }
@@ -284,6 +287,8 @@ model User {
   cancelledWorkOrders                   WorkOrder[]                       @relation("WorkOrderCancelledBy")
   generatedWorkOrderIssuanceDocuments    WorkOrderIssuanceDocument[]
   performedWorkOrderIssuanceDeliveryAttempts WorkOrderIssuanceDeliveryAttempt[]
+  assessedWorkOrderCancellations             WorkOrderCancellationAssessment[]
+  revokedWorkOrderDocumentAccessTokens       WorkOrderDocumentAccessToken[] @relation("WorkOrderDocumentAccessTokenRevokedBy")
 
   @@map("users")
 }
@@ -509,6 +514,17 @@ model Property {
   /// never itself the calculated total, and never read by any levy/fund
   /// logic (none exists yet). Null until recorded during setup.
   strataPlanDeclaredUnitsOfEntitlement Decimal?     @db.Decimal(12, 2)
+
+  /// M6 final remediation (design doc §20.1) — property-level fallback for
+  /// the formal work order's site contact / access instructions, used to
+  /// PREFILL the issuance preview only (the issuing manager always
+  /// confirms the final values). Deliberately excluded from the general
+  /// property list/detail responses (lot owners and committee members hold
+  /// property.view) — read/written only via the work-order-site-defaults
+  /// endpoints, gated by work_orders.issue. Never put alarm codes, key-safe
+  /// codes or passwords here.
+  defaultSiteContactName        String?
+  defaultSiteAccessInstructions String?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -3830,6 +3846,11 @@ enum ActivityEventType {
   WORK_ORDER_ISSUED
   WORK_ORDER_CANCELLED
   WORK_ORDER_ACKNOWLEDGED
+  /// M6 final remediation (design doc §20.4/§20.8).
+  WORK_ORDER_DOCUMENT_GENERATED
+  WORK_ORDER_DOCUMENT_GENERATION_FAILED
+  WORK_ORDER_DOCUMENT_ACCESSED
+  WORK_ORDER_DOCUMENT_ACCESS_REVOKED
 }
 
 // --- Resident invitations (Slice 2 / M6.5) ---
@@ -3895,6 +3916,15 @@ model MaintenanceRequest {
   /// user), which continues to derive contact info from that user's profile.
   reportedOnBehalfOfName    String?
   reportedOnBehalfOfContact String?
+
+  /// M6 final remediation (design doc §20.1) — staff-entered, purpose-built
+  /// site contact / access instructions for contractor attendance on THIS
+  /// job; the first prefill source for the formal work order. Distinct
+  /// from reportedOnBehalfOf* (the resident reporter's own personal
+  /// contact details, which are never copied into a contractor document).
+  /// Hidden from callers without work_orders.view on the property.
+  siteContactName        String?
+  siteAccessInstructions String?
 
   category MaintenanceCategory
   priority MaintenancePriority
@@ -4140,9 +4170,11 @@ model WorkOrder {
   /// M2 (maintenance-financial integration) — at most one; see
   /// PurchaseCommitment.workOrderId's own uniqueness.
   purchaseCommitment PurchaseCommitment?
+  cancellationAssessment WorkOrderCancellationAssessment?
   /// M6 — every formal issuance document ever generated for this work
   /// order, oldest first by version.
   issuanceDocuments  WorkOrderIssuanceDocument[]
+  documentAccessTokens WorkOrderDocumentAccessToken[]
 
   @@index([organisationId])
   @@index([propertyId])
@@ -4177,23 +4209,59 @@ enum WorkOrderStatus {
 /// version is created only when an approved post-issuance variation
 /// changes the authorised total (see WorkOrderVariationsService's
 /// finalizeIfComplete) — never by editing an existing row.
+/// M6 final remediation (design doc §20.4) — a document version's
+/// generation lifecycle. Issuance generates version 1 synchronously
+/// (GENERATED immediately); a variation authorised after issuance inserts
+/// version N+1 as PENDING inside its authorising transaction, with the frozen
+/// snapshot, and the durable WORK_ORDER_DOCUMENT_GENERATION job renders,
+/// uploads and marks it GENERATED (or FAILED once its retries are exhausted).
+enum WorkOrderIssuanceDocumentStatus {
+  PENDING
+  GENERATED
+  FAILED
+}
+
 model WorkOrderIssuanceDocument {
   id                String   @id @default(cuid())
   organisationId    String
   workOrderId       String
   version           Int
-  storageKey        String
-  /// Frozen content (quote terms, scope, amount, GST, contractor,
-  /// property, site/conditions, attachment ids) at generation time — never
-  /// re-read live from the quote/work order after this row is created.
+  /// M6 final remediation (design doc §20.3) — unique and immutable:
+  /// work-order-issuance/<org>/<wo>/v<N>-<uuid>.pdf. Null while PENDING or
+  /// FAILED (nothing has been stored yet).
+  storageKey        String?
+  /// Frozen content — exactly the object the stored PDF was rendered from
+  /// (design doc §20.3). Never re-read live from the quote/work order after
+  /// this row is created.
   snapshot          Json
-  generatedAt       DateTime @default(now())
+  /// sha256 (hex) and size of the exact bytes stored at storageKey. Null
+  /// until GENERATED.
+  pdfSha256         String?
+  pdfSizeBytes      Int?
+  status            WorkOrderIssuanceDocumentStatus @default(GENERATED)
+  /// The last generation error, set when the version is marked FAILED.
+  generationError   String?
+  /// How many times staff have retried a FAILED generation — feeds the
+  /// per-retry job idempotency key (wo-doc:<id>:retry-<n>).
+  generationRetryCount Int @default(0)
+  /// When the row was created (the version was decided). For issuance this
+  /// is also when it was generated.
+  createdAt         DateTime @default(now())
+  /// Set when the PDF was rendered and stored (status GENERATED).
+  generatedAt       DateTime?
   generatedByUserId String
+  /// Claimed (in the same transaction that marks the version GENERATED)
+  /// by the one job execution allowed to deliver it automatically — makes a
+  /// duplicate job execution unable to deliver twice. Null for versions
+  /// that were never auto-delivered (issuance's own send, superseded
+  /// versions).
+  autoDeliveryClaimedAt DateTime?
 
   organisation     Organisation                       @relation(fields: [organisationId], references: [id])
   workOrder        WorkOrder                           @relation(fields: [workOrderId], references: [id])
   generatedByUser  User                                @relation(fields: [generatedByUserId], references: [id])
   deliveryAttempts WorkOrderIssuanceDeliveryAttempt[]
+  accessTokens     WorkOrderDocumentAccessToken[]
 
   @@unique([workOrderId, version])
   @@index([organisationId])
@@ -4230,6 +4298,10 @@ model WorkOrderIssuanceDeliveryAttempt {
   failureReason                String?
   /// Null for the automatic send at issuance time; set for a manual resend.
   performedByUserId            String?
+  /// M6 final remediation (design doc §20.4) — the exact document version
+  /// this attempt delivered (denormalised from the document row so the
+  /// attempt history reads unambiguously on its own).
+  documentVersion              Int
 
   organisation        Organisation              @relation(fields: [organisationId], references: [id])
   issuanceDocument     WorkOrderIssuanceDocument @relation(fields: [workOrderIssuanceDocumentId], references: [id])
@@ -4237,8 +4309,48 @@ model WorkOrderIssuanceDeliveryAttempt {
   performedByUser       User?                     @relation(fields: [performedByUserId], references: [id])
 
   @@index([organisationId])
+  accessToken          WorkOrderDocumentAccessToken?
+
   @@index([workOrderIssuanceDocumentId])
   @@map("work_order_issuance_delivery_attempts")
+}
+
+/// M6 final remediation (design doc §20.8) — a contractor's scoped,
+/// expiring, revocable link to ONE issuance document version. Same posture
+/// as QuoteRoundInvitation / CommitteeApprovalToken: high-entropy, only the
+/// sha256 hash is stored, the raw value only ever leaves the server inside
+/// the delivery email. One token per delivery attempt. Resolving it only
+/// ever yields a 60-second presigned URL for exactly documentId, after
+/// re-checking organisation, work order, contractor and status.
+model WorkOrderDocumentAccessToken {
+  id             String    @id @default(cuid())
+  organisationId String
+  workOrderId    String
+  contractorId   String
+  documentId     String
+  /// The delivery attempt this token was minted for (set once the attempt
+  /// row exists — the token is created first so the emailed link is valid).
+  deliveryAttemptId String? @unique
+  tokenHash      String    @unique
+  expiresAt      DateTime
+  revokedAt      DateTime?
+  /// CANCELLED | CONTRACTOR_CHANGED | STAFF_REVOKED
+  revokedReason  String?
+  revokedByUserId String?
+  lastAccessedAt DateTime?
+  accessCount    Int       @default(0)
+  createdAt      DateTime  @default(now())
+
+  organisation    Organisation                      @relation(fields: [organisationId], references: [id])
+  workOrder       WorkOrder                         @relation(fields: [workOrderId], references: [id])
+  contractor      Contractor                        @relation(fields: [contractorId], references: [id])
+  document        WorkOrderIssuanceDocument         @relation(fields: [documentId], references: [id])
+  deliveryAttempt WorkOrderIssuanceDeliveryAttempt? @relation(fields: [deliveryAttemptId], references: [id])
+  revokedByUser   User?                             @relation("WorkOrderDocumentAccessTokenRevokedBy", fields: [revokedByUserId], references: [id])
+
+  @@index([organisationId])
+  @@index([workOrderId])
+  @@map("work_order_document_access_tokens")
 }
 
 // --- Contractors (M8) ---
@@ -4287,6 +4399,7 @@ model Contractor {
   /// M6 — every delivery attempt of a formal work order issuance document
   /// addressed to this contractor.
   workOrderIssuanceDeliveryAttempts WorkOrderIssuanceDeliveryAttempt[]
+  workOrderDocumentAccessTokens     WorkOrderDocumentAccessToken[]
 
   @@unique([organisationId, email])
   @@index([organisationId])
@@ -5526,6 +5639,12 @@ model WorkOrderVariationAttachment {
 // @@unique below), so a later milestone (M6/M7) can call them from a
 // retried/duplicated webhook or job without double-consuming.
 
+/// M6 final remediation (design doc §20.2).
+enum PurchaseCommitmentOrigin {
+  MANUAL
+  WORK_ORDER_ISSUANCE
+}
+
 enum PurchaseCommitmentStatus {
   OPEN
   /// Outstanding (committedAmount - consumedAmount - releasedAmount)
@@ -5588,6 +5707,13 @@ model PurchaseCommitment {
   /// PurchaseCommitmentEventType.RELEASED/CANCELLED.
   releasedAmount          Decimal                  @default(0) @db.Decimal(14, 2)
   status                  PurchaseCommitmentStatus @default(OPEN)
+  /// M6 final remediation (design doc §20.2) — how this commitment came to
+  /// exist. Rows created before this column existed were backfilled MANUAL
+  /// (the only provable truth — pre-remediation issuance wrote no origin
+  /// marker). A commitment is lifecycle-managed (no manual
+  /// adjust/consume/release/cancel) when origin = WORK_ORDER_ISSUANCE OR
+  /// its work order is maintenance-linked — see PurchaseCommitmentService.
+  origin                  PurchaseCommitmentOrigin @default(MANUAL)
   currencyCode            String
 
   createdAt DateTime @default(now())
@@ -5600,6 +5726,7 @@ model PurchaseCommitment {
   budgetLine             FinancialBudgetLine?      @relation(fields: [financialBudgetLineId], references: [id])
   workOrder              WorkOrder                 @relation(fields: [workOrderId], references: [id])
   events                 PurchaseCommitmentEvent[]
+  cancellationAssessments WorkOrderCancellationAssessment[]
 
   @@index([organisationId])
   @@index([propertyId])
@@ -6636,6 +6763,10 @@ enum ProcessingJobType {
   /// manually-recorded quote's own ORIGINAL_QUOTATION attachment, reusing
   /// this same durable job runner rather than a second queue/infrastructure.
   CONTRACTOR_QUOTE_ATTACHMENT_EXTRACTION
+  /// M6 final remediation (design doc §20.4) — renders, stores and (when it
+  /// is still the latest version) delivers one PENDING work order issuance
+  /// document version from its frozen snapshot.
+  WORK_ORDER_DOCUMENT_GENERATION
 }
 
 enum ProcessingJobStatus {
@@ -6845,4 +6976,56 @@ model OnboardingDocumentSimilarity {
   @@unique([documentId, similarToDocumentId])
   @@index([organisationId])
   @@map("onboarding_document_similarities")
+}
+
+/// M6 final remediation (design doc §20.7) — the authorised manager's
+/// explicit assessment of remaining contractual obligations when a work
+/// order with an outstanding purchase commitment is cancelled. Insert-only
+/// (no update path anywhere), at most one per work order. retainedAmount
+/// stays outstanding on the still-OPEN commitment (flagged for M7
+/// supplier-invoice matching via retainedForInvoiceMatching);
+/// releasedAmount is released through PurchaseCommitmentEvent RELEASED
+/// with sourceType WORK_ORDER_CANCELLATION / sourceId = this row's id.
+model WorkOrderCancellationAssessment {
+  id                   String @id @default(cuid())
+  organisationId       String
+  propertyId           String
+  workOrderId          String @unique
+  purchaseCommitmentId String
+  currencyCode         String
+
+  /// The commitment's outstanding amount at the moment of assessment,
+  /// read under the commitment row lock.
+  outstandingBeforeAmount Decimal @db.Decimal(14, 2)
+
+  workPerformedAmount         Decimal @db.Decimal(14, 2)
+  workPerformedNotes          String?
+  cancellationChargesAmount   Decimal @db.Decimal(14, 2)
+  cancellationChargesNotes    String?
+  materialsAmount             Decimal @db.Decimal(14, 2)
+  materialsNotes              String?
+  otherObligationsAmount      Decimal @db.Decimal(14, 2)
+  otherObligationsDescription String?
+  assessmentNotes             String?
+
+  /// Sum of the four obligation lines — never client-supplied.
+  retainedAmount             Decimal @db.Decimal(14, 2)
+  /// outstandingBeforeAmount - retainedAmount — never client-supplied.
+  releasedAmount             Decimal @db.Decimal(14, 2)
+  /// True when retainedAmount > 0: the retained exposure awaits M7
+  /// supplier-invoice matching on the still-OPEN commitment.
+  retainedForInvoiceMatching Boolean
+
+  assessedByUserId String
+  assessedAt       DateTime @default(now())
+
+  organisation       Organisation       @relation(fields: [organisationId], references: [id])
+  workOrder          WorkOrder          @relation(fields: [workOrderId], references: [id])
+  purchaseCommitment PurchaseCommitment @relation(fields: [purchaseCommitmentId], references: [id])
+  assessedByUser     User               @relation(fields: [assessedByUserId], references: [id])
+
+  @@index([organisationId])
+  @@index([propertyId])
+  @@index([purchaseCommitmentId])
+  @@map("work_order_cancellation_assessments")
 }

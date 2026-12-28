@@ -4,7 +4,7 @@ import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 // M6 issuance writes the formal document to S3 — never from a test run.
 vi.mock('../../src/lib/s3.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/lib/s3.js')>();
-  return { ...actual, putObjectBytes: vi.fn().mockResolvedValue(undefined) };
+  return { ...actual, putObjectBytes: vi.fn().mockResolvedValue(undefined), deleteObjectBestEffort: vi.fn().mockResolvedValue(true) };
 });
 
 import { createApp } from '../../src/app.js';
@@ -1081,7 +1081,7 @@ describe('contractor compliance & work eligibility', () => {
       const issueRes = await request(app)
         .post(`/api/v1/work-orders/${workOrderId}/issuance`)
         .set(authHeader(accessToken))
-        .send({});
+        .send({ siteDetailsConfirmed: true });
       expect(issueRes.status).toBe(200);
       const scheduleRes = await request(app)
         .patch(`/api/v1/work-orders/${workOrderId}/status`)
@@ -1124,7 +1124,7 @@ describe('contractor compliance & work eligibility', () => {
       const issueRes = await request(app)
         .post(`/api/v1/work-orders/${workOrderId}/issuance`)
         .set(authHeader(accessToken))
-        .send({});
+        .send({ siteDetailsConfirmed: true });
       expect(issueRes.body.status).toBe('ISSUED');
 
       await request(app)

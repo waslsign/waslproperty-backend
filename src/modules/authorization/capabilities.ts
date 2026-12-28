@@ -42,7 +42,13 @@ export const CAPABILITIES = [
    * PurchaseCommitment; see the M6 architecture design doc §4/§14) gets
    * its own narrower capability rather than riding along with ordinary
    * work-order editing. Not granted to FACILITY_MANAGER by default — same
-   * PROPERTY_MANAGER-only default quotes.approve already uses. */
+   * PROPERTY_MANAGER-only default quotes.approve already uses. M6 final
+   * remediation (design doc §20.1): default holders are PROPERTY_MANAGER
+   * plus the organisation roles OWNER/ADMIN only — never a lot owner
+   * (PropertyRole.OWNER), committee member, tenant/resident, agent or
+   * facility manager by virtue of that role. Cancelling an issued work
+   * order (or one with a commitment) requires it in addition to
+   * work_orders.manage — enforced in WorkOrdersService.cancelWorkOrder. */
   'work_orders.issue',
   'contractors.view',
   'contractors.manage',
@@ -308,6 +314,12 @@ export const DEFAULT_ROLE_CAPABILITIES: Record<PropertyRole, Capability[]> = {
     'committee.view',
     'committee.decide',
   ],
+  /// PropertyRole.OWNER = a LOT OWNER / resident property owner — never
+  /// the organisation owner (OrgRole.OWNER on OrganisationMembership, which
+  /// AuthorizationService.can treats as full organisation access). Owning
+  /// a lot grants no work_orders.* capability at all, so it can never
+  /// preview/issue/cancel a work order or release its commitment (M6 final
+  /// remediation, design doc §20.1).
   OWNER: [
     'property.view',
     'spaces.view',

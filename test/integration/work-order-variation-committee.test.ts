@@ -3,6 +3,7 @@ import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../../src/app.js';
 import { resetDb, testPrisma } from '../helpers/db.js';
 import { authHeader, registerTestUser, residentAccessToken } from '../helpers/auth.js';
+import { PurchaseCommitmentService } from '../../src/modules/financials/purchase-commitment.service.js';
 
 /**
  * M3 chokepoint #3 — the variation + committee integration matrix: revised
@@ -618,12 +619,23 @@ describe('work order variation + committee integration (M3 chokepoint #3)', () =
       .send({ financialBudgetLineId: lineId });
 
     // This Work Order's own existing commitment — 8,000, matching the
-    // original authorised amount just set above.
-    const commitmentRes = await request(app)
-      .post('/api/v1/purchase-commitments')
-      .set(authHeader(owner.accessToken))
-      .send({ workOrderId, financialBudgetLineId: lineId, amount: '8000.00' });
-    expect(commitmentRes.status).toBe(201);
+    // original authorised amount just set above. M6 final remediation
+    // (design doc §20.2): the manual POST /purchase-commitments endpoint now
+    // refuses a maintenance-linked work order (its commitment is created
+    // only at formal issuance), so the commitment is written through the
+    // same service-level path issuance uses, with the origin issuance
+    // records. What this test asserts — the variation's budget impact
+    // excludes the work order's OWN commitment — is unchanged.
+    const commitment = await testPrisma.$transaction((tx) =>
+      new PurchaseCommitmentService(testPrisma).createCommitmentWithinTransaction(
+        tx,
+        owner.organisationId,
+        { userId: owner.userId, organisationId: owner.organisationId, orgRole: 'OWNER' },
+        { workOrderId, financialBudgetLineId: lineId, amount: '8000.00' },
+        { origin: 'WORK_ORDER_ISSUANCE', source: { sourceType: 'WORK_ORDER_ISSUANCE', sourceId: workOrderId } },
+      ),
+    );
+    expect(commitment.commitmentId).toBeTruthy();
 
     // A policy where only an over-budget amount (never the amount alone)
     // triggers committee approval — isolates the budget-impact

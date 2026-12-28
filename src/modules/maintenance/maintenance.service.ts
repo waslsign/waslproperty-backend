@@ -73,6 +73,14 @@ function stripFinancialAllocation<T extends Record<string, unknown>>(request: T)
   };
 }
 
+/** M6 final remediation (design doc §20.1) — the request's contractor-
+ * facing site contact / access instructions are visible only to callers
+ * with work_orders.view on the property (the same audience as the work
+ * order itself) — never to the reporting resident, a tenant or a lot owner. */
+function stripSiteDetails<T extends Record<string, unknown>>(request: T): T {
+  return { ...request, siteContactName: null, siteAccessInstructions: null };
+}
+
 /** Prisma.Decimal's own JSON serialization is a bare toString() (e.g.
  * "350"), inconsistent with every other money value this API returns
  * (see budgets.service.ts's own view builder) — format explicitly here,
@@ -452,13 +460,16 @@ export class MaintenanceService {
     // since a portfolio manager's financials.view grant can differ
     // property to property (never assume maintenance.view implies it).
     const financialsAccessible = await this.authz.getAccessiblePropertyIds(auth, 'financials.view');
-    const visibleItems = items.map((item) =>
-      formatEstimatedExpenditure(
+    const siteDetailsAccessible = await this.authz.getAccessiblePropertyIds(auth, 'work_orders.view');
+    const visibleItems = items.map((item) => {
+      const withSite =
+        siteDetailsAccessible === 'ALL' || siteDetailsAccessible.includes(item.propertyId) ? item : stripSiteDetails(item);
+      return formatEstimatedExpenditure(
         financialsAccessible === 'ALL' || financialsAccessible.includes(item.propertyId)
-          ? item
-          : stripFinancialAllocation(item),
-      ),
-    );
+          ? withSite
+          : stripFinancialAllocation(withSite),
+      );
+    });
 
     return { items: visibleItems, page: query.page, pageSize: query.pageSize, total };
   }
@@ -491,6 +502,9 @@ export class MaintenanceService {
     // hasOperationalAccess above, since those answer "can you see this
     // request", not "can you see this organisation's finances".
     const canViewFinancials = await this.authz.can(auth, 'financials.view', request.propertyId);
+    const visible = (await this.authz.can(auth, 'work_orders.view', request.propertyId))
+      ? request
+      : stripSiteDetails(request);
 
     // A resident (own report, no operational capability on this property)
     // gets only a plain-language progress label — never the WorkOrder
@@ -502,12 +516,12 @@ export class MaintenanceService {
         select: { status: true },
       });
       return {
-        ...formatEstimatedExpenditure(canViewFinancials ? request : stripFinancialAllocation(request)),
+        ...formatEstimatedExpenditure(canViewFinancials ? visible : stripFinancialAllocation(visible)),
         residentWorkOrderStatus: workOrder ? residentWorkOrderStatusLabel[workOrder.status] : null,
       };
     }
 
-    return formatEstimatedExpenditure(canViewFinancials ? request : stripFinancialAllocation(request));
+    return formatEstimatedExpenditure(canViewFinancials ? visible : stripFinancialAllocation(visible));
   }
 
   async updateStatus(

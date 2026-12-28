@@ -49,6 +49,13 @@ export const updateMaintenanceRequestSchema = z.object({
   description: z.string().trim().min(1).max(4000).optional(),
   category: z.nativeEnum(MaintenanceCategory).optional(),
   priority: z.nativeEnum(MaintenancePriority).optional(),
+  /** M6 final remediation (design doc §20.1) — staff-entered site contact /
+   * access instructions for contractor attendance on this job (first
+   * prefill source for the formal work order). Null clears. Staff-only:
+   * this endpoint requires maintenance.manage; never alarm codes, key-safe
+   * codes or passwords. */
+  siteContactName: z.string().trim().max(200).nullable().optional(),
+  siteAccessInstructions: z.string().trim().max(2000).nullable().optional(),
 });
 export type UpdateMaintenanceRequestInput = z.infer<typeof updateMaintenanceRequestSchema>;
 

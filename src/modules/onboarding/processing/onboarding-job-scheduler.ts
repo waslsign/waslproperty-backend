@@ -4,6 +4,7 @@ import { ProcessingJobRunner } from './job-runner.js';
 import { createClassificationJobHandler } from '../onboarding-document.service.js';
 import { createExtractionJobHandler } from '../onboarding-extraction.service.js';
 import { createQuoteExtractionJobHandler } from '../../quotes/quote-extraction.service.js';
+import { createWorkOrderDocumentGenerationJobHandler } from '../../work-orders/work-orders.service.js';
 
 let instance: ProcessingJobRunner | undefined;
 
@@ -41,6 +42,11 @@ export function getOnboardingJobRunner(): ProcessingJobRunner {
         timeoutMs: env.QUOTE_EXTRACTION_JOB_TIMEOUT_MS,
         leaseMs: env.QUOTE_EXTRACTION_JOB_LEASE_MS,
       },
+      // M6 final remediation (design doc §20.4) — durable work order
+      // document regeneration + automatic delivery after an authorised
+      // variation. Render + upload + one email: the runner-wide default
+      // timeout/lease are sufficient.
+      WORK_ORDER_DOCUMENT_GENERATION: createWorkOrderDocumentGenerationJobHandler(prisma),
     });
   }
   return instance;

@@ -1129,6 +1129,14 @@ export const maintenanceRequestSchema = registry.register(
         'external party rather than reporting it themselves.',
     }),
     reportedOnBehalfOfContact: z.string().nullable(),
+    siteContactName: z.string().nullable().openapi({
+      description:
+        'M6 final remediation — staff-entered site contact for contractor attendance (first prefill source ' +
+        'for formal issuance). Always null for a caller without `work_orders.view` on this property.',
+    }),
+    siteAccessInstructions: z.string().nullable().openapi({
+      description: 'Same visibility as siteContactName. Never alarm codes, key-safe codes or passwords.',
+    }),
     category: z.string().openapi({ example: 'PLUMBING' }),
     priority: z.enum(['LOW', 'MEDIUM', 'HIGH', 'URGENT']),
     status: z
@@ -1169,6 +1177,11 @@ export const purchaseCommitmentEventSchema = registry.register(
     eventType: z.enum(['CREATED', 'ADJUSTED', 'CONSUMED', 'RELEASED', 'CANCELLED', 'OVERRIDE_APPLIED']),
     amount: z.string().openapi({ description: 'Signed delta — see the model’s own doc comment.' }),
     reason: z.string().nullable(),
+    sourceType: z.string().openapi({
+      description:
+        'What produced the event: MANUAL, WORK_ORDER_ISSUANCE, LEGACY_RECONCILIATION, WORK_ORDER_VARIATION, ' +
+        'WORK_ORDER_CANCELLATION (or a future M7 invoice source).',
+    }),
     performedByUserId: z.string().nullable(),
     createdAt: z.string().datetime(),
   }),
@@ -1191,6 +1204,15 @@ export const purchaseCommitmentSchema = registry.register(
       description: 'committedAmount - consumedAmount - releasedAmount. Never stored; computed.',
     }),
     status: z.enum(['OPEN', 'CLOSED', 'CANCELLED']),
+    origin: z.enum(['MANUAL', 'WORK_ORDER_ISSUANCE']).openapi({
+      description: 'M6 final remediation — rows created before the field existed were backfilled MANUAL.',
+    }),
+    lifecycleManaged: z.boolean().openapi({
+      description:
+        'True when the work order is maintenance-linked or origin = WORK_ORDER_ISSUANCE: manual ' +
+        'adjust/consume/release/cancel are refused (409); changes come only from issuance, authorised ' +
+        'variations, the cancellation obligation assessment, or M7 invoice matching.',
+    }),
     currencyCode: z.string(),
     overBudgetWarning: z.boolean().openapi({
       description: 'True only on the response to the action that caused it — never persisted.',
@@ -1401,8 +1423,16 @@ export const workOrderSchema = registry.register(
       description: 'M6 — set once, the moment status first becomes ISSUED.',
     }),
     issuedByUserId: z.string().nullable(),
+    hasPurchaseCommitment: z.boolean().optional().openapi({
+      description:
+        'M6 final remediation — true when any purchase commitment (any status) exists for this work order; no amounts. ' +
+        'Present on GET /work-orders, GET /work-orders/{id} and GET /work-orders/by-request/{maintenanceRequestId}. ' +
+        'When true (or the work order is issued), cancelling also requires work_orders.issue.',
+    }),
     issuedDocumentVersion: z.number().int().nullable().openapi({
-      description: 'Most recent WorkOrderIssuanceDocument.version for this work order.',
+      description:
+        'Most recent WorkOrderIssuanceDocument.version for this work order, including a PENDING/FAILED revised version — ' +
+        'see GET /work-orders/{id}/issuance/documents for currentVersion (latest GENERATED) vs pending/failed.',
     }),
     acknowledgedAt: z.string().datetime().nullable(),
     acknowledgedMethod: z.string().nullable().openapi({
@@ -1526,12 +1556,112 @@ export const workOrderIssuanceDocumentContentSchema = registry.register(
   }),
 );
 
+const siteDetailSuggestionSchema = z.object({
+  value: z.string().nullable(),
+  source: z.enum(['MAINTENANCE_REQUEST', 'PROPERTY_DEFAULT', 'NONE']).openapi({
+    description:
+      'MAINTENANCE_REQUEST = the request’s own staff-entered site fields (never the resident reporter’s ' +
+      'personal contact details); PROPERTY_DEFAULT = the property’s work-order site defaults; NONE = empty.',
+  }),
+});
+
+export const issuanceFinancialAllocationSchema = registry.register(
+  'WorkOrderIssuanceFinancialAllocation',
+  z.object({
+    financiallyManaged: z.boolean().openapi({
+      description: 'The property’s FinancialConfiguration is ACTIVE (M2’s own applicability test).',
+    }),
+    applicable: z.boolean().openapi({
+      description: 'financiallyManaged AND authorised total > 0 — a purchase commitment is mandatory at issuance.',
+    }),
+    reason: z.string(),
+    complete: z.boolean().openapi({ description: 'Nothing missing (always true when not applicable).' }),
+    missing: z.array(
+      z.object({
+        code: z.enum(['FUND', 'EXPENSE_ACCOUNT', 'BUDGET_LINE', 'CURRENCY', 'ACCOUNTING_PERIOD']),
+        message: z.string(),
+      }),
+    ),
+    budgetLineRequired: z.boolean().openapi({
+      description:
+        'An APPROVED/ACTIVE budget covers the issuance date, so a budget line is mandatory. False = M2’s ' +
+        '"no approved budget yet" case (the commitment then follows the no-approved-budget override rule).',
+    }),
+    commitmentAction: z.enum(['CREATE', 'RECONCILE_LEGACY', 'NONE']).openapi({
+      description: 'What issuance will do: create the commitment, reconcile a legacy manual one, or none.',
+    }),
+  }),
+);
+
 export const workOrderIssuancePreviewSchema = registry.register(
   'WorkOrderIssuancePreview',
   z.object({
     document: workOrderIssuanceDocumentContentSchema,
     commercialSummary: commercialSummarySchema,
     eligibility: contractorEligibilitySchema,
+    siteDetails: z
+      .object({
+        siteContactName: siteDetailSuggestionSchema,
+        siteAccessInstructions: siteDetailSuggestionSchema,
+        confirmationRequired: z.literal(true),
+      })
+      .openapi({
+        description:
+          'M6 final remediation — suggestions only. The document prints exactly what the issuance body ' +
+          'submits, and issuance requires siteDetailsConfirmed: true.',
+      }),
+    financialAllocation: issuanceFinancialAllocationSchema,
+  }),
+);
+
+export const workOrderCancellationAssessmentSchema = registry.register(
+  'WorkOrderCancellationAssessment',
+  z.object({
+    id: z.string(),
+    workOrderId: z.string(),
+    purchaseCommitmentId: z.string(),
+    currencyCode: z.string(),
+    outstandingBeforeAmount: z.string().openapi({ example: '8000.00' }),
+    workPerformedAmount: z.string(),
+    workPerformedNotes: z.string().nullable(),
+    cancellationChargesAmount: z.string(),
+    cancellationChargesNotes: z.string().nullable(),
+    materialsAmount: z.string(),
+    materialsNotes: z.string().nullable(),
+    otherObligationsAmount: z.string(),
+    otherObligationsDescription: z.string().nullable(),
+    assessmentNotes: z.string().nullable(),
+    retainedAmount: z.string().openapi({ description: 'Sum of the four obligation amounts (server-computed).' }),
+    releasedAmount: z.string().openapi({ description: 'outstandingBeforeAmount − retainedAmount (server-computed).' }),
+    retainedForInvoiceMatching: z.boolean().openapi({
+      description: 'True when retainedAmount > 0 — it stays outstanding on the OPEN commitment for M7 invoice matching.',
+    }),
+    assessedBy: z.object({ id: z.string(), firstName: z.string(), lastName: z.string() }),
+    assessedAt: z.string().datetime(),
+  }),
+);
+
+export const workOrderDocumentAccessTokenStateSchema = registry.register(
+  'WorkOrderDocumentAccessTokenState',
+  z.object({
+    id: z.string(),
+    state: z.enum(['ACTIVE', 'REVOKED', 'EXPIRED']),
+    expiresAt: z.string().datetime(),
+    revokedAt: z.string().datetime().nullable(),
+    revokedReason: z.string().nullable().openapi({ description: 'CANCELLED | CONTRACTOR_CHANGED | STAFF_REVOKED' }),
+    lastAccessedAt: z.string().datetime().nullable(),
+    accessCount: z.number().int(),
+  }),
+);
+
+export const workOrderDocumentAccessTokenSchema = registry.register(
+  'WorkOrderDocumentAccessToken',
+  workOrderDocumentAccessTokenStateSchema.extend({
+    documentId: z.string(),
+    documentVersion: z.number().int(),
+    deliveryAttemptId: z.string().nullable(),
+    contractor: z.object({ id: z.string(), name: z.string(), companyName: z.string().nullable() }),
+    createdAt: z.string().datetime(),
   }),
 );
 
@@ -1550,9 +1680,14 @@ export const workOrderIssuanceDeliveryAttemptSchema = registry.register(
     }),
     failureReason: z.string().nullable(),
     performedByUserId: z.string().nullable().openapi({
-      description: 'Null for the automatic send at issuance time; set for a manual resend.',
+      description: 'Null for an automatic send (issuance, or a revised version delivered by the generation job); set for a manual resend.',
     }),
+    documentId: z.string().openapi({ description: 'M6 final remediation — the exact document delivered (= workOrderIssuanceDocumentId).' }),
+    documentVersion: z.number().int().openapi({ description: 'M6 final remediation — the exact document version delivered.' }),
     issuanceDocument: z.object({ version: z.number().int() }),
+    accessToken: workOrderDocumentAccessTokenStateSchema.nullable().openapi({
+      description: 'The contractor access link minted for this attempt (state only — never the token). Null for attempts made before links existed.',
+    }),
   }),
 );
 
@@ -1561,14 +1696,62 @@ export const workOrderIssuanceDocumentSchema = registry.register(
   z.object({
     id: z.string(),
     version: z.number().int(),
-    generatedAt: z.string().datetime(),
+    status: z.enum(['PENDING', 'GENERATED', 'FAILED']).openapi({
+      description:
+        'M6 final remediation — GENERATED = rendered and stored; PENDING = a revised version is queued for durable generation; FAILED = generation retries were exhausted (see retry-generation).',
+    }),
+    isCurrent: z.boolean().openapi({ description: 'True for the latest GENERATED version.' }),
+    createdAt: z.string().datetime(),
+    generatedAt: z.string().datetime().nullable(),
+    generationError: z.string().nullable(),
+    pdfSha256: z.string().nullable().openapi({ description: 'sha256 (hex) of the stored PDF bytes; null until generated (and for pre-remediation versions).' }),
+    pdfSizeBytes: z.number().int().nullable(),
     generatedByUser: z.object({ id: z.string(), firstName: z.string(), lastName: z.string() }),
+  }),
+);
+
+export const workOrderIssuanceDocumentListSchema = registry.register(
+  'WorkOrderIssuanceDocumentList',
+  z.object({
+    latestVersion: z.number().int().nullable(),
+    currentVersion: z.number().int().nullable().openapi({ description: 'Latest GENERATED version — the one resend sends.' }),
+    pendingVersion: z.number().int().nullable().openapi({ description: 'A PENDING version newer than currentVersion (the current one is outdated), else null.' }),
+    failedVersion: z.number().int().nullable().openapi({ description: 'A FAILED version newer than currentVersion (retry generation), else null.' }),
+    documents: z.array(workOrderIssuanceDocumentSchema),
+  }),
+);
+
+export const publicWorkOrderDocumentSchema = registry.register(
+  'PublicWorkOrderDocument',
+  z.object({
+    organisationName: z.string(),
+    propertyName: z.string(),
+    workOrderReference: z.string(),
+    workOrderTitle: z.string(),
+    contractorName: z.string(),
+    documentVersion: z.number().int(),
+    generatedAt: z.string().datetime().nullable(),
+    superseded: z.boolean().openapi({ description: 'True when a later version has been generated — the page should say so.' }),
+    latestVersion: z.number().int(),
+    linkExpiresAt: z.string().datetime(),
+  }),
+);
+
+export const publicWorkOrderDocumentDownloadSchema = registry.register(
+  'PublicWorkOrderDocumentDownload',
+  z.object({
+    url: z.string().url().openapi({ description: 'Presigned S3 URL, valid for expiresInSeconds (60).' }),
+    expiresInSeconds: z.number().int(),
+    documentVersion: z.number().int(),
+    fileName: z.string(),
   }),
 );
 
 export const workOrderIssuanceDeliveryResultSchema = registry.register(
   'WorkOrderIssuanceDeliveryResult',
   z.object({
+    documentId: z.string(),
+    documentVersion: z.number().int(),
     status: z.enum(['SENT', 'FAILED', 'SUPPRESSED']).openapi({
       description:
         'SENT = accepted by the mail provider (not proof of mailbox delivery); FAILED = provider rejected/errored; SUPPRESSED = not attempted because outbound email is disabled in this environment.',

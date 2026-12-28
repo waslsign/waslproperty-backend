@@ -3,7 +3,7 @@ import { UnauthorizedError } from '../../errors/AppError.js';
 import { getPrismaClient } from '../../lib/prisma.js';
 import { paginationQuerySchema } from '../../lib/pagination.js';
 import { PropertiesService } from './properties.service.js';
-import { createPropertySchema, updatePropertySchema } from './properties.schemas.js';
+import { createPropertySchema, updatePropertySchema, workOrderSiteDefaultsSchema } from './properties.schemas.js';
 
 const propertiesService = new PropertiesService(getPrismaClient());
 
@@ -56,4 +56,22 @@ export async function updateProperty(req: Request, res: Response) {
     input,
   );
   res.json(property);
+}
+
+export async function getWorkOrderSiteDefaults(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const defaults = await propertiesService.getWorkOrderSiteDefaults(auth.organisationId, req.params.propertyId as string);
+  res.json(defaults);
+}
+
+export async function updateWorkOrderSiteDefaults(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const input = workOrderSiteDefaultsSchema.parse(req.body);
+  const defaults = await propertiesService.updateWorkOrderSiteDefaults(
+    auth.organisationId,
+    auth.userId,
+    req.params.propertyId as string,
+    input,
+  );
+  res.json(defaults);
 }

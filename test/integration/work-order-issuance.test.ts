@@ -29,6 +29,7 @@ vi.mock('../../src/lib/email.js', async (importOriginal) => {
 
 vi.mock('../../src/lib/s3.js', () => ({
   putObjectBytes: putObjectBytesMock,
+  deleteObjectBestEffort: vi.fn().mockResolvedValue(true),
   presignGet: presignGetMock,
   presignPut: vi.fn(async (key: string) => `https://s3.example.com/${key}?upload=1`),
 }));
@@ -38,8 +39,22 @@ import { createApp } from '../../src/app.js';
 import { resetDb, testPrisma } from '../helpers/db.js';
 import { authHeader, createPlainUser, registerTestUser, residentAccessToken } from '../helpers/auth.js';
 import { PurchaseCommitmentService } from '../../src/modules/financials/purchase-commitment.service.js';
+import { ProcessingJobRunner } from '../../src/modules/onboarding/processing/job-runner.js';
+import { createWorkOrderDocumentGenerationJobHandler } from '../../src/modules/work-orders/work-orders.service.js';
 
 const app = createApp();
+
+/** M6 final remediation (design doc §20.4) — the durable document job,
+ * driven synchronously (the live server's poller never runs in tests). */
+const documentJobs = new ProcessingJobRunner(testPrisma, {
+  WORK_ORDER_DOCUMENT_GENERATION: createWorkOrderDocumentGenerationJobHandler(testPrisma),
+});
+
+/** M6 final remediation (design doc §20.1) — issuance requires the manager's
+ * explicit confirmation of the site details; every issuance call in this
+ * file that previously sent `{}` now sends this (otherwise it would fail
+ * schema validation with 422 before reaching the behaviour under test). */
+const CONFIRMED = { siteDetailsConfirmed: true };
 
 const validProperty = {
   name: 'Darling Harbour Towers',
@@ -180,10 +195,16 @@ async function buildReadyWorkOrderWithQuote(
     .send({ propertyId, title: 'Fix the lift', description: 'Lift is stuck on level 3', category: 'STRUCTURAL', priority: 'HIGH' });
   expect(requestRes.status).toBe(201);
 
+  // M6 final remediation (design doc §20.5) — a financially managed
+  // work order now needs a COMPLETE allocation (fund, expense account,
+  // budget line, currency, open period) to be issued, so the fixture also
+  // allocates the budget line's own expense account. Fixture completeness
+  // only; no assertion below changes because of it.
+  const line = await testPrisma.financialBudgetLine.findUniqueOrThrow({ where: { id: financialBudgetLineId } });
   const allocationRes = await request(app)
     .patch(`/api/v1/maintenance-requests/${requestRes.body.id}/financial-allocation`)
     .set(authHeader(accessToken))
-    .send({ financialFundId, financialBudgetLineId, estimatedExpenditure: String(amount) });
+    .send({ financialFundId, financialBudgetLineId, expenseAccountId: line.accountId, estimatedExpenditure: String(amount) });
   expect(allocationRes.status).toBe(200);
 
   const contractorRes = await request(app)
@@ -270,7 +291,7 @@ describe('Work order issuance (M6)', () => {
     const issueRes = await request(app)
       .post(`/api/v1/work-orders/${workOrderId}/issuance`)
       .set(authHeader(accessToken))
-      .send({ siteContactName: 'Jane Doe', siteAccessInstructions: 'Use the loading dock.' });
+      .send({ siteContactName: 'Jane Doe', siteAccessInstructions: 'Use the loading dock.', siteDetailsConfirmed: true });
     expect(issueRes.status).toBe(200);
     expect(issueRes.body.status).toBe('ISSUED');
     expect(issueRes.body.issuedAt).toBeTruthy();
@@ -299,7 +320,7 @@ describe('Work order issuance (M6)', () => {
     const secondIssue = await request(app)
       .post(`/api/v1/work-orders/${workOrderId}/issuance`)
       .set(authHeader(accessToken))
-      .send({});
+      .send(CONFIRMED);
     expect(secondIssue.status).toBe(409);
 
     // A manual resend creates another delivery attempt, never another
@@ -335,7 +356,7 @@ describe('Work order issuance (M6)', () => {
     const issueRes = await request(app)
       .post(`/api/v1/work-orders/${workOrderId}/issuance`)
       .set(authHeader(accessToken))
-      .send({});
+      .send(CONFIRMED);
     expect(issueRes.status).toBe(200);
 
     const reviseRes = await request(app)
@@ -362,7 +383,7 @@ describe('Work order issuance (M6)', () => {
     const issueRes = await request(app)
       .post(`/api/v1/work-orders/${woRes.body.id}/issuance`)
       .set(authHeader(accessToken))
-      .send({});
+      .send(CONFIRMED);
     expect(issueRes.status).toBe(409);
 
     const directStatusRes = await request(app)
@@ -390,7 +411,7 @@ describe('Work order issuance (M6)', () => {
     const issueRes = await request(app)
       .post(`/api/v1/work-orders/${workOrderId}/issuance`)
       .set(authHeader(accessToken))
-      .send({});
+      .send(CONFIRMED);
     expect(issueRes.status).toBe(200);
 
     const commitmentBefore = await request(app)
@@ -427,7 +448,15 @@ describe('Work order issuance (M6)', () => {
     expect(adjustedEventsAfterApproval).toBe(1);
 
     // §6.3/§11 — the post-issuance variation produced a NEW document version
-    // with the revised total; version 1 is untouched.
+    // with the revised total; version 1 is untouched. M6 final remediation
+    // (§20.4): the variation's own transaction records version 2 as PENDING
+    // with its frozen snapshot and enqueues the durable job, which renders,
+    // stores and (auto-)delivers it — changed from the old synchronous
+    // best-effort regeneration, so the job is run here before asserting.
+    const pending = await testPrisma.workOrderIssuanceDocument.findFirstOrThrow({ where: { workOrderId, version: 2 } });
+    expect(pending.status).toBe('PENDING');
+    expect(pending.storageKey).toBeNull();
+    await documentJobs.runOnce();
     const versions = await testPrisma.workOrderIssuanceDocument.findMany({
       where: { workOrderId },
       orderBy: { version: 'asc' },
@@ -439,14 +468,18 @@ describe('Work order issuance (M6)', () => {
     expect(v1.approvedVariationsAmount ?? null).toBeNull();
     expect(v2.totalAmount).toBe('10000.00');
     expect(v2.approvedVariationsAmount).toBe('2000.00');
-    expect(versions[1].storageKey).toMatch(/\/v2\.pdf$/);
+    expect(versions[1].status).toBe('GENERATED');
+    // §20.3 — unique immutable key per version and attempt.
+    expect(versions[1].storageKey).toMatch(/\/v2-[0-9a-f-]{36}\.pdf$/);
     const woAfterVariation = await testPrisma.workOrder.findUniqueOrThrow({ where: { id: workOrderId } });
     expect(woAfterVariation.issuedDocumentVersion).toBe(2);
-    // Generation is automatic; re-delivery stays a manager decision (§17 item 1).
-    const attempts = await testPrisma.workOrderIssuanceDeliveryAttempt.count({
+    // §20.1 client decision (supersedes §17 item 1): the revised document is
+    // delivered automatically once generated, recording its exact version.
+    const attempts = await testPrisma.workOrderIssuanceDeliveryAttempt.findMany({
       where: { issuanceDocument: { workOrderId } },
+      orderBy: { attemptedAt: 'asc' },
     });
-    expect(attempts).toBe(1);
+    expect(attempts.map((a) => a.documentVersion)).toEqual([1, 2]);
 
     // Simulates the pre-existing, out-of-scope race in approve()'s
     // pre-transaction `approvalStatus !== 'PENDING'` check (read before its
@@ -481,8 +514,8 @@ describe('Work order issuance (M6)', () => {
     expect(adjustedEventsAfterDuplicate).toBe(1);
   });
 
-  it('reconciles a pre-existing manual commitment to the authorised total at issuance, rather than leaving it stale (§8/§13)', async () => {
-    const { accessToken } = await registerAuOrg();
+  it('reconciles a pre-existing (legacy) manual commitment to the authorised total at issuance with an explicit LEGACY_RECONCILIATION event, keeping origin MANUAL (§8/§13, §20.2)', async () => {
+    const { accessToken, organisationId, userId } = await registerAuOrg();
     const { property, administrationFundId, expense } = await createActiveScheme(accessToken);
     const { lineId } = await createBudgetWithLine(accessToken, property.id, administrationFundId, expense.id, 50000);
     const { workOrderId } = await buildReadyWorkOrderWithQuote(
@@ -493,21 +526,25 @@ describe('Work order issuance (M6)', () => {
       8000,
     );
 
-    // M2's own standalone endpoint — unaffected by M6 per the design doc's
-    // §13 carve-out — is used here to create a commitment manually, on
-    // purpose, for an amount that does NOT match the quote's authorised
-    // total, before the work order is ever issued.
-    const manualRes = await request(app)
-      .post('/api/v1/purchase-commitments')
-      .set(authHeader(accessToken))
-      .send({ workOrderId, financialBudgetLineId: lineId, amount: '3000.00' });
-    expect(manualRes.status).toBe(201);
-    expect(manualRes.body.committedAmount).toBe('3000.00');
+    // M6 final remediation (design doc §20.2): the M2 manual endpoint now
+    // refuses a maintenance-linked work order, so a LEGACY manual
+    // commitment (as that endpoint created before the remediation) is
+    // written through the same service path it used, origin MANUAL, for an
+    // amount that does NOT match the quote's authorised total.
+    const manualCommitment = await testPrisma.$transaction((tx) =>
+      new PurchaseCommitmentService(testPrisma).createCommitmentWithinTransaction(
+        tx,
+        organisationId,
+        { userId, organisationId, orgRole: 'OWNER' },
+        { workOrderId, financialBudgetLineId: lineId, amount: '3000.00' },
+      ),
+    );
+    const manualRes = { body: { id: manualCommitment.commitmentId } };
 
     const issueRes = await request(app)
       .post(`/api/v1/work-orders/${workOrderId}/issuance`)
       .set(authHeader(accessToken))
-      .send({});
+      .send(CONFIRMED);
     expect(issueRes.status).toBe(200);
     expect(issueRes.body.status).toBe('ISSUED');
 
@@ -523,6 +560,10 @@ describe('Work order issuance (M6)', () => {
       orderBy: { createdAt: 'asc' },
     });
     expect(events.map((e) => e.eventType)).toEqual(['CREATED', 'ADJUSTED']);
+    expect(events[1].sourceType).toBe('LEGACY_RECONCILIATION');
+    expect(events[1].amount.toFixed(2)).toBe('5000.00');
+    expect(events[1].reason).toMatch(/^Legacy reconciliation at formal issuance/);
+    expect(commitmentAfterIssuance.body.origin).toBe('MANUAL');
   });
 
   it('refuses to reject a maintenance request whose work order has been issued, so its open commitment is never swept away', async () => {
@@ -539,7 +580,7 @@ describe('Work order issuance (M6)', () => {
     const issueRes = await request(app)
       .post(`/api/v1/work-orders/${workOrderId}/issuance`)
       .set(authHeader(accessToken))
-      .send({});
+      .send(CONFIRMED);
     expect(issueRes.body.status).toBe('ISSUED');
 
     const rejectRes = await request(app)
@@ -560,7 +601,7 @@ describe('Work order issuance (M6)', () => {
     const { property, administrationFundId, expense } = await createActiveScheme(accessToken);
     const { lineId } = await createBudgetWithLine(accessToken, property.id, administrationFundId, expense.id, 50000);
     const { workOrderId } = await buildReadyWorkOrderWithQuote(accessToken, property.id, administrationFundId, lineId, 8000);
-    await request(app).post(`/api/v1/work-orders/${workOrderId}/issuance`).set(authHeader(accessToken)).send({});
+    await request(app).post(`/api/v1/work-orders/${workOrderId}/issuance`).set(authHeader(accessToken)).send(CONFIRMED);
 
     const generic = await request(app)
       .patch(`/api/v1/work-orders/${workOrderId}/status`)
@@ -574,10 +615,22 @@ describe('Work order issuance (M6)', () => {
       .send({});
     expect(noReason.status).toBe(422);
 
+    // M6 final remediation (design doc §20.7): the free-form
+    // releaseCommitmentAmount is replaced by a structured obligation
+    // assessment; retaining 5,000 of the 8,000 outstanding releases the
+    // same 3,000 this test always released.
     const partial = await request(app)
       .post(`/api/v1/work-orders/${workOrderId}/cancel`)
       .set(authHeader(accessToken))
-      .send({ reason: 'Owner withdrew approval', releaseCommitmentAmount: 3000 });
+      .send({
+        reason: 'Owner withdrew approval',
+        obligationAssessment: {
+          workPerformedAmount: '5000.00',
+          cancellationChargesAmount: '0',
+          materialsAmount: '0',
+          otherObligationsAmount: '0',
+        },
+      });
     expect(partial.status).toBe(200);
     expect(partial.body.cancellationReason).toBe('Owner withdrew approval');
 
@@ -593,12 +646,12 @@ describe('Work order issuance (M6)', () => {
     expect(again.status).toBe(409);
   });
 
-  it('lets a property manager cancel an issued work order, but not release its commitment without financials.manage', async () => {
+  it('lets a property manager cancel an issued work order, but not release its commitment without financials.manage + financials.approve (full retention still allowed)', async () => {
     const { accessToken, organisationId } = await registerAuOrg();
     const { property, administrationFundId, expense } = await createActiveScheme(accessToken);
     const { lineId } = await createBudgetWithLine(accessToken, property.id, administrationFundId, expense.id, 50000);
     const { workOrderId } = await buildReadyWorkOrderWithQuote(accessToken, property.id, administrationFundId, lineId, 8000);
-    await request(app).post(`/api/v1/work-orders/${workOrderId}/issuance`).set(authHeader(accessToken)).send({});
+    await request(app).post(`/api/v1/work-orders/${workOrderId}/issuance`).set(authHeader(accessToken)).send(CONFIRMED);
 
     const user = await createPlainUser();
     await request(app)
@@ -608,10 +661,14 @@ describe('Work order issuance (M6)', () => {
     const contact = await testPrisma.propertyContact.findFirstOrThrow({ where: { organisationId, email: user.email } });
     const managerToken = residentAccessToken(user.userId, organisationId, contact.id);
 
+    // §20.7 — an all-zero assessment would release the full 8,000.
     const withRelease = await request(app)
       .post(`/api/v1/work-orders/${workOrderId}/cancel`)
       .set(authHeader(managerToken))
-      .send({ reason: 'No longer needed', releaseCommitmentAmount: 8000 });
+      .send({
+        reason: 'No longer needed',
+        obligationAssessment: { workPerformedAmount: '0', cancellationChargesAmount: '0', materialsAmount: '0', otherObligationsAmount: '0' },
+      });
     expect(withRelease.status).toBe(403);
 
     const commitmentAfterRefusal = await request(app)
@@ -619,12 +676,35 @@ describe('Work order issuance (M6)', () => {
       .set(authHeader(accessToken));
     expect(commitmentAfterRefusal.body.outstandingAmount).toBe('8000.00');
 
-    const withoutRelease = await request(app)
+    // §20.7 — a reason alone is no longer enough while a commitment is
+    // outstanding: the obligations must be assessed.
+    const reasonOnly = await request(app)
       .post(`/api/v1/work-orders/${workOrderId}/cancel`)
       .set(authHeader(managerToken))
       .send({ reason: 'No longer needed' });
+    expect(reasonOnly.status).toBe(422);
+
+    // Full retention (release 0) needs no financial authority.
+    const withoutRelease = await request(app)
+      .post(`/api/v1/work-orders/${workOrderId}/cancel`)
+      .set(authHeader(managerToken))
+      .send({
+        reason: 'No longer needed',
+        obligationAssessment: {
+          workPerformedAmount: '0',
+          cancellationChargesAmount: '0',
+          materialsAmount: '0',
+          otherObligationsAmount: '8000.00',
+          otherObligationsDescription: 'Contract terms still being confirmed with the contractor',
+        },
+      });
     expect(withoutRelease.status).toBe(200);
     expect(withoutRelease.body.status).toBe('CANCELLED');
+    const commitmentAfterRetention = await request(app)
+      .get(`/api/v1/purchase-commitments/by-work-order/${workOrderId}`)
+      .set(authHeader(accessToken));
+    expect(commitmentAfterRetention.body.status).toBe('OPEN');
+    expect(commitmentAfterRetention.body.outstandingAmount).toBe('8000.00');
   });
 
   it('records the contractor acknowledgement once, never before issuance, and lists/downloads issued document versions', async () => {
@@ -639,7 +719,7 @@ describe('Work order issuance (M6)', () => {
       .send({ method: 'Phone call' });
     expect(tooEarly.status).toBe(409);
 
-    await request(app).post(`/api/v1/work-orders/${workOrderId}/issuance`).set(authHeader(accessToken)).send({});
+    await request(app).post(`/api/v1/work-orders/${workOrderId}/issuance`).set(authHeader(accessToken)).send(CONFIRMED);
 
     const future = await request(app)
       .post(`/api/v1/work-orders/${workOrderId}/issuance/acknowledgement`)
@@ -671,11 +751,15 @@ describe('Work order issuance (M6)', () => {
       .get(`/api/v1/work-orders/${workOrderId}/issuance/documents`)
       .set(authHeader(accessToken));
     expect(docs.status).toBe(200);
-    expect(docs.body).toHaveLength(1);
-    expect(docs.body[0].version).toBe(1);
+    // M6 final remediation (§20.4) — the list now carries the version state.
+    expect(docs.body.documents).toHaveLength(1);
+    expect(docs.body.documents[0].version).toBe(1);
+    expect(docs.body.documents[0].status).toBe('GENERATED');
+    expect(docs.body.currentVersion).toBe(1);
+    expect(docs.body.pendingVersion).toBeNull();
 
     const download = await request(app)
-      .get(`/api/v1/work-orders/${workOrderId}/issuance/documents/${docs.body[0].id}/download`)
+      .get(`/api/v1/work-orders/${workOrderId}/issuance/documents/${docs.body.documents[0].id}/download`)
       .set(authHeader(accessToken));
     expect(download.status).toBe(200);
     expect(download.body.url).toContain('https://s3.example.com/');
@@ -688,7 +772,7 @@ describe('Work order issuance (M6)', () => {
     const { workOrderId } = await buildReadyWorkOrderWithQuote(accessToken, property.id, administrationFundId, lineId, 8000);
 
     suppressedMock.mockReturnValue(true);
-    const issued = await request(app).post(`/api/v1/work-orders/${workOrderId}/issuance`).set(authHeader(accessToken)).send({});
+    const issued = await request(app).post(`/api/v1/work-orders/${workOrderId}/issuance`).set(authHeader(accessToken)).send(CONFIRMED);
     expect(issued.status).toBe(200);
     expect(sendMock).not.toHaveBeenCalled();
 
@@ -703,7 +787,7 @@ describe('Work order issuance (M6)', () => {
     sendMock.mockRejectedValueOnce(new Error('Mailbox unavailable'));
     const resend = await request(app).post(`/api/v1/work-orders/${workOrderId}/issuance/resend`).set(authHeader(accessToken));
     expect(resend.status).toBe(200);
-    expect(resend.body).toEqual({ status: 'FAILED', failureReason: 'Mailbox unavailable' });
+    expect(resend.body).toMatchObject({ status: 'FAILED', failureReason: 'Mailbox unavailable', documentVersion: 1 });
   });
 
   it('freezes the governing quote once issued — no workflow change or withdrawal, and the document never shows the internal quote id', async () => {
@@ -717,7 +801,7 @@ describe('Work order issuance (M6)', () => {
     expect(preview.body.document.governingQuoteDescription).not.toContain(quoteId);
     expect(preview.body.document.governingQuoteDescription).toMatch(/^Contractor quotation received .+ \(original\)$/);
 
-    const issued = await request(app).post(`/api/v1/work-orders/${workOrderId}/issuance`).set(authHeader(accessToken)).send({});
+    const issued = await request(app).post(`/api/v1/work-orders/${workOrderId}/issuance`).set(authHeader(accessToken)).send(CONFIRMED);
     expect(issued.status).toBe(200);
 
     const modeChange = await request(app)

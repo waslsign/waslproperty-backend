@@ -116,6 +116,65 @@ registry.registerPath({
   },
 });
 
+const workOrderSiteDefaultsSchema = registry.register(
+  'WorkOrderSiteDefaults',
+  z.object({
+    propertyId: z.string(),
+    defaultSiteContactName: z.string().nullable(),
+    defaultSiteAccessInstructions: z.string().nullable(),
+  }),
+);
+
+const updateWorkOrderSiteDefaultsSchema = registry.register(
+  'UpdateWorkOrderSiteDefaultsRequest',
+  z.object({
+    defaultSiteContactName: z.string().max(200).nullable(),
+    defaultSiteAccessInstructions: z.string().max(2000).nullable(),
+  }),
+);
+
+registry.registerPath({
+  method: 'get',
+  path: '/properties/{propertyId}/work-order-site-defaults',
+  operationId: 'getWorkOrderSiteDefaults',
+  tags: [TAG],
+  summary: 'Reads the property’s work-order site contact/access defaults (issuance prefill fallback).',
+  description:
+    'M6 final remediation. Requires `work_orders.issue` on this property. Not part of the general ' +
+    'property responses (lot owners and committee members hold `property.view`).',
+  security: SECURITY_CUSTOMER,
+  request: { params: propertyIdPathParam },
+  responses: {
+    200: jsonContent(workOrderSiteDefaultsSchema, 'Defaults.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+  },
+});
+
+registry.registerPath({
+  method: 'put',
+  path: '/properties/{propertyId}/work-order-site-defaults',
+  operationId: 'updateWorkOrderSiteDefaults',
+  tags: [TAG],
+  summary: 'Replaces the property’s work-order site contact/access defaults.',
+  description:
+    'M6 final remediation. Requires `work_orders.issue`. Full replacement — null or an empty string ' +
+    'clears a value. Never enter alarm codes, key-safe codes or passwords.',
+  security: SECURITY_CUSTOMER,
+  request: {
+    params: propertyIdPathParam,
+    body: { content: { 'application/json': { schema: updateWorkOrderSiteDefaultsSchema } } },
+  },
+  responses: {
+    200: jsonContent(workOrderSiteDefaultsSchema, 'Updated.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    422: commonErrors[422],
+  },
+});
+
 registry.registerPath({
   method: 'get',
   path: '/properties/{id}/insights',

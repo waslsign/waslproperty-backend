@@ -1,6 +1,7 @@
-import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { env } from '../config/env.js';
+import { logger } from './logger.js';
 
 let client: S3Client | undefined;
 
@@ -62,13 +63,52 @@ export async function getObjectBytes(key: string): Promise<Buffer> {
  * the backend ever seeing the bytes), there is no frontend-held file
  * here: the backend is the one producing the document, so there is
  * nothing for a presigned URL to buy. Use getObjectBytes/presignGet to
- * read it back. */
-export async function putObjectBytes(key: string, bytes: Buffer, contentType: string): Promise<void> {
+ * read it back.
+ *
+ * M6 final remediation (design doc §20.3) — `ifNoneMatch: true` sends
+ * S3's conditional create (`If-None-Match: *`): the PUT fails with 412
+ * PreconditionFailed if any object already exists at `key`, so a write can
+ * never overwrite an existing object even if two writers ever computed the
+ * same key. Callers using it also generate unique keys; this is the second,
+ * storage-level guarantee. */
+export async function putObjectBytes(
+  key: string,
+  bytes: Buffer,
+  contentType: string,
+  options: { ifNoneMatch?: boolean } = {},
+): Promise<void> {
+  assertRealStorageAllowed('putObjectBytes');
   const command = new PutObjectCommand({
     Bucket: env.S3_BUCKET_NAME,
     Key: key,
     Body: bytes,
     ContentType: contentType,
+    ...(options.ifNoneMatch ? { IfNoneMatch: '*' } : {}),
   });
   await getClient().send(command);
+}
+
+/** M6 final remediation (design doc §20.3) — best-effort removal of an
+ * object this process itself just uploaded, when the database write that
+ * would have referenced it failed. Never throws: a failed delete is logged
+ * (with the key, so it can be removed by hand — see the design doc's dev
+ * sweep procedure) and the caller's own error is what propagates. */
+export async function deleteObjectBestEffort(key: string): Promise<boolean> {
+  try {
+    assertRealStorageAllowed('deleteObjectBestEffort');
+    await getClient().send(new DeleteObjectCommand({ Bucket: env.S3_BUCKET_NAME, Key: key }));
+    return true;
+  } catch (err) {
+    logger.error({ err, key }, 'Failed to delete an unreferenced uploaded object — remove it manually');
+    return false;
+  }
+}
+
+/** Automated tests must never reach real S3 (every test that exercises an
+ * upload mocks this module). A test that forgets to is refused here rather
+ * than silently writing to the bucket. */
+function assertRealStorageAllowed(operation: string): void {
+  if (env.NODE_ENV === 'test') {
+    throw new Error(`${operation}: real S3 access is refused under NODE_ENV=test — mock src/lib/s3.js`);
+  }
 }

@@ -5,6 +5,7 @@ import {
   cancelWorkOrderSchema,
   createWorkOrderSchema,
   issueWorkOrderSchema,
+  revokeDocumentAccessSchema,
   updateCostSchema,
   updateStatusSchema as updateWorkOrderStatusSchema,
   workOrderQuerySchema,
@@ -20,9 +21,13 @@ import { commonErrors, jsonContent, paginatedSchema } from '../components/common
 import {
   commercialSummarySchema,
   contractorEligibilitySchema,
+  workOrderCancellationAssessmentSchema,
   workOrderIssuanceDeliveryAttemptSchema,
   workOrderIssuanceDeliveryResultSchema,
-  workOrderIssuanceDocumentSchema,
+  publicWorkOrderDocumentDownloadSchema,
+  publicWorkOrderDocumentSchema,
+  workOrderDocumentAccessTokenSchema,
+  workOrderIssuanceDocumentListSchema,
   workOrderIssuancePreviewSchema,
   workOrderSchema,
   workOrderVariationSchema,
@@ -217,7 +222,10 @@ registry.registerPath({
   summary: 'Previews the formal issuance document and eligibility/budget checks without issuing.',
   description:
     'Requires `work_orders.issue`. Runs the same checklist issuance itself re-validates, read-only — ' +
-    'commits nothing (no commitment, no document, no status change).',
+    'commits nothing (no commitment, no document, no status change). M6 final remediation: returns ' +
+    '`siteDetails` (suggested site contact/access with a per-field source) and `financialAllocation` ' +
+    '(applicability + every missing allocation item, reported here with 200 so the UI can show it as a ' +
+    'checklist; issuance itself refuses an incomplete allocation with 422).',
   security: SECURITY_CUSTOMER,
   request: { params: workOrderIdParam },
   responses: {
@@ -238,7 +246,15 @@ registry.registerPath({
     'purchase commitment (or reconciles a pre-existing one) and delivers it to the contractor.',
   description:
     'Requires `work_orders.issue`, distinct from `work_orders.manage`. Atomic — re-validates every ' +
-    'mandatory authorisation fresh rather than trusting status === READY alone.',
+    'mandatory authorisation fresh rather than trusting status === READY alone. M6 final remediation: ' +
+    '`siteDetailsConfirmed: true` is required (422 otherwise) and the site fields are printed exactly as ' +
+    'submitted. For a financially managed property (FinancialConfiguration ACTIVE) with a positive ' +
+    'authorised total, an incomplete allocation is a 422 whose `error.details.missing` lists every missing ' +
+    'item ({ code: FUND | EXPENSE_ACCOUNT | BUDGET_LINE | CURRENCY | ACCOUNTING_PERIOD, message }); the ' +
+    'commitment is always created (origin WORK_ORDER_ISSUANCE) or a legacy manual one reconciled ' +
+    '(LEGACY_RECONCILIATION event). Over budget under RESTRICT needs `overrideReason` AND ' +
+    '`financials.approve` (403 otherwise, nothing written); a scheme policy requiring committee approval ' +
+    'for over-budget spend without an APPROVED committee request is a 409 regardless of override.',
   security: SECURITY_CUSTOMER,
   request: {
     params: workOrderIdParam,
@@ -279,7 +295,9 @@ registry.registerPath({
   summary: 'Resends the current issuance document to the contractor.',
   description:
     'Requires `work_orders.issue`. Only ever creates another delivery attempt — never a new document, ' +
-    'work order, or commitment.',
+    'work order, or commitment. Sends the latest GENERATED version with a fresh contractor access link. ' +
+    '409 while a newer version is PENDING (it is delivered automatically once generated) or FAILED ' +
+    '(retry generation first), and for a cancelled work order.',
   security: SECURITY_CUSTOMER,
   request: { params: workOrderIdParam },
   responses: {
@@ -320,12 +338,14 @@ registry.registerPath({
   path: '/work-orders/{id}/issuance/documents',
   operationId: 'listWorkOrderIssuanceDocuments',
   tags: [TAG_WO],
-  summary: 'Lists every formal issuance document version for a work order, newest first.',
-  description: 'Requires `work_orders.view`. Versions are immutable snapshots.',
+  summary: 'Lists every formal issuance document version for a work order, newest first, with generation state.',
+  description:
+    'Requires `work_orders.view`. Versions are immutable snapshots. M6 final remediation: returns which ' +
+    'version is current (latest GENERATED) and whether a newer revised version is PENDING or FAILED.',
   security: SECURITY_CUSTOMER,
   request: { params: workOrderIdParam },
   responses: {
-    200: jsonContent(z.array(workOrderIssuanceDocumentSchema), 'Document versions.'),
+    200: jsonContent(workOrderIssuanceDocumentListSchema, 'Document versions and version state.'),
     401: commonErrors[401],
     403: commonErrors[403],
     404: commonErrors[404],
@@ -338,11 +358,51 @@ registry.registerPath({
   operationId: 'downloadWorkOrderIssuanceDocument',
   tags: [TAG_WO],
   summary: 'Returns a short-lived presigned download URL for one issuance document version.',
-  description: 'Requires `work_orders.view`. The URL expires after 5 minutes.',
+  description:
+    'Requires `work_orders.view`. The URL expires after 5 minutes. Any GENERATED version, including ' +
+    'historical ones; 409 for a PENDING/FAILED version (nothing stored yet).',
   security: SECURITY_CUSTOMER,
   request: { params: z.object({ id: z.string(), documentId: z.string() }) },
   responses: {
     200: jsonContent(z.object({ url: z.string().url() }), 'Download URL.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/work-orders/{id}/issuance/documents/{documentId}/retry-generation',
+  operationId: 'retryWorkOrderIssuanceDocumentGeneration',
+  tags: [TAG_WO],
+  summary: 'Re-queues a FAILED revised document version for durable generation (and automatic delivery).',
+  description:
+    'Requires `work_orders.issue`. Only a FAILED version can be retried (409 otherwise); it becomes PENDING ' +
+    'and a new WORK_ORDER_DOCUMENT_GENERATION job is enqueued. Returns the document list.',
+  security: SECURITY_CUSTOMER,
+  request: { params: z.object({ id: z.string(), documentId: z.string() }) },
+  responses: {
+    200: jsonContent(workOrderIssuanceDocumentListSchema, 'Document versions after the retry was queued.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/work-orders/{id}/issuance/access-tokens',
+  operationId: 'listWorkOrderDocumentAccessTokens',
+  tags: [TAG_WO],
+  summary: 'Lists the contractor document access links minted for this work order (state only, never the token).',
+  description: 'Requires `work_orders.issue`. One link per delivery attempt, scoped to that attempt’s exact document version.',
+  security: SECURITY_CUSTOMER,
+  request: { params: workOrderIdParam },
+  responses: {
+    200: jsonContent(z.array(workOrderDocumentAccessTokenSchema), 'Access links.'),
     401: commonErrors[401],
     403: commonErrors[403],
     404: commonErrors[404],
@@ -351,13 +411,86 @@ registry.registerPath({
 
 registry.registerPath({
   method: 'post',
+  path: '/work-orders/{id}/issuance/access-tokens/revoke',
+  operationId: 'revokeWorkOrderDocumentAccessTokens',
+  tags: [TAG_WO],
+  summary: 'Revokes one contractor document access link (tokenId), or every active link of the work order.',
+  description:
+    'Requires `work_orders.issue`. Links are also revoked automatically when the work order is cancelled or its ' +
+    'contractor changes. Staff keep authenticated access to every version.',
+  security: SECURITY_CUSTOMER,
+  request: {
+    params: workOrderIdParam,
+    body: { content: { 'application/json': { schema: revokeDocumentAccessSchema } } },
+  },
+  responses: {
+    200: jsonContent(z.object({ revokedCount: z.number().int() }), 'Revoked.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    422: commonErrors[422],
+  },
+});
+
+const workOrderDocumentTokenParam = registry.register(
+  'WorkOrderDocumentTokenParam',
+  z.object({ token: z.string() }),
+);
+
+registry.registerPath({
+  method: 'get',
+  path: '/work-order-documents/{token}',
+  operationId: 'getPublicWorkOrderDocument',
+  tags: [TAG_WO],
+  summary: 'Public, unauthenticated — the contractor document link’s non-confidential envelope.',
+  description:
+    'M6 final remediation (design doc §20.8). Called by the frontend page /external/work-order-documents/{token} ' +
+    'that the contractor email links to. Resolves purely from the token (sha256-hashed at rest); 404 when the ' +
+    'link is unknown, revoked, expired, the work order is cancelled or reassigned, or the document no longer ' +
+    'matches the token’s work order/organisation/contractor. No amounts or site details.',
+  request: { params: workOrderDocumentTokenParam },
+  responses: {
+    200: jsonContent(publicWorkOrderDocumentSchema, 'The document version this link is scoped to.'),
+    404: commonErrors[404],
+    429: commonErrors[429],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/work-order-documents/{token}/download',
+  operationId: 'downloadPublicWorkOrderDocument',
+  tags: [TAG_WO],
+  summary: 'Public, unauthenticated — authorises the link, audits the access, returns a 60-second download URL.',
+  description:
+    'M6 final remediation (design doc §20.8). Same checks as GET; on success records lastAccessedAt/accessCount ' +
+    'and a WORK_ORDER_DOCUMENT_ACCESSED activity, then returns a presigned URL valid for 60 seconds for exactly ' +
+    'this link’s document version. Rate-limited per IP and per link.',
+  request: { params: workOrderDocumentTokenParam },
+  responses: {
+    200: jsonContent(publicWorkOrderDocumentDownloadSchema, 'Short-lived download URL.'),
+    404: commonErrors[404],
+    429: commonErrors[429],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
   path: '/work-orders/{id}/cancel',
   operationId: 'cancelWorkOrder',
   tags: [TAG_WO],
-  summary: 'Cancels a work order, optionally releasing part of its outstanding commitment.',
+  summary: 'Cancels a work order, with an explicit obligation assessment when a commitment is outstanding.',
   description:
-    'Requires `work_orders.manage`. A reason is mandatory. `releaseCommitmentAmount` is never ' +
-    'auto-computed — capped by the commitment’s own existing outstanding-balance guard.',
+    'Requires `work_orders.manage`, plus `work_orders.issue` once the work order is issued or has a ' +
+    'purchase commitment. A reason is mandatory. When the work order has an OPEN commitment with an ' +
+    'outstanding amount > 0, `obligationAssessment` is required (422 otherwise; also 422 when sent with ' +
+    'nothing outstanding). Retained = workPerformed + cancellationCharges + materials + otherObligations ' +
+    '(must be ≤ outstanding; otherObligationsDescription required when otherObligationsAmount > 0); the ' +
+    'release (outstanding − retained) is computed by the server. A release > 0 requires ' +
+    '`financials.manage` AND `financials.approve` (403 otherwise — cancel with full retention instead). ' +
+    '`expectedReleaseAmount`, if sent, must equal the server figure (409 otherwise). The retained amount ' +
+    'stays outstanding on the OPEN commitment for M7 invoice matching. Unknown fields (including the ' +
+    'removed `releaseCommitmentAmount`) are rejected.',
   security: SECURITY_CUSTOMER,
   request: {
     params: workOrderIdParam,
@@ -370,6 +503,25 @@ registry.registerPath({
     404: commonErrors[404],
     409: commonErrors[409],
     422: commonErrors[422],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/work-orders/{id}/cancellation-assessment',
+  operationId: 'getWorkOrderCancellationAssessment',
+  tags: [TAG_WO],
+  summary: 'Returns the cancellation obligation assessment recorded for a work order, or null.',
+  description:
+    'Requires `financials.view` (internal financial figures — never embedded in the work-order payload). ' +
+    'Insert-only; null when the work order was cancelled without an outstanding commitment, or is not cancelled.',
+  security: SECURITY_CUSTOMER,
+  request: { params: workOrderIdParam },
+  responses: {
+    200: jsonContent(workOrderCancellationAssessmentSchema.nullable(), 'Assessment, or null.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
   },
 });
 

@@ -3,12 +3,26 @@ import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../../src/app.js';
 import { resetDb, testPrisma } from '../helpers/db.js';
 import { authHeader, createPlainUser, registerTestUser, residentAccessToken } from '../helpers/auth.js';
+import { PurchaseCommitmentService } from '../../src/modules/financials/purchase-commitment.service.js';
 
 /**
  * M2 (maintenance-financial integration) — PurchaseCommitmentService, via
  * its own /api/v1/purchase-commitments routes. Setup mirrors
  * budget-availability.test.ts exactly (same scheme shape) plus a Work
  * Order to commit against.
+ *
+ * M6 final remediation (design doc §20.2) — manual commitment governance.
+ * The manual /purchase-commitments write endpoints now refuse (409) any
+ * maintenance-linked work order (create) and any lifecycle-managed
+ * commitment (adjust/consume/release/cancel). Every work order the API can
+ * create today is maintenance-linked (POST /work-orders requires
+ * maintenanceRequestId; RFQ award copies it), so the generic M2 mechanics
+ * tests below now run against a NON-maintenance work order
+ * (createGenericWorkOrder — WorkOrder.maintenanceRequestId is nullable in
+ * the schema, e.g. legacy/imported rows), which is exactly the
+ * "legitimate unrelated functionality" the manual endpoints still serve.
+ * Their assertions are unchanged. The refusals themselves are covered by
+ * the new "manual commitment governance (M6 final remediation)" block.
  */
 
 const app = createApp();
@@ -200,6 +214,29 @@ async function createWorkOrder(accessToken: string, propertyId: string, override
   return woRes.body as { id: string; currencyCode: string };
 }
 
+/** A READY work order with NO maintenance request (M6 final remediation —
+ * see this file's doc comment). Inserted directly: no API path creates
+ * one today. */
+async function createGenericWorkOrder(propertyId: string) {
+  const property = await testPrisma.property.findUniqueOrThrow({ where: { id: propertyId } });
+  const owner = await testPrisma.organisationMembership.findFirstOrThrow({
+    where: { organisationId: property.organisationId, role: 'OWNER' },
+  });
+  return testPrisma.workOrder.create({
+    data: {
+      publicReference: `WO-GEN${Date.now()}${Math.random().toString(36).slice(2, 8)}`.toUpperCase(),
+      organisationId: property.organisationId,
+      propertyId,
+      title: 'General building works',
+      description: 'Not linked to a maintenance request',
+      priority: 'MEDIUM',
+      status: 'READY',
+      createdByUserId: owner.userId,
+      currencyCode: 'AUD',
+    },
+  });
+}
+
 async function createCommitment(accessToken: string, body: Record<string, unknown>) {
   return request(app).post('/api/v1/purchase-commitments').set(authHeader(accessToken)).send(body);
 }
@@ -249,7 +286,7 @@ describe('PurchaseCommitmentService (M2)', () => {
       const { accessToken } = await registerAuOrg();
       const scheme = await createActiveScheme(accessToken);
       const { lineId } = await createBudgetWithLine(accessToken, scheme.property.id, scheme.administrationFundId, scheme.expense.id, 1000);
-      const workOrder = await createWorkOrder(accessToken, scheme.property.id);
+      const workOrder = await createGenericWorkOrder(scheme.property.id);
 
       const before = await testPrisma.journalEntry.count({ where: { propertyId: scheme.property.id } });
       const res = await createCommitment(accessToken, { workOrderId: workOrder.id, financialBudgetLineId: lineId, amount: '400.00' });
@@ -270,7 +307,7 @@ describe('PurchaseCommitmentService (M2)', () => {
       const { accessToken } = await registerAuOrg();
       const scheme = await createActiveScheme(accessToken);
       const { lineId } = await createBudgetWithLine(accessToken, scheme.property.id, scheme.administrationFundId, scheme.expense.id, 1000);
-      const workOrder = await createWorkOrder(accessToken, scheme.property.id);
+      const workOrder = await createGenericWorkOrder(scheme.property.id);
 
       const res = await createCommitment(accessToken, { workOrderId: workOrder.id, financialBudgetLineId: lineId, amount: '0.00' });
       expect(res.status).toBe(422);
@@ -280,7 +317,7 @@ describe('PurchaseCommitmentService (M2)', () => {
       const { accessToken } = await registerAuOrg();
       const scheme = await createActiveScheme(accessToken);
       const { lineId } = await createBudgetWithLine(accessToken, scheme.property.id, scheme.administrationFundId, scheme.expense.id, 1000);
-      const workOrder = await createWorkOrder(accessToken, scheme.property.id);
+      const workOrder = await createGenericWorkOrder(scheme.property.id);
 
       const first = await createCommitment(accessToken, { workOrderId: workOrder.id, financialBudgetLineId: lineId, amount: '100.00' });
       expect(first.status).toBe(201);
@@ -294,7 +331,7 @@ describe('PurchaseCommitmentService (M2)', () => {
       const schemeA = await createActiveScheme(accessToken);
       const schemeB = await createActiveScheme(accessToken);
       const { lineId: lineBId } = await createBudgetWithLine(accessToken, schemeB.property.id, schemeB.administrationFundId, schemeB.expense.id, 1000);
-      const workOrderA = await createWorkOrder(accessToken, schemeA.property.id);
+      const workOrderA = await createGenericWorkOrder(schemeA.property.id);
 
       const res = await createCommitment(accessToken, { workOrderId: workOrderA.id, financialBudgetLineId: lineBId, amount: '100.00' });
       expect(res.status).toBe(404);
@@ -304,7 +341,7 @@ describe('PurchaseCommitmentService (M2)', () => {
       const { accessToken, organisationId } = await registerAuOrg();
       const scheme = await createActiveScheme(accessToken);
       const { lineId } = await createBudgetWithLine(accessToken, scheme.property.id, scheme.administrationFundId, scheme.expense.id, 500);
-      const workOrder = await createWorkOrder(accessToken, scheme.property.id);
+      const workOrder = await createGenericWorkOrder(scheme.property.id);
 
       const config = await testPrisma.financialConfiguration.findUniqueOrThrow({ where: { propertyId: scheme.property.id } });
       expect(config.budgetControlMode).toBe('RESTRICT');
@@ -335,7 +372,7 @@ describe('PurchaseCommitmentService (M2)', () => {
       const { accessToken } = await registerAuOrg();
       const scheme = await createActiveScheme(accessToken);
       const { lineId } = await createBudgetWithLine(accessToken, scheme.property.id, scheme.administrationFundId, scheme.expense.id, 500);
-      const workOrder = await createWorkOrder(accessToken, scheme.property.id);
+      const workOrder = await createGenericWorkOrder(scheme.property.id);
 
       await testPrisma.financialConfiguration.update({
         where: { propertyId: scheme.property.id },
@@ -350,7 +387,7 @@ describe('PurchaseCommitmentService (M2)', () => {
     it('treats a bare fund allocation with no approved budget the same as over-budget — requires an override under RESTRICT', async () => {
       const { accessToken } = await registerAuOrg();
       const scheme = await createActiveScheme(accessToken);
-      const workOrder = await createWorkOrder(accessToken, scheme.property.id);
+      const workOrder = await createGenericWorkOrder(scheme.property.id);
 
       const res = await createCommitment(accessToken, { workOrderId: workOrder.id, financialFundId: scheme.administrationFundId, amount: '100.00' });
       expect(res.status).toBe(409);
@@ -370,7 +407,7 @@ describe('PurchaseCommitmentService (M2)', () => {
       const { accessToken } = await registerAuOrg();
       const scheme = await createActiveScheme(accessToken);
       const { lineId } = await createBudgetWithLine(accessToken, scheme.property.id, scheme.administrationFundId, scheme.expense.id, 1000);
-      const workOrder = await createWorkOrder(accessToken, scheme.property.id);
+      const workOrder = await createGenericWorkOrder(scheme.property.id);
       const commitment = await createCommitment(accessToken, { workOrderId: workOrder.id, financialBudgetLineId: lineId, amount: '400.00' });
 
       const noReason = await adjustCommitment(accessToken, commitment.body.id, { deltaAmount: '100.00', reason: '' });
@@ -389,7 +426,7 @@ describe('PurchaseCommitmentService (M2)', () => {
       const { accessToken } = await registerAuOrg();
       const scheme = await createActiveScheme(accessToken);
       const { lineId } = await createBudgetWithLine(accessToken, scheme.property.id, scheme.administrationFundId, scheme.expense.id, 500);
-      const workOrder = await createWorkOrder(accessToken, scheme.property.id);
+      const workOrder = await createGenericWorkOrder(scheme.property.id);
       const commitment = await createCommitment(accessToken, { workOrderId: workOrder.id, financialBudgetLineId: lineId, amount: '400.00' });
 
       const rejected = await adjustCommitment(accessToken, commitment.body.id, { deltaAmount: '200.00', reason: 'Scope increased' });
@@ -410,7 +447,7 @@ describe('PurchaseCommitmentService (M2)', () => {
       const { accessToken } = await registerAuOrg();
       const scheme = await createActiveScheme(accessToken);
       const { lineId } = await createBudgetWithLine(accessToken, scheme.property.id, scheme.administrationFundId, scheme.expense.id, 1000);
-      const workOrder = await createWorkOrder(accessToken, scheme.property.id);
+      const workOrder = await createGenericWorkOrder(scheme.property.id);
       const commitment = await createCommitment(accessToken, { workOrderId: workOrder.id, financialBudgetLineId: lineId, amount: '400.00' });
 
       const tooMuch = await consumeCommitment(accessToken, commitment.body.id, { amount: '500.00' });
@@ -439,7 +476,7 @@ describe('PurchaseCommitmentService (M2)', () => {
       const { accessToken } = await registerAuOrg();
       const scheme = await createActiveScheme(accessToken);
       const { lineId } = await createBudgetWithLine(accessToken, scheme.property.id, scheme.administrationFundId, scheme.expense.id, 1000);
-      const workOrder = await createWorkOrder(accessToken, scheme.property.id);
+      const workOrder = await createGenericWorkOrder(scheme.property.id);
       const commitment = await createCommitment(accessToken, { workOrderId: workOrder.id, financialBudgetLineId: lineId, amount: '400.00' });
 
       const tooMuch = await releaseCommitment(accessToken, commitment.body.id, { amount: '500.00', reason: 'Quote came in lower' });
@@ -467,7 +504,7 @@ describe('PurchaseCommitmentService (M2)', () => {
       const { accessToken } = await registerAuOrg();
       const scheme = await createActiveScheme(accessToken);
       const { lineId } = await createBudgetWithLine(accessToken, scheme.property.id, scheme.administrationFundId, scheme.expense.id, 1000);
-      const workOrder = await createWorkOrder(accessToken, scheme.property.id);
+      const workOrder = await createGenericWorkOrder(scheme.property.id);
       const commitment = await createCommitment(accessToken, { workOrderId: workOrder.id, financialBudgetLineId: lineId, amount: '400.00' });
       await consumeCommitment(accessToken, commitment.body.id, { amount: '100.00' });
 
@@ -488,8 +525,8 @@ describe('PurchaseCommitmentService (M2)', () => {
       const { accessToken } = await registerAuOrg();
       const scheme = await createActiveScheme(accessToken);
       const { lineId } = await createBudgetWithLine(accessToken, scheme.property.id, scheme.administrationFundId, scheme.expense.id, 1000);
-      const workOrderA = await createWorkOrder(accessToken, scheme.property.id);
-      const workOrderB = await createWorkOrder(accessToken, scheme.property.id);
+      const workOrderA = await createGenericWorkOrder(scheme.property.id);
+      const workOrderB = await createGenericWorkOrder(scheme.property.id);
 
       const [resA, resB] = await Promise.all([
         createCommitment(accessToken, { workOrderId: workOrderA.id, financialBudgetLineId: lineId, amount: '700.00' }),
@@ -514,7 +551,7 @@ describe('PurchaseCommitmentService (M2)', () => {
       const { accessToken: ownerToken, organisationId } = await registerAuOrg();
       const scheme = await createActiveScheme(ownerToken);
       const { lineId } = await createBudgetWithLine(ownerToken, scheme.property.id, scheme.administrationFundId, scheme.expense.id, 1000);
-      const workOrder = await createWorkOrder(ownerToken, scheme.property.id);
+      const workOrder = await createGenericWorkOrder(scheme.property.id);
       const commitment = await createCommitment(ownerToken, { workOrderId: workOrder.id, financialBudgetLineId: lineId, amount: '400.00' });
 
       const facilityManagerToken = await createPropertyRoleToken(ownerToken, organisationId, scheme.property.id, 'FACILITY_MANAGER');
@@ -539,7 +576,7 @@ describe('PurchaseCommitmentService (M2)', () => {
       const { accessToken: ownerToken, organisationId } = await registerAuOrg();
       const scheme = await createActiveScheme(ownerToken);
       const { lineId } = await createBudgetWithLine(ownerToken, scheme.property.id, scheme.administrationFundId, scheme.expense.id, 1000);
-      const workOrder = await createWorkOrder(ownerToken, scheme.property.id);
+      const workOrder = await createGenericWorkOrder(scheme.property.id);
       const commitment = await createCommitment(ownerToken, { workOrderId: workOrder.id, financialBudgetLineId: lineId, amount: '400.00' });
 
       const committeeToken = await createPropertyRoleToken(ownerToken, organisationId, scheme.property.id, 'COMMITTEE_MEMBER');
@@ -557,6 +594,128 @@ describe('PurchaseCommitmentService (M2)', () => {
 
       const adjustAttempt = await adjustCommitment(committeeToken, commitment.body.id, { deltaAmount: '10.00', reason: 'x' });
       expect(adjustAttempt.status).toBe(403);
+    });
+  });
+  describe('manual commitment governance (M6 final remediation)', () => {
+    it('refuses manual creation on a maintenance-linked work order (409) — its commitment is created only at formal issuance', async () => {
+      const { accessToken } = await registerAuOrg();
+      const scheme = await createActiveScheme(accessToken);
+      const { lineId } = await createBudgetWithLine(accessToken, scheme.property.id, scheme.administrationFundId, scheme.expense.id, 1000);
+      const workOrder = await createWorkOrder(accessToken, scheme.property.id);
+
+      const res = await createCommitment(accessToken, { workOrderId: workOrder.id, financialBudgetLineId: lineId, amount: '400.00' });
+      expect(res.status).toBe(409);
+      expect(res.body.error.message).toMatch(/created automatically when the work order is formally issued/);
+      expect(await testPrisma.purchaseCommitment.count({ where: { workOrderId: workOrder.id } })).toBe(0);
+    });
+
+    it('refuses manual adjust/consume/release/cancel on a lifecycle-managed commitment (maintenance-linked, legacy MANUAL origin), naming the legitimate path, and changes nothing', async () => {
+      const { accessToken, organisationId, userId } = await registerAuOrg();
+      const scheme = await createActiveScheme(accessToken);
+      const { lineId } = await createBudgetWithLine(accessToken, scheme.property.id, scheme.administrationFundId, scheme.expense.id, 1000);
+      const workOrder = await createWorkOrder(accessToken, scheme.property.id);
+      // A legacy commitment as the pre-remediation M2 manual endpoint would
+      // have created it (origin MANUAL), on a maintenance-linked work order.
+      const { commitmentId } = await testPrisma.$transaction((tx) =>
+        new PurchaseCommitmentService(testPrisma).createCommitmentWithinTransaction(
+          tx,
+          organisationId,
+          { userId, organisationId, orgRole: 'OWNER' },
+          { workOrderId: workOrder.id, financialBudgetLineId: lineId, amount: '400.00' },
+        ),
+      );
+
+      const view = await getCommitment(accessToken, commitmentId);
+      expect(view.body.origin).toBe('MANUAL');
+      expect(view.body.lifecycleManaged).toBe(true);
+
+      const adjust = await adjustCommitment(accessToken, commitmentId, { deltaAmount: '50.00', reason: 'More scope' });
+      expect(adjust.status).toBe(409);
+      expect(adjust.body.error.message).toMatch(/authorised work order variation/);
+
+      const consume = await consumeCommitment(accessToken, commitmentId, { amount: '50.00' });
+      expect(consume.status).toBe(409);
+      expect(consume.body.error.message).toMatch(/supplier invoice matching \(M7\)/);
+
+      const release = await releaseCommitment(accessToken, commitmentId, { amount: '50.00', reason: 'Unused' });
+      expect(release.status).toBe(409);
+      expect(release.body.error.message).toMatch(/cancellation obligation assessment/);
+
+      const cancel = await cancelCommitment(accessToken, commitmentId, { reason: 'Abandoned' });
+      expect(cancel.status).toBe(409);
+      expect(cancel.body.error.message).toMatch(/cancellation obligation assessment/);
+
+      const after = await getCommitment(accessToken, commitmentId);
+      expect(after.body.status).toBe('OPEN');
+      expect(after.body.committedAmount).toBe('400.00');
+      expect(after.body.consumedAmount).toBe('0.00');
+      expect(after.body.releasedAmount).toBe('0.00');
+      expect((after.body.events as unknown[]).length).toBe(1);
+    });
+
+    it('treats origin = WORK_ORDER_ISSUANCE as lifecycle-managed even without a maintenance link', async () => {
+      const { accessToken, organisationId, userId } = await registerAuOrg();
+      const scheme = await createActiveScheme(accessToken);
+      const { lineId } = await createBudgetWithLine(accessToken, scheme.property.id, scheme.administrationFundId, scheme.expense.id, 1000);
+      const workOrder = await createGenericWorkOrder(scheme.property.id);
+      const { commitmentId } = await testPrisma.$transaction((tx) =>
+        new PurchaseCommitmentService(testPrisma).createCommitmentWithinTransaction(
+          tx,
+          organisationId,
+          { userId, organisationId, orgRole: 'OWNER' },
+          { workOrderId: workOrder.id, financialBudgetLineId: lineId, amount: '400.00' },
+          { origin: 'WORK_ORDER_ISSUANCE', source: { sourceType: 'WORK_ORDER_ISSUANCE', sourceId: workOrder.id } },
+        ),
+      );
+      const view = await getCommitment(accessToken, commitmentId);
+      expect(view.body.origin).toBe('WORK_ORDER_ISSUANCE');
+      expect(view.body.lifecycleManaged).toBe(true);
+      expect(view.body.events[0].sourceType).toBe('WORK_ORDER_ISSUANCE');
+
+      const release = await releaseCommitment(accessToken, commitmentId, { amount: '50.00', reason: 'Unused' });
+      expect(release.status).toBe(409);
+    });
+
+    it('keeps the manual endpoints for a non-maintenance work order (MANUAL origin, not lifecycle-managed)', async () => {
+      const { accessToken } = await registerAuOrg();
+      const scheme = await createActiveScheme(accessToken);
+      const { lineId } = await createBudgetWithLine(accessToken, scheme.property.id, scheme.administrationFundId, scheme.expense.id, 1000);
+      const workOrder = await createGenericWorkOrder(scheme.property.id);
+      const res = await createCommitment(accessToken, { workOrderId: workOrder.id, financialBudgetLineId: lineId, amount: '400.00' });
+      expect(res.status).toBe(201);
+      expect(res.body.origin).toBe('MANUAL');
+      expect(res.body.lifecycleManaged).toBe(false);
+      expect(res.body.events[0].sourceType).toBe('MANUAL');
+    });
+
+    it('lists legacy MANUAL commitments on maintenance-linked work orders read-only, excluding non-maintenance and issuance-origin ones', async () => {
+      const { accessToken, organisationId, userId } = await registerAuOrg();
+      const scheme = await createActiveScheme(accessToken);
+      const { lineId } = await createBudgetWithLine(accessToken, scheme.property.id, scheme.administrationFundId, scheme.expense.id, 5000);
+      const service = new PurchaseCommitmentService(testPrisma);
+      const auth = { userId, organisationId, orgRole: 'OWNER' as const };
+      const legacyWorkOrder = await createWorkOrder(accessToken, scheme.property.id);
+      const issuedWorkOrder = await createWorkOrder(accessToken, scheme.property.id);
+      const genericWorkOrder = await createGenericWorkOrder(scheme.property.id);
+      const legacy = await testPrisma.$transaction((tx) =>
+        service.createCommitmentWithinTransaction(tx, organisationId, auth, { workOrderId: legacyWorkOrder.id, financialBudgetLineId: lineId, amount: '100.00' }),
+      );
+      await testPrisma.$transaction((tx) =>
+        service.createCommitmentWithinTransaction(
+          tx,
+          organisationId,
+          auth,
+          { workOrderId: issuedWorkOrder.id, financialBudgetLineId: lineId, amount: '100.00' },
+          { origin: 'WORK_ORDER_ISSUANCE', source: { sourceType: 'WORK_ORDER_ISSUANCE', sourceId: issuedWorkOrder.id } },
+        ),
+      );
+      await createCommitment(accessToken, { workOrderId: genericWorkOrder.id, financialBudgetLineId: lineId, amount: '100.00' });
+
+      const eventsBefore = await testPrisma.purchaseCommitmentEvent.count();
+      const rows = await service.listLegacyManualCommitments(organisationId);
+      expect(rows.map((r) => r.id)).toEqual([legacy.commitmentId]);
+      expect(rows[0].reconciliationPath).toBe('RECONCILE_AT_ISSUANCE');
+      expect(await testPrisma.purchaseCommitmentEvent.count()).toBe(eventsBefore);
     });
   });
 });

@@ -164,3 +164,24 @@ export function generateCommitteeVerificationSessionToken(): string {
 export function hashCommitteeVerificationSessionToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
 }
+
+/**
+ * M6 final remediation (design doc §20.8) — a contractor's link to ONE
+ * formal work order issuance document version. Same hashed-at-rest shape as
+ * the RFQ and committee tokens above: high-entropy, only the sha256 hash is
+ * persisted (WorkOrderDocumentAccessToken.tokenHash), the raw value only
+ * ever leaves the server inside the delivery email.
+ */
+export const WORK_ORDER_DOCUMENT_TOKEN_TTL_DAYS = 30;
+
+export function generateWorkOrderDocumentAccessToken(): string {
+  return randomBytes(32).toString('hex');
+}
+
+export function hashWorkOrderDocumentAccessToken(token: string): string {
+  return createHash('sha256').update(token).digest('hex');
+}
+
+export function workOrderDocumentAccessTokenExpiresAt(from: Date = new Date()): Date {
+  return new Date(from.getTime() + WORK_ORDER_DOCUMENT_TOKEN_TTL_DAYS * 24 * 60 * 60 * 1000);
+}
