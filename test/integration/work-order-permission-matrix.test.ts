@@ -272,11 +272,14 @@ describe('M6 final remediation — nine-persona work order permission matrix (§
     await testPrisma.workOrderIssuanceDocument.delete({ where: { id: pendingVersion.id } }).catch(() => undefined);
   });
 
-  it('cancellation-assessment read: financials.view only (lot owners hold financials.view by default — M2)', async () => {
+  // M7 design §18.3 / contract §3 (B1): the cancellation assessment is an
+  // operational + financial read — it now requires work_orders.manage AND
+  // financials.view, so lot owners (financials.view only) are refused.
+  it('cancellation-assessment read: work_orders.manage + financials.view (M7 §18.3)', async () => {
     const wo = ctx.workOrderId;
     await expectMatrix(
       'cancellation-assessment',
-      { owner: 200, admin: 200, pm: 200, pmNoIssue: 200, fm: 403, committee: 403, lotOwner: 200, resident: 403, otherScheme: 403, otherOrg: 404 },
+      { owner: 200, admin: 200, pm: 200, pmNoIssue: 200, fm: 403, committee: 403, lotOwner: 403, resident: 403, otherScheme: 403, otherOrg: 404 },
       (t) => request(app).get(`/api/v1/work-orders/${wo}/cancellation-assessment`).set(authHeader(t)),
     );
   });

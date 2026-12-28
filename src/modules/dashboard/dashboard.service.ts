@@ -197,6 +197,7 @@ export class DashboardService {
       this.getAverageResolutionHours(organisationId, propertyIds, periodStart, periodEnd),
       getAttentionItems(this.prisma, organisationId, now, scopedPropertyIds),
       this.activityService.listForOrganisation(
+        auth,
         organisationId,
         { page: 1, pageSize: 10 },
         scopedPropertyIds,

@@ -38,6 +38,25 @@ export type BulkRecordMigratedSupplierInvoicesInput = z.infer<typeof bulkRecordM
 
 export const listSupplierInvoicesQuerySchema = z.object({
   supplierId: z.string().trim().min(1).optional(),
-  status: z.enum(['DRAFT', 'APPROVED', 'PART_PAID', 'PAID', 'VOID']).optional(),
+  status: z.enum(['DRAFT', 'APPROVED', 'PART_PAID', 'PAID', 'VOID', 'REVERSED']).optional(),
 });
 export type ListSupplierInvoicesQuery = z.infer<typeof listSupplierInvoicesQuerySchema>;
+
+/** M7 (design §11 "Generic route") — optional; required in effect only when
+ * the invoice is work-order-linked and its matching raises warnings. */
+export const approveSupplierInvoiceSchema = z
+  .object({
+    acknowledgedWarningCodes: z.array(z.string().trim().min(1).max(100)).max(50).default([]),
+    acknowledgementNote: z.string().trim().min(1).max(2000).optional(),
+  })
+  .strict();
+export type ApproveSupplierInvoiceInput = z.infer<typeof approveSupplierInvoiceSchema>;
+
+/** M7 (ADR-036 §4, design §14) — reversal ("Reverse / credit in full"). */
+export const reverseSupplierInvoiceSchema = z
+  .object({
+    reason: z.string().trim().min(1).max(1000),
+    effectiveDate: dateOnlySchema.optional(),
+  })
+  .strict();
+export type ReverseSupplierInvoiceInput = z.infer<typeof reverseSupplierInvoiceSchema>;

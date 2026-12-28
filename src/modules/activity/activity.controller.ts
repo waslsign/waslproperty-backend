@@ -20,6 +20,7 @@ export async function listActivityForProperty(req: Request, res: Response) {
   const auth = requireAuth(req);
   const query = activityQuerySchema.parse(req.query);
   const result = await activityService.listForProperty(
+    auth,
     auth.organisationId,
     req.params.propertyId as string,
     query,
@@ -31,6 +32,7 @@ export async function listActivityForSpace(req: Request, res: Response) {
   const auth = requireAuth(req);
   const query = activityQuerySchema.parse(req.query);
   const result = await activityService.listForSpace(
+    auth,
     auth.organisationId,
     req.params.id as string,
     query,

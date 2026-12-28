@@ -325,10 +325,12 @@ describe('dashboard', () => {
         .patch(`/api/v1/work-orders/${insideWoId}/status`)
         .set(authHeader(accessToken))
         .send({ status: 'IN_PROGRESS' });
-      await request(app)
-        .patch(`/api/v1/work-orders/${insideWoId}/status`)
+      // M7 (design §3.1): completion is a staff acceptance, not a status PATCH.
+      const accepted = await request(app)
+        .post(`/api/v1/work-orders/${insideWoId}/completion/accept`)
         .set(authHeader(accessToken))
-        .send({ status: 'COMPLETED' });
+        .send({});
+      expect(accepted.status).toBe(200);
 
       const outsideReqId = await createRequest(accessToken, propertyId, spaceId);
       const outsideWoId = await createWorkOrderFor(accessToken, outsideReqId);

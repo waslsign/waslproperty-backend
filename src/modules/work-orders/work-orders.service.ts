@@ -17,6 +17,7 @@ import { notifyOrgStaff } from '../notifications/notifications.js';
 import { normaliseIssuanceSnapshot, renderAndStoreIssuanceDocument } from './issuance-document-storage.js';
 import { emailService, isEmailSendSuppressed } from '../../lib/email.js';
 import { logger } from '../../lib/logger.js';
+import { isDevLinkCaptureEnabled } from '../../lib/devSafety.js';
 import { ContractorsService } from '../contractors/contractors.service.js';
 import { ContractorEligibilityService } from '../contractors/compliance/eligibility.service.js';
 import { AuthorizationService } from '../authorization/authorization.service.js';
@@ -26,8 +27,9 @@ import { canReleaseWorkOrder, deriveWorkflowResult } from '../quotes/workflow-re
 import { ApprovalPolicyService } from '../approval-policy/approval-policy.service.js';
 import { BudgetAvailabilityService } from '../financials/budget-availability.service.js';
 import { PurchaseCommitmentService, type OverBudgetHook } from '../financials/purchase-commitment.service.js';
-import { WorkOrderVariationsService } from './work-order-variations.service.js';
+import { basisAuthorisedTotal, WorkOrderVariationsService } from './work-order-variations.service.js';
 import { assessIssuanceFinancialAllocation, type IssuanceFinancialAllocation } from './issuance-financial-allocation.js';
+import { revokeWorkOrderSubmissionTokens } from './work-order-submission-links.service.js';
 import type {
   AcknowledgeWorkOrderInput,
   AssignContractorInput,
@@ -94,11 +96,18 @@ const workOrderInclude = {
  * authorisation/commitment path, never through this table/the plain
  * status endpoint — see updateStatus's ISSUED guard below.
  */
+/** M7 (design §13.4) — statuses from which the authorised amount is frozen. */
+const POST_ISSUANCE_STATUSES = new Set<WorkOrderStatus>(['ISSUED', 'SCHEDULED', 'IN_PROGRESS', 'COMPLETED']);
+
 const VALID_TRANSITIONS: Record<WorkOrderStatus, WorkOrderStatus[]> = {
   DRAFT: ['READY', 'CANCELLED'],
   READY: ['ISSUED', 'SCHEDULED', 'CANCELLED'],
-  ISSUED: ['SCHEDULED', 'CANCELLED'],
-  SCHEDULED: ['IN_PROGRESS', 'CANCELLED'],
+  // M7 (design §3.1) — ISSUED/SCHEDULED → COMPLETED exist because a
+  // contractor can finish without anyone pressing "In progress"; every
+  // → COMPLETED edge is reachable ONLY through completion acceptance
+  // (WorkOrderCompletionService.accept), never the generic PATCH /status.
+  ISSUED: ['SCHEDULED', 'COMPLETED', 'CANCELLED'],
+  SCHEDULED: ['IN_PROGRESS', 'COMPLETED', 'CANCELLED'],
   IN_PROGRESS: ['COMPLETED', 'CANCELLED'],
   COMPLETED: [],
   CANCELLED: [],
@@ -138,6 +147,23 @@ function stripFinancialAllocation<
   };
 }
 
+/**
+ * M7 (design §18.3) — operational notes (cancellation reason, the
+ * acknowledgement method) are internal; stripped for a caller without
+ * work_orders.manage on the property (committee members, lot owners and
+ * other work_orders.view-only holders). Same helper pattern as
+ * stripFinancialAllocation. The M7 completion notes (submission notes and
+ * reviewNotes, acceptance notes, requirement-exception reasons, evidence
+ * rejectionReason) are not part of the work order payload; they are
+ * stripped by the same rule in WorkOrderCompletionService.getCompletion
+ * (submissionView / attachmentView, includeOperationalNotes).
+ */
+export function stripOperationalNotes<T extends { cancellationReason: string | null; acknowledgedMethod: string | null }>(
+  workOrder: T,
+): T {
+  return { ...workOrder, cancellationReason: null, acknowledgedMethod: null };
+}
+
 /** Document content a caller may supply — everything in the issuance body
  * except the confirmation flag and the override reason (which feeds the
  * commitment, not the document). */
@@ -168,7 +194,62 @@ function allocationView(allocation: IssuanceFinancialAllocation) {
     complete: allocation.complete,
     missing: allocation.missing,
     budgetLineRequired: allocation.budgetLineRequired,
+    // M7 (ADR-035 §4, design §13.4)
+    gstRegistrationStatus: allocation.gstRegistrationStatus,
+    valuationBasis: allocation.valuationBasis,
+    warnings: allocation.warnings,
   };
+}
+
+/** M7 (design §23.2) — the frozen committee pack fields the over-budget
+ * relevance rule reads. */
+interface CommitteePackRelevanceInput {
+  quotesSnapshot: Prisma.JsonValue;
+  financialAllocationSnapshot: Prisma.JsonValue;
+  budgetAvailabilitySnapshot: Prisma.JsonValue;
+}
+
+/**
+ * M7 (design §23.2) — an APPROVED committee request counts as approval of
+ * the CURRENT over-budget position only when the committee approved these
+ * exact quote terms, on the same budget line, against a real budget
+ * availability, and knowingly accepted a shortfall at least as large as
+ * the current one. Returns the two shortfalls for the refusal details.
+ */
+export function assessCommitteeOverBudgetRelevance(
+  pack: CommitteePackRelevanceInput,
+  params: {
+    governingQuoteId: string;
+    governingQuoteAmount: Prisma.Decimal | null;
+    /** The governing quote's amount on the commitment's valuation basis. */
+    packQuoteBasis: Prisma.Decimal | null;
+    commitmentBudgetLineId: string | null;
+    authorisedBasisTotal: Prisma.Decimal;
+    availableNow: Prisma.Decimal;
+  },
+): { relevant: boolean; packShortfall: Prisma.Decimal | null; currentShortfall: Prisma.Decimal } {
+  const currentShortfall = params.authorisedBasisTotal.minus(params.availableNow);
+  const quotes = Array.isArray(pack.quotesSnapshot) ? (pack.quotesSnapshot as Array<Record<string, unknown>>) : [];
+  const snapshotQuote = quotes.find((q) => q && q.quoteId === params.governingQuoteId);
+  const snapshotAmount = typeof snapshotQuote?.amount === 'string' ? snapshotQuote.amount : null;
+  const sameTerms =
+    snapshotAmount != null &&
+    params.governingQuoteAmount != null &&
+    new Prisma.Decimal(snapshotAmount).equals(params.governingQuoteAmount);
+  const allocation = (pack.financialAllocationSnapshot ?? {}) as Record<string, unknown>;
+  const sameLine =
+    params.commitmentBudgetLineId != null && allocation.financialBudgetLineId === params.commitmentBudgetLineId;
+  const availability = (pack.budgetAvailabilitySnapshot ?? {}) as Record<string, unknown>;
+  const realAvailability =
+    !('noApprovedBudget' in availability) &&
+    !('noBudgetLineAllocated' in availability) &&
+    typeof availability.available === 'string';
+  if (!sameTerms || !sameLine || !realAvailability || params.packQuoteBasis == null) {
+    return { relevant: false, packShortfall: null, currentShortfall };
+  }
+  const rawPackShortfall = params.packQuoteBasis.minus(new Prisma.Decimal(availability.available as string));
+  const packShortfall = rawPackShortfall.greaterThan(0) ? rawPackShortfall : new Prisma.Decimal(0);
+  return { relevant: currentShortfall.lessThanOrEqualTo(packShortfall), packShortfall, currentShortfall };
 }
 
 function money(value: Prisma.Decimal): string {
@@ -637,6 +718,7 @@ export class WorkOrdersService {
     // since a portfolio manager's financials.view grant can differ
     // property to property.
     const financialsAccessible = await this.authz.getAccessiblePropertyIds(auth, 'financials.view');
+    const manageAccessible = await this.authz.getAccessiblePropertyIds(auth, 'work_orders.manage');
     const committed = new Set(
       (
         await this.prisma.purchaseCommitment.findMany({
@@ -645,12 +727,17 @@ export class WorkOrdersService {
         })
       ).map((c) => c.workOrderId),
     );
-    const visibleItems = items.map((item) => ({
-      ...(financialsAccessible === 'ALL' || financialsAccessible.includes(item.propertyId)
-        ? item
-        : stripFinancialAllocation(item)),
-      hasPurchaseCommitment: committed.has(item.id),
-    }));
+    const visibleItems = items.map((item) => {
+      const financial =
+        financialsAccessible === 'ALL' || financialsAccessible.includes(item.propertyId)
+          ? item
+          : stripFinancialAllocation(item);
+      const operational =
+        manageAccessible === 'ALL' || manageAccessible.includes(item.propertyId)
+          ? financial
+          : stripOperationalNotes(financial);
+      return { ...operational, hasPurchaseCommitment: committed.has(item.id) };
+    });
 
     return { items: visibleItems, page: query.page, pageSize: query.pageSize, total };
   }
@@ -666,9 +753,19 @@ export class WorkOrdersService {
 
   async getById(organisationId: string, auth: AuthContext, workOrderId: string) {
     const workOrder = await this.getOwned(organisationId, workOrderId);
+    return this.toCallerView(auth, workOrder);
+  }
+
+  /** M2 financial-allocation strip + M7 operational-notes strip (§18.3). */
+  private async toCallerView(
+    auth: AuthContext,
+    workOrder: Prisma.WorkOrderGetPayload<{ include: typeof workOrderInclude }>,
+  ) {
     const canViewFinancials = await this.authz.can(auth, 'financials.view', workOrder.propertyId);
+    const canManage = await this.authz.can(auth, 'work_orders.manage', workOrder.propertyId);
+    const financial = canViewFinancials ? workOrder : stripFinancialAllocation(workOrder);
     return {
-      ...(canViewFinancials ? workOrder : stripFinancialAllocation(workOrder)),
+      ...(canManage ? financial : stripOperationalNotes(financial)),
       hasPurchaseCommitment: await this.hasPurchaseCommitment(workOrder.id),
     };
   }
@@ -679,11 +776,7 @@ export class WorkOrdersService {
       include: workOrderInclude,
     });
     if (!workOrder) return workOrder;
-    const canViewFinancials = await this.authz.can(auth, 'financials.view', workOrder.propertyId);
-    return {
-      ...(canViewFinancials ? workOrder : stripFinancialAllocation(workOrder)),
-      hasPurchaseCommitment: await this.hasPurchaseCommitment(workOrder.id),
-    };
+    return this.toCallerView(auth, workOrder);
   }
 
   async updateStatus(
@@ -695,6 +788,18 @@ export class WorkOrdersService {
     input: UpdateWorkOrderStatusInput,
   ) {
     const workOrder = await this.getOwned(organisationId, workOrderId);
+
+    // M7 (design §3.1) — contractor-reported completion is not acceptance:
+    // COMPLETED is reached only through POST /work-orders/:id/completion/
+    // accept (manager verification, evidence requirements, audit), exactly
+    // as ISSUED and CANCELLED have their own dedicated actions.
+    if (input.status === 'COMPLETED') {
+      throw new ConflictError(
+        'Use the completion acceptance action to mark a work order as completed — it verifies the completion evidence first.',
+        undefined,
+        GovernanceErrorCode.COMPLETION_ACCEPTANCE_REQUIRED,
+      );
+    }
 
     const allowed = VALID_TRANSITIONS[workOrder.status];
     if (!allowed.includes(input.status)) {
@@ -742,6 +847,17 @@ export class WorkOrdersService {
     }
 
     return this.prisma.$transaction(async (tx) => {
+      // M7 (design §2.3 D7, §7.2) — the generic status change takes the
+      // work-order row lock and re-checks the transition against the
+      // locked row, so it serialises against issuance, cancellation,
+      // completion acceptance and closeout.
+      await tx.$queryRaw`SELECT id FROM "work_orders" WHERE id = ${workOrderId} FOR UPDATE`;
+      const locked = await tx.workOrder.findUniqueOrThrow({ where: { id: workOrderId }, select: { status: true } });
+      if (locked.status !== workOrder.status) {
+        throw new ConflictError(
+          `Cannot move this work order to ${formatStatusLabel(input.status)} — its status changed to ${formatStatusLabel(locked.status)} since this request started.`,
+        );
+      }
       const updated = await tx.workOrder.update({
         where: { id: workOrderId },
         data: {
@@ -832,6 +948,8 @@ export class WorkOrdersService {
       // documents issued to the previous one.
       if (workOrder.contractorId && workOrder.contractorId !== contractor.id) {
         await revokeWorkOrderDocumentAccessTokens(tx, workOrderId, 'CONTRACTOR_CHANGED', actorUserId);
+        // M7 (design §8.1) — and every submission link minted for them.
+        await revokeWorkOrderSubmissionTokens(tx, workOrderId, 'CONTRACTOR_CHANGED', actorUserId);
       }
 
       await recordActivity(tx, {
@@ -852,9 +970,48 @@ export class WorkOrdersService {
     });
   }
 
+  /**
+   * M7 (design §2.3 D4, §13.4) — estimatedCost is the authorised original
+   * amount once the work order is issued: it is frozen from ISSUED onward
+   * and on CANCELLED (AUTHORISED_AMOUNT_FROZEN — additional cost goes
+   * through a variation). actualCost is derived from approved invoices once
+   * the work order is financially tracked (a commitment or a linked
+   * invoice exists — ACTUAL_COST_DERIVED). Both checks run under the
+   * work-order row lock; a financially closed work order is frozen too.
+   */
   async updateCost(organisationId: string, workOrderId: string, input: UpdateCostInput) {
     await this.getOwned(organisationId, workOrderId);
     return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "work_orders" WHERE id = ${workOrderId} FOR UPDATE`;
+      const locked = await tx.workOrder.findUniqueOrThrow({ where: { id: workOrderId }, select: { status: true } });
+      const closeout = await tx.workOrderFinancialCloseout.findUnique({ where: { workOrderId }, select: { id: true } });
+      if (closeout) {
+        throw new ConflictError(
+          'This work order has been financially closed — its costs can no longer change.',
+          undefined,
+          GovernanceErrorCode.WORK_ORDER_FINANCIALLY_CLOSED,
+        );
+      }
+      if (input.estimatedCost !== undefined && (POST_ISSUANCE_STATUSES.has(locked.status) || locked.status === 'CANCELLED')) {
+        throw new ConflictError(
+          'The authorised amount is fixed once the work order is issued — record a variation to change it.',
+          undefined,
+          GovernanceErrorCode.AUTHORISED_AMOUNT_FROZEN,
+        );
+      }
+      if (input.actualCost !== undefined) {
+        const [commitments, linkedInvoices] = await Promise.all([
+          tx.purchaseCommitment.count({ where: { workOrderId } }),
+          tx.workOrderInvoiceMatch.count({ where: { workOrderId } }),
+        ]);
+        if (commitments > 0 || linkedInvoices > 0) {
+          throw new ConflictError(
+            'The actual cost of a financially tracked work order is derived from its approved supplier invoices and cannot be edited.',
+            undefined,
+            GovernanceErrorCode.ACTUAL_COST_DERIVED,
+          );
+        }
+      }
       await tx.workOrder.update({ where: { id: workOrderId }, data: input });
       await this.maybeCreateDirectWorkQuote(tx, organisationId, workOrderId);
       return tx.workOrder.findUniqueOrThrow({ where: { id: workOrderId }, include: workOrderInclude });
@@ -1194,7 +1351,16 @@ export class WorkOrdersService {
       authorisedTotal: new Prisma.Decimal(prepared.commercialSummary.authorisedTotal),
       issuanceDate,
       allocation: await this.readAllocation(this.prisma, workOrder.maintenanceRequestId),
+      authorisedTotalExclGst: prepared.commercialSummary.authorisedTotalExclGst,
     });
+    // M7 (ADR-035 §4) — the amount the commitment would be created for,
+    // on its valuation basis; null when not applicable or the GST
+    // breakout is missing (the checklist then lists GST_BREAKOUT).
+    const commitmentAmount =
+      allocation.applicable &&
+      !(allocation.valuationBasis === 'GST_EXCLUSIVE' && prepared.commercialSummary.authorisedTotalExclGst == null)
+        ? basisAuthorisedTotal(prepared.commercialSummary, allocation.valuationBasis).toFixed(2)
+        : null;
     const existingCommitment = await this.prisma.purchaseCommitment.findUnique({
       where: { workOrderId },
       select: { origin: true },
@@ -1209,7 +1375,7 @@ export class WorkOrdersService {
       commercialSummary: prepared.commercialSummary,
       eligibility: prepared.eligibility,
       siteDetails,
-      financialAllocation: { ...allocationView(allocation), commitmentAction },
+      financialAllocation: { ...allocationView(allocation), commitmentAction, commitmentAmount },
     };
   }
 
@@ -1279,6 +1445,7 @@ export class WorkOrdersService {
       authorisedTotal: new Prisma.Decimal(prepared.commercialSummary.authorisedTotal),
       issuanceDate,
       allocation: await this.readAllocation(this.prisma, workOrder.maintenanceRequestId),
+      authorisedTotalExclGst: prepared.commercialSummary.authorisedTotalExclGst,
     });
     if (preCheck.applicable && !preCheck.complete) {
       throw new ValidationError(
@@ -1337,6 +1504,7 @@ export class WorkOrdersService {
         authorisedTotal,
         issuanceDate,
         allocation: allocationFields,
+        authorisedTotalExclGst: prepared.commercialSummary.authorisedTotalExclGst,
       });
       if (allocation.applicable && !allocation.complete) {
         throw new ValidationError(
@@ -1347,6 +1515,15 @@ export class WorkOrdersService {
           GovernanceErrorCode.FINANCIAL_ALLOCATION_INCOMPLETE,
         );
       }
+      // M7 (ADR-035 §4) — the commitment is valued on the basis the scheme's
+      // GST registration on the issuance date implies: the authorised total
+      // from the commercial summary on that basis (gross for GST_INCLUSIVE,
+      // which is exactly the M6 behaviour). Approval-policy thresholds keep
+      // evaluating the gross amount.
+      const valuationBasis = allocation.valuationBasis;
+      const basisTotal = allocation.applicable
+        ? basisAuthorisedTotal(prepared.commercialSummary, valuationBasis)
+        : authorisedTotal;
 
       await tx.workOrder.update({
         where: { id: workOrderId },
@@ -1394,6 +1571,8 @@ export class WorkOrdersService {
           budgetImpact: { available, wouldGoNegative: true },
         });
         if (!requirement.overBudgetTriggeredCommittee) return;
+        // M7 (design §23.2) — the latest-decided APPROVED quote request for
+        // the governing quote, and it must relate to the CURRENT shortfall.
         const committeeApproved =
           governingQuote && workOrder.maintenanceRequestId
             ? await tx.committeeApprovalRequest.findFirst({
@@ -1402,14 +1581,43 @@ export class WorkOrdersService {
                   status: 'APPROVED',
                   submissionPack: { variationId: null, selectedQuoteId: governingQuote.id },
                 },
-                select: { id: true },
+                orderBy: [{ decidedAt: { sort: 'desc', nulls: 'last' } }, { createdAt: 'desc' }],
+                select: {
+                  id: true,
+                  submissionPack: {
+                    select: { quotesSnapshot: true, financialAllocationSnapshot: true, budgetAvailabilitySnapshot: true },
+                  },
+                },
               })
             : null;
-        if (!committeeApproved) {
+        if (!committeeApproved || !governingQuote) {
           throw new ConflictError(
             `Cannot issue this work order: it would exceed the available budget (${available} available), and this scheme’s approval policy requires committee approval for over-budget expenditure, which this quotation does not have. Revise or resubmit the quotation for committee approval before issuing.`,
             undefined,
             GovernanceErrorCode.OVER_BUDGET_REQUIRES_COMMITTEE,
+          );
+        }
+        const quoteRow = await tx.contractorQuote.findUniqueOrThrow({
+          where: { id: governingQuote.id },
+          select: { amount: true, amountExclGst: true },
+        });
+        const relevance = assessCommitteeOverBudgetRelevance(committeeApproved.submissionPack, {
+          governingQuoteId: governingQuote.id,
+          governingQuoteAmount: quoteRow.amount,
+          packQuoteBasis: valuationBasis === 'GST_EXCLUSIVE' ? quoteRow.amountExclGst : quoteRow.amount,
+          commitmentBudgetLineId: allocationFields?.financialBudgetLineId ?? null,
+          authorisedBasisTotal: basisTotal,
+          availableNow: new Prisma.Decimal(available),
+        });
+        if (!relevance.relevant) {
+          throw new ConflictError(
+            `Cannot issue this work order: the committee approved this quotation, but not the current over-budget position (${relevance.currentShortfall.toFixed(2)} over the available budget). Resubmit the quotation to the committee with the current budget position.`,
+            {
+              committeeRequestId: committeeApproved.id,
+              packShortfall: relevance.packShortfall?.toFixed(2) ?? null,
+              currentShortfall: relevance.currentShortfall.toFixed(2),
+            },
+            GovernanceErrorCode.OVER_BUDGET_COMMITTEE_APPROVAL_STALE,
           );
         }
       };
@@ -1434,8 +1642,9 @@ export class WorkOrdersService {
               workOrderId,
               financialBudgetLineId: allocationFields?.financialBudgetLineId ?? undefined,
               financialFundId: allocationFields?.financialFundId ?? undefined,
-              amount: authorisedTotal.toString(),
+              amount: basisTotal.toString(),
               overrideReason: input.overrideReason,
+              valuationBasis,
             },
             {
               origin: 'WORK_ORDER_ISSUANCE',
@@ -1451,11 +1660,17 @@ export class WorkOrdersService {
             );
           }
           const previousAmount = existingCommitment.committedAmount;
-          const deltaAmount = authorisedTotal.minus(previousAmount);
+          const deltaAmount = basisTotal.minus(previousAmount);
           const reconciliationReason =
             `Legacy reconciliation at formal issuance: pre-existing manual commitment (created before the M6 issuance governance) ` +
-            `reconciled from ${money(previousAmount)} to the authorised total ${money(authorisedTotal)}. ` +
+            `reconciled from ${money(previousAmount)} to the authorised total ${money(basisTotal)}` +
+            `${valuationBasis === 'GST_EXCLUSIVE' ? ' (valued excluding GST — the scheme is GST-registered)' : ''}. ` +
             `The commitment's origin remains MANUAL; this implies no historical authorisation of the original amount.`;
+          // M7 (ADR-035 §4) — the reconciled commitment takes the issuance
+          // basis (recorded in the reconciliation reason above).
+          if (existingCommitment.valuationBasis !== valuationBasis) {
+            await tx.purchaseCommitment.update({ where: { id: existingCommitment.id }, data: { valuationBasis } });
+          }
           const source = { sourceType: 'LEGACY_RECONCILIATION', sourceId: workOrderId };
           if (!deltaAmount.isZero()) {
             await this.purchaseCommitments.adjustCommitmentWithinTransaction(
@@ -1489,7 +1704,12 @@ export class WorkOrdersService {
         // order without its commitment: verified before commit, so any
         // path that failed to produce it rolls the whole issuance back.
         const committed = await tx.purchaseCommitment.findUnique({ where: { workOrderId } });
-        if (!committed || committed.status !== 'OPEN' || !committed.committedAmount.equals(authorisedTotal)) {
+        if (
+          !committed ||
+          committed.status !== 'OPEN' ||
+          !committed.committedAmount.equals(basisTotal) ||
+          committed.valuationBasis !== valuationBasis
+        ) {
           throw new ConflictError(
             'Cannot issue this work order: its purchase commitment could not be established for the authorised total.',
           );
@@ -1809,10 +2029,12 @@ export class WorkOrdersService {
       // means nothing leaves this process — recorded as SUPPRESSED, never
       // as SENT (design doc §7.2).
       status = 'SUPPRESSED';
-      if (env.NODE_ENV === 'development') {
+      if (isDevLinkCaptureEnabled()) {
         // Local capture of the suppressed email's only actionable content,
         // development only, so the external access page can be exercised
-        // without sending mail. Never in production or tests.
+        // without sending mail. Never in production or tests. M7 (design
+        // §23.1): also requires the explicit DEV_EXTERNAL_LINK_CAPTURE=true
+        // opt-in on a non-hosted deployment (fail-closed).
         logger.warn(
           { workOrderId: document.workOrderId, documentVersion: document.version, devCapturedAccessLink: accessLink },
           'Work order document email suppressed — dev-only capture of the contractor access link',
@@ -2144,7 +2366,26 @@ export class WorkOrdersService {
           input.obligationAssessment,
           input.reason,
         );
-        assessmentSummary = ` · obligations assessed: ${money(assessment.retainedAmount)} retained, ${money(assessment.releasedAmount)} released`;
+        // M7 (design §18.3) — no assessment amounts in the activity text;
+        // they stay on PURCHASE_COMMITMENT_RELEASED (financials.view).
+        assessmentSummary = assessment.retainedForInvoiceMatching
+          ? ' · obligations assessed (amount retained for invoice matching)'
+          : ' · obligations assessed (nothing retained)';
+        // M7 B3b (design §20) — "outstanding obligations" in-app notice to
+        // finance staff (OWNER/ADMIN) when an amount stays retained.
+        if (assessment.retainedForInvoiceMatching) {
+          await notifyOrgStaff(
+            tx,
+            organisationId,
+            {
+              title: `Outstanding obligations retained: ${workOrder.title}`,
+              body: `${money(assessment.retainedAmount)} ${commitment!.currencyCode} retained for invoice matching after cancellation.`,
+              entityType: 'WorkOrder',
+              entityId: workOrder.id,
+            },
+            { excludeUserId: actorUserId },
+          );
+        }
       }
 
       await tx.workOrder.update({
@@ -2160,6 +2401,9 @@ export class WorkOrdersService {
       // §20.8 — every contractor access link dies with the work order, in
       // the same commit as the cancellation.
       await revokeWorkOrderDocumentAccessTokens(tx, workOrderId, 'CANCELLED', actorUserId);
+      // M7 (design §8.1) — every contractor submission link too; staff may
+      // then issue an invoice-only link for retained obligations.
+      await revokeWorkOrderSubmissionTokens(tx, workOrderId, 'CANCELLED', actorUserId);
 
       await recordActivity(tx, {
         organisationId,

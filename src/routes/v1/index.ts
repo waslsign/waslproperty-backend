@@ -25,6 +25,8 @@ import { savedAudiencesRouter } from '../../modules/saved-audiences/saved-audien
 import { spacesRouter } from '../../modules/spaces/spaces.routes.js';
 import { workOrdersRouter } from '../../modules/work-orders/work-orders.routes.js';
 import { workOrderDocumentAccessRouter } from '../../modules/work-orders/work-order-document-access.routes.js';
+import { workOrderSubmissionAccessRouter } from '../../modules/work-orders/work-order-submission-access.routes.js';
+import { completionPoliciesRouter } from '../../modules/completion-policies/completion-policies.routes.js';
 
 export const apiV1Router = Router();
 
@@ -59,3 +61,8 @@ apiV1Router.use('/committee/approval-requests', committeePortalRouter);
 apiV1Router.use('/committee-approval', committeeExternalAccessRouter);
 // M6 final remediation (design doc §20.8) — public contractor document link.
 apiV1Router.use('/work-order-documents', workOrderDocumentAccessRouter);
+// M7 (maintenance-m7 design §8.2) — public contractor submission link
+// (purpose-scoped; separate from the read-only document link above).
+apiV1Router.use('/work-order-submissions', workOrderSubmissionAccessRouter);
+// M7 (design §6) — completion requirements configuration (OWNER/ADMIN).
+apiV1Router.use('/completion-policies', completionPoliciesRouter);

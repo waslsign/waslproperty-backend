@@ -30,6 +30,7 @@ import {
   updateMaintenanceRequest,
   updateMaintenanceRequestStatus,
 } from './maintenance.controller.js';
+import { submitMaintenanceCompletionFeedback } from './completion-feedback.controller.js';
 
 export const maintenanceRouter = Router();
 
@@ -44,6 +45,13 @@ maintenanceRouter.get(
   '/:id',
   resolveMaintenanceRequestReference('id'),
   asyncHandler(getMaintenanceRequest),
+);
+// M7 (design §18.5) — reporter completion feedback. No capability: the
+// service admits only the request's own reporter (404 for anyone else).
+maintenanceRouter.post(
+  '/:id/completion-feedback',
+  resolveMaintenanceRequestReference('id'),
+  asyncHandler(submitMaintenanceCompletionFeedback),
 );
 maintenanceRouter.patch(
   '/:id/status',

@@ -33,6 +33,48 @@ import {
   updateWorkOrderCost,
   updateWorkOrderStatus,
 } from './work-orders.controller.js';
+import {
+  acceptWorkOrderCompletion,
+  createWorkOrderSubmissionLink,
+  downloadWorkOrderAttachment,
+  getWorkOrderCompletion,
+  grantWorkOrderRequirementException,
+  listWorkOrderSubmissionLinks,
+  presignWorkOrderAttachment,
+  recordWorkOrderCompletionSubmission,
+  recordWorkOrderProgress,
+  registerWorkOrderAttachment,
+  rejectWorkOrderAttachment,
+  requestWorkOrderCompletionChanges,
+  revokeWorkOrderSubmissionLinks,
+} from './work-order-completion.controller.js';
+import {
+  approveWorkOrderInvoice,
+  correctWorkOrderCommitmentValuationBasis,
+  createWorkOrderInvoice,
+  getWorkOrderInvoiceMatch,
+  linkWorkOrderInvoice,
+  listWorkOrderInvoices,
+  recordWorkOrderObligationException,
+  rejectWorkOrderInvoice,
+  rejectWorkOrderInvoiceSubmission,
+  reverseWorkOrderInvoice,
+  unlinkWorkOrderInvoice,
+  updateWorkOrderInvoice,
+} from './work-order-invoices.controller.js';
+import {
+  getWorkOrderFinancialCloseout,
+  getWorkOrderFinancialStatus,
+  getWorkOrderHistory,
+  recordWorkOrderFinancialCloseout,
+} from './work-order-closeout.controller.js';
+import {
+  acceptWorkOrderInvoiceExtractedField,
+  applyWorkOrderInvoiceExtraction,
+  correctWorkOrderInvoiceExtractedField,
+  getWorkOrderInvoiceExtraction,
+  requestWorkOrderInvoiceExtraction,
+} from './invoice-extraction.controller.js';
 
 export const workOrdersRouter = Router();
 
@@ -179,10 +221,145 @@ workOrdersRouter.post(
   requireCapability('work_orders.manage', fromWorkOrderParam('id')),
   asyncHandler(cancelWorkOrder),
 );
-// Internal financial figures — financials.view, never just work_orders.view.
+// Internal financial figures and operational notes. M7 (design §18.3):
+// work_orders.manage + financials.view — internal staff only; a lot owner
+// (financials.view alone), committee member or facility manager gets 403.
+// Owner financial reporting (budgets, ledgers, reports) is unaffected.
 workOrdersRouter.get(
   '/:id/cancellation-assessment',
   resolveWorkOrderReference('id'),
+  requireCapability('work_orders.manage', fromWorkOrderParam('id')),
   requireCapability('financials.view', fromWorkOrderParam('id')),
   asyncHandler(getWorkOrderCancellationAssessment),
 );
+
+// --- M7 phase B2 (maintenance-m7-architecture-design.md §6, §8, §18, §19) ---
+// Operational completion authority is work_orders.manage; the requirement
+// exception needs the senior work_orders.issue. Invoice-document uploads /
+// downloads and the INVOICE link purpose add a financials.* check in the
+// service (SUPPLIER_INVOICE kind, INVOICE purpose).
+const wo = resolveWorkOrderReference('id');
+const woProperty = fromWorkOrderParam('id');
+workOrdersRouter.get('/:id/completion', wo, requireCapability('work_orders.view', woProperty), asyncHandler(getWorkOrderCompletion));
+workOrdersRouter.post('/:id/progress-updates', wo, requireCapability('work_orders.manage', woProperty), asyncHandler(recordWorkOrderProgress));
+workOrdersRouter.post('/:id/attachments/presign', wo, requireCapability('work_orders.manage', woProperty), asyncHandler(presignWorkOrderAttachment));
+workOrdersRouter.post('/:id/attachments', wo, requireCapability('work_orders.manage', woProperty), asyncHandler(registerWorkOrderAttachment));
+workOrdersRouter.get(
+  '/:id/attachments/:attachmentId/download',
+  wo,
+  requireCapability('work_orders.view', woProperty),
+  asyncHandler(downloadWorkOrderAttachment),
+);
+workOrdersRouter.post(
+  '/:id/attachments/:attachmentId/reject',
+  wo,
+  requireCapability('work_orders.manage', woProperty),
+  asyncHandler(rejectWorkOrderAttachment),
+);
+workOrdersRouter.post(
+  '/:id/completion/submissions',
+  wo,
+  requireCapability('work_orders.manage', woProperty),
+  asyncHandler(recordWorkOrderCompletionSubmission),
+);
+workOrdersRouter.post(
+  '/:id/completion/submissions/:submissionId/request-changes',
+  wo,
+  requireCapability('work_orders.manage', woProperty),
+  asyncHandler(requestWorkOrderCompletionChanges),
+);
+workOrdersRouter.post('/:id/completion/accept', wo, requireCapability('work_orders.manage', woProperty), asyncHandler(acceptWorkOrderCompletion));
+workOrdersRouter.post(
+  '/:id/completion/requirement-exceptions',
+  wo,
+  requireCapability('work_orders.issue', woProperty),
+  asyncHandler(grantWorkOrderRequirementException),
+);
+workOrdersRouter.post('/:id/submission-links', wo, requireCapability('work_orders.manage', woProperty), asyncHandler(createWorkOrderSubmissionLink));
+workOrdersRouter.get('/:id/submission-links', wo, requireCapability('work_orders.manage', woProperty), asyncHandler(listWorkOrderSubmissionLinks));
+workOrdersRouter.post(
+  '/:id/submission-links/revoke',
+  wo,
+  requireCapability('work_orders.manage', woProperty),
+  asyncHandler(revokeWorkOrderSubmissionLinks),
+);
+
+// --- M7 phase B3a (maintenance-m7-architecture-design.md §9–§11, §13.5, §14,
+// §15, §19) — work order invoices. Reads need work_orders.view +
+// financials.view; intake/edit/unlink/reject need financials.manage (plus
+// work_orders.view); approval and reversal need financials.approve; an
+// obligation exception needs financials.approve + work_orders.issue.
+const finView = [requireCapability('work_orders.view', woProperty), requireCapability('financials.view', woProperty)];
+const finManage = [requireCapability('work_orders.view', woProperty), requireCapability('financials.manage', woProperty)];
+workOrdersRouter.get('/:id/invoices', wo, ...finView, asyncHandler(listWorkOrderInvoices));
+workOrdersRouter.post('/:id/invoices', wo, ...finManage, asyncHandler(createWorkOrderInvoice));
+workOrdersRouter.post('/:id/invoices/link', wo, ...finManage, asyncHandler(linkWorkOrderInvoice));
+workOrdersRouter.patch('/:id/invoices/:invoiceId', wo, ...finManage, asyncHandler(updateWorkOrderInvoice));
+workOrdersRouter.post('/:id/invoices/:invoiceId/unlink', wo, ...finManage, asyncHandler(unlinkWorkOrderInvoice));
+workOrdersRouter.post('/:id/invoices/:invoiceId/reject', wo, ...finManage, asyncHandler(rejectWorkOrderInvoice));
+workOrdersRouter.get('/:id/invoices/:invoiceId/match', wo, ...finView, asyncHandler(getWorkOrderInvoiceMatch));
+workOrdersRouter.post(
+  '/:id/invoices/:invoiceId/approve',
+  wo,
+  requireCapability('financials.approve', woProperty),
+  asyncHandler(approveWorkOrderInvoice),
+);
+workOrdersRouter.post(
+  '/:id/invoices/:invoiceId/reverse',
+  wo,
+  requireCapability('financials.approve', woProperty),
+  asyncHandler(reverseWorkOrderInvoice),
+);
+workOrdersRouter.post(
+  '/:id/invoice-submissions/:submissionId/reject',
+  wo,
+  ...finManage,
+  asyncHandler(rejectWorkOrderInvoiceSubmission),
+);
+workOrdersRouter.post(
+  '/:id/obligation-exceptions',
+  wo,
+  requireCapability('financials.approve', woProperty),
+  requireCapability('work_orders.issue', woProperty),
+  asyncHandler(recordWorkOrderObligationException),
+);
+workOrdersRouter.post(
+  '/:id/commitment/valuation-basis-correction',
+  wo,
+  requireCapability('financials.approve', woProperty),
+  asyncHandler(correctWorkOrderCommitmentValuationBasis),
+);
+
+// --- M7 phase B3b (maintenance-m7-architecture-design.md §3.3, §16, §17,
+// §21). Financial status and closeout readiness are finance reads
+// (work_orders.view + financials.view). Recording a closeout needs
+// financials.manage AND financials.approve — checked in the service so the
+// refusal carries 403 CLOSEOUT_REQUIRES_FINANCIAL_APPROVAL; the route gate
+// (work_orders.view on the work order's property) keeps the uniform 404 for
+// another organisation. History is work_orders.view, entries filtered
+// per caller in the service. Invoice extraction: financials.manage (GET:
+// financials.view); the AI availability gate is in the controller.
+workOrdersRouter.get('/:id/financial-status', wo, ...finView, asyncHandler(getWorkOrderFinancialStatus));
+workOrdersRouter.get('/:id/financial-closeout', wo, ...finView, asyncHandler(getWorkOrderFinancialCloseout));
+workOrdersRouter.post(
+  '/:id/financial-closeout',
+  wo,
+  requireCapability('work_orders.view', woProperty),
+  asyncHandler(recordWorkOrderFinancialCloseout),
+);
+workOrdersRouter.get('/:id/history', wo, requireCapability('work_orders.view', woProperty), asyncHandler(getWorkOrderHistory));
+workOrdersRouter.post('/:id/invoice-documents/:attachmentId/extraction', wo, ...finManage, asyncHandler(requestWorkOrderInvoiceExtraction));
+workOrdersRouter.get('/:id/invoice-documents/:attachmentId/extraction', wo, ...finView, asyncHandler(getWorkOrderInvoiceExtraction));
+workOrdersRouter.patch(
+  '/:id/invoice-documents/:attachmentId/extraction/fields/:fieldId',
+  wo,
+  ...finManage,
+  asyncHandler(correctWorkOrderInvoiceExtractedField),
+);
+workOrdersRouter.post(
+  '/:id/invoice-documents/:attachmentId/extraction/fields/:fieldId/accept',
+  wo,
+  ...finManage,
+  asyncHandler(acceptWorkOrderInvoiceExtractedField),
+);
+workOrdersRouter.post('/:id/invoices/:invoiceId/apply-extraction', wo, ...finManage, asyncHandler(applyWorkOrderInvoiceExtraction));

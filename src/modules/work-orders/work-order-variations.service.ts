@@ -1,7 +1,7 @@
 import { Prisma } from '@prisma/client';
-import type { PrismaClient } from '@prisma/client';
+import type { PrismaClient, PurchaseCommitmentValuationBasis } from '@prisma/client';
 import { recordActivity } from '../activity/activity.js';
-import { ConflictError, ForbiddenError, NotFoundError } from '../../errors/AppError.js';
+import { ConflictError, ForbiddenError, GovernanceErrorCode, NotFoundError, ValidationError } from '../../errors/AppError.js';
 import { env } from '../../config/env.js';
 import { withPublicReference } from '../../lib/public-reference.js';
 import { logger } from '../../lib/logger.js';
@@ -15,6 +15,7 @@ import {
   type ApprovalRequirement,
 } from '../approval-policy/approval-policy.service.js';
 import { BudgetAvailabilityService } from '../financials/budget-availability.service.js';
+import { GstRegistrationService } from '../financials/gst-registration.service.js';
 import { PurchaseCommitmentService } from '../financials/purchase-commitment.service.js';
 import {
   canReleaseWorkOrder,
@@ -49,6 +50,62 @@ const workOrderContextInclude = {
 } as const;
 type WorkOrderWithContext = Prisma.WorkOrderGetPayload<{ include: typeof workOrderContextInclude }>;
 
+/** M7 (design §13.3) — the commercial summary, the single source of
+ * authority. Existing numeric fields are unchanged; the ex-GST fields are
+ * 2-dp strings, null whenever any component lacks a GST breakout. */
+export interface CommercialSummary {
+  currencyCode: string;
+  originalAmount: number;
+  approvedVariationsTotal: number;
+  pendingVariationsTotal: number;
+  authorisedTotal: number;
+  approvedVariationCount: number;
+  pendingVariationCount: number;
+  originalAmountExclGst: string | null;
+  approvedVariationsExclGst: string | null;
+  pendingVariationsExclGst: string | null;
+  authorisedTotalExclGst: string | null;
+}
+
+/**
+ * M7 (ADR-035 §4, design §13.3) — the authorised total on a commitment's
+ * valuation basis. GST_INCLUSIVE is the M6 gross total; GST_EXCLUSIVE needs
+ * every component's GST breakout and otherwise refuses with the allocation
+ * checklist item GST_BREAKOUT.
+ */
+export function basisAuthorisedTotal(
+  summary: Pick<CommercialSummary, 'authorisedTotal' | 'authorisedTotalExclGst'>,
+  basis: PurchaseCommitmentValuationBasis,
+): Prisma.Decimal {
+  if (basis === 'GST_INCLUSIVE') {
+    return new Prisma.Decimal(summary.authorisedTotal).toDecimalPlaces(2);
+  }
+  if (summary.authorisedTotalExclGst == null) {
+    throw new ValidationError(
+      'This scheme is GST-registered, so the commitment is valued excluding GST — the governing quotation and every approved variation need a GST breakout first.',
+      { missing: ['GST_BREAKOUT'] },
+      GovernanceErrorCode.FINANCIAL_ALLOCATION_INCOMPLETE,
+    );
+  }
+  return new Prisma.Decimal(summary.authorisedTotalExclGst);
+}
+
+/** M7 (ADR-035 §4) — the amount a variation moves a commitment of `basis` by. */
+export function variationBasisDelta(
+  variation: { amountDelta: Prisma.Decimal; amountDeltaExclGst: Prisma.Decimal | null; publicReference: string },
+  basis: PurchaseCommitmentValuationBasis,
+): Prisma.Decimal {
+  if (basis === 'GST_INCLUSIVE') return new Prisma.Decimal(variation.amountDelta);
+  if (variation.amountDeltaExclGst == null) {
+    throw new ValidationError(
+      `Variation ${variation.publicReference} has no GST breakout, but this work order's commitment is valued excluding GST.`,
+      undefined,
+      GovernanceErrorCode.VARIATION_GST_BREAKOUT_REQUIRED,
+    );
+  }
+  return new Prisma.Decimal(variation.amountDeltaExclGst);
+}
+
 const ATTACHMENT_EXTENSION: Record<string, string> = {
   'application/pdf': 'pdf',
   'image/jpeg': 'jpg',
@@ -82,8 +139,10 @@ export class WorkOrderVariationsService {
   private readonly approvalPolicy: ApprovalPolicyService;
   private readonly budgetAvailability: BudgetAvailabilityService;
   private readonly purchaseCommitments: PurchaseCommitmentService;
+  private readonly gstRegistration: GstRegistrationService;
 
   constructor(private readonly prisma: PrismaClient) {
+    this.gstRegistration = new GstRegistrationService(prisma);
     this.approvalPolicy = new ApprovalPolicyService(prisma);
     this.budgetAvailability = new BudgetAvailabilityService(prisma);
     this.purchaseCommitments = new PurchaseCommitmentService(prisma);
@@ -101,6 +160,13 @@ export class WorkOrderVariationsService {
       throw new NotFoundError('Work order not found');
     }
     return workOrder;
+  }
+
+  /** M7 (design §7.1/§7.2) — the work-order row lock, taken as the FIRST
+   * statement of every variation-authorising transaction (canonical order
+   * work_orders → … → purchase_commitments). */
+  private async lockWorkOrder(tx: Prisma.TransactionClient, workOrderId: string): Promise<void> {
+    await tx.$queryRaw`SELECT id FROM "work_orders" WHERE id = ${workOrderId} FOR UPDATE`;
   }
 
   private async getOwnedWorkOrderWithContext(
@@ -150,7 +216,7 @@ export class WorkOrderVariationsService {
     organisationId: string,
     workOrderId: string,
     client: PrismaClient | Prisma.TransactionClient = this.prisma,
-  ) {
+  ): Promise<CommercialSummary> {
     const workOrder = await this.getOwnedWorkOrder(organisationId, workOrderId, client);
     const variations = await client.workOrderVariation.findMany({
       where: { organisationId, workOrderId },
@@ -179,6 +245,34 @@ export class WorkOrderVariationsService {
         : new Prisma.Decimal(0);
     const authorisedTotalDecimal = originalAmountDecimal.plus(approvedTotalDecimal);
 
+    // M7 (design §13.3) — ex-GST view, used for a GST_EXCLUSIVE commitment.
+    // The original amount's breakout is the governing quote's
+    // amountExclGst — only while estimatedCost still equals that quote's
+    // gross amount (a pre-issuance PATCH /cost could have changed it;
+    // the breakout would then describe a different figure, so it is
+    // treated as missing — see the design doc's §13.3 Adjusted note).
+    // The governing quote is resolved exactly as WorkOrdersService does at
+    // issuance: the newest quote that is not REJECTED/EXPIRED.
+    let originalExclGst: Prisma.Decimal | null = null;
+    if (workOrder.estimatedCost != null) {
+      const quote = await client.contractorQuote.findFirst({
+        where: { workOrderId, status: { notIn: ['REJECTED', 'EXPIRED'] } },
+        orderBy: { createdAt: 'desc' },
+        select: { amount: true, amountExclGst: true },
+      });
+      if (quote?.amountExclGst != null && quote.amount != null && quote.amount.equals(workOrder.estimatedCost)) {
+        originalExclGst = new Prisma.Decimal(quote.amountExclGst);
+      }
+    }
+    const sumExclGst = (rows: typeof variations): Prisma.Decimal | null =>
+      rows.some((v) => v.amountDeltaExclGst == null)
+        ? null
+        : rows.reduce((sum, v) => sum.plus(v.amountDeltaExclGst!), new Prisma.Decimal(0));
+    const approvedExclGst = sumExclGst(approved);
+    const pendingExclGst = sumExclGst(pending);
+    const authorisedExclGst =
+      originalExclGst != null && approvedExclGst != null ? originalExclGst.plus(approvedExclGst) : null;
+
     return {
       currencyCode: workOrder.currencyCode,
       originalAmount: originalAmountDecimal.toNumber(),
@@ -187,6 +281,10 @@ export class WorkOrderVariationsService {
       authorisedTotal: authorisedTotalDecimal.toNumber(),
       approvedVariationCount: approved.length,
       pendingVariationCount: pending.length,
+      originalAmountExclGst: originalExclGst?.toFixed(2) ?? null,
+      approvedVariationsExclGst: approvedExclGst?.toFixed(2) ?? null,
+      pendingVariationsExclGst: pendingExclGst?.toFixed(2) ?? null,
+      authorisedTotalExclGst: authorisedExclGst?.toFixed(2) ?? null,
     };
   }
 
@@ -278,6 +376,36 @@ export class WorkOrderVariationsService {
     if (workOrder.status === 'CANCELLED') {
       throw new ConflictError('Cannot record a variation on a cancelled work order');
     }
+    // M7 (design §16) — a financially closed work order is frozen.
+    const closeout = await this.prisma.workOrderFinancialCloseout.findUnique({
+      where: { workOrderId },
+      select: { id: true },
+    });
+    if (closeout) {
+      throw new ConflictError(
+        'This work order has been financially closed — record new work as a new work order.',
+        undefined,
+        GovernanceErrorCode.WORK_ORDER_FINANCIALLY_CLOSED,
+      );
+    }
+    // M7 (ADR-035 §4, design §13.4) — the GST breakout is required when the
+    // commitment is valued GST-exclusive, or the scheme is GST-registered
+    // today (so a commitment created at issuance will be).
+    const hasBreakout = input.amountDeltaExclGst !== undefined && input.gstAmountDelta !== undefined;
+    if (!hasBreakout) {
+      const commitment = await this.prisma.purchaseCommitment.findUnique({
+        where: { workOrderId },
+        select: { valuationBasis: true },
+      });
+      const gstStatus = await this.gstRegistration.resolveGstStatus(this.prisma, workOrder.propertyId, new Date());
+      if (commitment?.valuationBasis === 'GST_EXCLUSIVE' || gstStatus === 'REGISTERED') {
+        throw new ValidationError(
+          'This scheme values work order commitments excluding GST — enter the variation’s ex-GST amount and GST separately.',
+          { fields: ['amountDeltaExclGst', 'gstAmountDelta'] },
+          GovernanceErrorCode.VARIATION_GST_BREAKOUT_REQUIRED,
+        );
+      }
+    }
 
     const { resolution } = await this.resolveVariationApprovalRequirement(
       organisationId,
@@ -294,6 +422,8 @@ export class WorkOrderVariationsService {
             workOrderId,
             description: input.description,
             amountDelta: input.amountDelta,
+            amountDeltaExclGst: input.amountDeltaExclGst ?? null,
+            gstAmountDelta: input.gstAmountDelta ?? null,
             currencyCode: workOrder.currencyCode,
             status: 'PENDING_APPROVAL',
             recordedByUserId: actorUserId,
@@ -480,6 +610,7 @@ export class WorkOrderVariationsService {
 
     if (workflowMode === 'NONE') {
       const authorised = await this.prisma.$transaction(async (tx) => {
+        await this.lockWorkOrder(tx, workOrder.id); // M7 §7.2 — WO lock first
         const updated = await tx.workOrderVariation.update({
           where: { id: variationId },
           data: {
@@ -531,6 +662,7 @@ export class WorkOrderVariationsService {
     if (canReleaseWorkOrder(result)) {
       // APPROVAL_ONLY — the approval gate was the only one required.
       const finalised = await this.prisma.$transaction(async (tx) => {
+        await this.lockWorkOrder(tx, workOrder.id); // M7 §7.2 — WO lock first
         const updated = await tx.workOrderVariation.update({
           where: { id: variationId },
           data: { status: 'APPROVED' },
@@ -613,6 +745,7 @@ export class WorkOrderVariationsService {
     const result = deriveWorkflowResult(workflowMode, 'APPROVED', approved.signatureStatus);
     if (canReleaseWorkOrder(result)) {
       const finalised = await this.prisma.$transaction(async (tx) => {
+        await this.lockWorkOrder(tx, workOrder.id); // M7 §7.2 — WO lock first
         const updated = await tx.workOrderVariation.update({
           where: { id: variationId },
           data: { status: 'APPROVED' },
@@ -854,16 +987,21 @@ export class WorkOrderVariationsService {
     // never taken from the caller's pre-transaction read — otherwise a
     // variation authorised while issuance was committing would see READY,
     // skip the commitment adjustment, and leave the issued commitment short.
-    await tx.$queryRaw`SELECT id FROM "work_orders" WHERE id = ${workOrder.id} FOR UPDATE`;
+    // M7 (§7.2): every authorising caller now takes this lock as the first
+    // statement of its transaction, so this re-lock is a no-op kept for
+    // safety.
+    await this.lockWorkOrder(tx, workOrder.id);
     const locked = await tx.workOrder.findUniqueOrThrow({ where: { id: workOrder.id }, select: { status: true } });
     if (['ISSUED', 'SCHEDULED', 'IN_PROGRESS', 'COMPLETED'].includes(locked.status)) {
       const commitment = await tx.purchaseCommitment.findUnique({ where: { workOrderId: workOrder.id } });
       if (commitment) {
+        // M7 (ADR-035 §4) — adjust by the delta on the commitment's own
+        // valuation basis (ex-GST for a GST_EXCLUSIVE commitment).
         await this.purchaseCommitments.applyAuthorisedAdjustmentWithinTransaction(
           tx,
           organisationId,
           commitment.id,
-          new Prisma.Decimal(variation.amountDelta),
+          variationBasisDelta(variation, commitment.valuationBasis),
           `Work order variation approved: ${variation.publicReference}`,
           actorUserId,
           variation.id,
@@ -1083,6 +1221,7 @@ export class WorkOrderVariationsService {
     const nowFailing = signatureStatus === 'DECLINED' || signatureStatus === 'EXPIRED';
 
     await this.prisma.$transaction(async (tx) => {
+      await this.lockWorkOrder(tx, workOrder.id); // M7 §7.2 — WO lock first
       const updated = await tx.workOrderVariation.update({
         where: { id: variation.id },
         data: {

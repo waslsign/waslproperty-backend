@@ -162,7 +162,8 @@ export class SupplierPaymentService {
 
   private async updateInvoiceStatus(tx: Prisma.TransactionClient, invoiceId: string): Promise<void> {
     const { invoice, outstanding } = await this.invoiceOutstanding(tx, invoiceId);
-    if (invoice.status === 'VOID') return;
+    // M7 — VOID and REVERSED are terminal; payments never change them.
+    if (invoice.status === 'VOID' || invoice.status === 'REVERSED') return;
     let next = invoice.status;
     if (outstanding.lessThanOrEqualTo(0)) next = 'PAID';
     else if (outstanding.lessThan(invoice.totalAmount)) next = 'PART_PAID';
@@ -170,6 +171,23 @@ export class SupplierPaymentService {
     if (next !== invoice.status) {
       await tx.supplierInvoice.update({ where: { id: invoiceId }, data: { status: next } });
     }
+  }
+
+  /** M7 (design §2.3 D2, §7) — canonical lock order for payment paths:
+   * supplier_invoices (ascending id) → supplier_payments →
+   * financial_configurations (taken by the posting engine). Every
+   * outstanding / unapplied figure is read AFTER these locks, so two
+   * concurrent partial payments can never over-pay one invoice. Ids that
+   * don't exist simply lock nothing (the later read raises 404). */
+  private async lockInvoices(tx: Prisma.TransactionClient, invoiceIds: string[]): Promise<void> {
+    const ids = [...new Set(invoiceIds)].sort();
+    for (const id of ids) {
+      await tx.$queryRaw`SELECT id FROM "supplier_invoices" WHERE id = ${id} FOR UPDATE`;
+    }
+  }
+
+  private async lockPayment(tx: Prisma.TransactionClient, paymentId: string): Promise<void> {
+    await tx.$queryRaw`SELECT id FROM "supplier_payments" WHERE id = ${paymentId} FOR UPDATE`;
   }
 
   /** The one place a supplier-payment allocation is actually posted — Dr
@@ -185,6 +203,10 @@ export class SupplierPaymentService {
     supplierInvoiceId: string,
     amount: number,
   ) {
+    // M7 D2 — lock-then-read (a re-lock of an invoice already locked by
+    // record()'s ascending pre-lock is a no-op).
+    await this.lockInvoices(tx, [supplierInvoiceId]);
+    await this.lockPayment(tx, paymentId);
     const payment = await tx.supplierPayment.findFirst({ where: { id: paymentId, organisationId, propertyId } });
     if (!payment) throw new NotFoundError('Supplier payment not found');
 
@@ -197,6 +219,10 @@ export class SupplierPaymentService {
     }
     if (invoice.status === 'DRAFT') {
       throw new ConflictError('This invoice has not been approved yet — approve it before paying it.');
+    }
+    // M7 (design §12, ADR-036 §4) — a reversed invoice is no longer a liability.
+    if (invoice.status === 'REVERSED') {
+      throw new ConflictError('This invoice has been reversed and cannot be paid.');
     }
     // Cross-fund allocation is deliberately not supported — mirrors
     // ReceiptsService's own cross-fund rejection exactly.
@@ -278,6 +304,8 @@ export class SupplierPaymentService {
     await this.getOwnedProperty(organisationId, propertyId);
 
     const paymentId = await this.prisma.$transaction(async (tx) => {
+      // M7 D2 — every allocated invoice locked first, in ascending id order.
+      await this.lockInvoices(tx, (input.allocations ?? []).map((a) => a.supplierInvoiceId));
       const configuration = await tx.financialConfiguration.findUnique({ where: { propertyId } });
       if (!configuration) {
         throw new ConflictError('Start financial setup for this property before recording a supplier payment.');
@@ -374,8 +402,17 @@ export class SupplierPaymentService {
     await this.getOwnedProperty(organisationId, propertyId);
 
     await this.prisma.$transaction(async (tx) => {
-      const allocation = await tx.supplierPaymentAllocation.findFirst({ where: { id: allocationId, organisationId, propertyId } });
-      if (!allocation) throw new NotFoundError('Allocation not found');
+      // M7 (design §7.2) — allocation reverse locks invoice → payment →
+      // (config via posting); the ids are immutable, so they are read
+      // first, then the status is re-read under the locks.
+      const ref = await tx.supplierPaymentAllocation.findFirst({
+        where: { id: allocationId, organisationId, propertyId },
+        select: { supplierInvoiceId: true, supplierPaymentId: true },
+      });
+      if (!ref) throw new NotFoundError('Allocation not found');
+      await this.lockInvoices(tx, [ref.supplierInvoiceId]);
+      await this.lockPayment(tx, ref.supplierPaymentId);
+      const allocation = await tx.supplierPaymentAllocation.findUniqueOrThrow({ where: { id: allocationId } });
       if (allocation.status !== 'APPLIED') {
         throw new ConflictError('This allocation has already been reversed.');
       }

@@ -209,12 +209,23 @@ describe('work orders', () => {
     expect(toInProgress.status).toBe(200);
     expect(toInProgress.body.startedAt).toBeTruthy();
 
-    const toCompleted = await request(app)
+    // M7 (maintenance-m7-architecture-design.md §3.1): the generic status
+    // PATCH no longer reaches COMPLETED — completion is a staff acceptance
+    // through POST /completion/accept (a policy-less, non-financial work order
+    // still completes).
+    const patchCompleted = await request(app)
       .patch(`/api/v1/work-orders/${id}/status`)
       .set(authHeader(accessToken))
       .send({ status: 'COMPLETED' });
+    expect(patchCompleted.status).toBe(409);
+    expect(patchCompleted.body.error.code).toBe('COMPLETION_ACCEPTANCE_REQUIRED');
+
+    const toCompleted = await request(app)
+      .post(`/api/v1/work-orders/${id}/completion/accept`)
+      .set(authHeader(accessToken))
+      .send({});
     expect(toCompleted.status).toBe(200);
-    expect(toCompleted.body.completedAt).toBeTruthy();
+    expect(toCompleted.body.workOrder.completedAt).toBeTruthy();
 
     const activityTypes = (
       await testPrisma.activityEvent.findMany({
@@ -227,7 +238,7 @@ describe('work orders', () => {
       'WORK_ORDER_STATUS_CHANGED',
       'WORK_ORDER_STATUS_CHANGED',
       'WORK_ORDER_STATUS_CHANGED',
-      'WORK_ORDER_STATUS_CHANGED',
+      'WORK_ORDER_COMPLETION_ACCEPTED',
     ]);
   });
 

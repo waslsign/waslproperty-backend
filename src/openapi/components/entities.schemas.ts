@@ -1166,6 +1166,18 @@ export const maintenanceRequestSchema = registry.register(
     rejectedAt: z.string().datetime().nullable(),
     rejectedByUserId: z.string().nullable(),
     estimatedExpenditure: z.string().nullable().openapi({ example: '450.00' }),
+    // Resident (reporter, no operational access) view only — plain progress
+    // facts, never contractor, cost, invoice or evidence data (M7 §18.5).
+    residentWorkOrderStatus: z.string().nullable().optional().openapi({ description: 'Resident view only — plain-language work progress label.' }),
+    workOrderCompletedAt: z.string().datetime().nullable().optional().openapi({ description: 'M7 — resident view only: when the work was accepted as complete.' }),
+    completionFeedbackRequested: z.boolean().optional().openapi({
+      description: 'M7 — resident view only: true when the reporter may submit completion feedback now.',
+    }),
+    completionFeedback: z
+      .object({ rating: z.number().int(), comment: z.string().nullable(), createdAt: z.string().datetime() })
+      .nullable()
+      .optional()
+      .openapi({ description: 'M7 — resident view only: the reporter’s own feedback.' }),
     ...timestamps,
   }),
 );
@@ -1174,7 +1186,17 @@ export const purchaseCommitmentEventSchema = registry.register(
   'PurchaseCommitmentEvent',
   z.object({
     id: z.string(),
-    eventType: z.enum(['CREATED', 'ADJUSTED', 'CONSUMED', 'RELEASED', 'CANCELLED', 'OVERRIDE_APPLIED']),
+    eventType: z.enum([
+      'CREATED',
+      'ADJUSTED',
+      'CONSUMED',
+      'RELEASED',
+      'CANCELLED',
+      'OVERRIDE_APPLIED',
+      // M7 (ADR-036)
+      'CONSUMPTION_REVERSED',
+      'REOPENED',
+    ]),
     amount: z.string().openapi({ description: 'Signed delta — see the model’s own doc comment.' }),
     reason: z.string().nullable(),
     sourceType: z.string().openapi({
@@ -1206,6 +1228,11 @@ export const purchaseCommitmentSchema = registry.register(
     status: z.enum(['OPEN', 'CLOSED', 'CANCELLED']),
     origin: z.enum(['MANUAL', 'WORK_ORDER_ISSUANCE']).openapi({
       description: 'M6 final remediation — rows created before the field existed were backfilled MANUAL.',
+    }),
+    valuationBasis: z.enum(['GST_INCLUSIVE', 'GST_EXCLUSIVE']).openapi({
+      description:
+        'M7 (ADR-035 §4) — the budget valuation basis of every amount. Pre-M7 rows were backfilled ' +
+        'GST_INCLUSIVE (what M6 committed). Issuance on a GST-registered scheme creates GST_EXCLUSIVE.',
     }),
     lifecycleManaged: z.boolean().openapi({
       description:
@@ -1488,6 +1515,11 @@ export const workOrderVariationSchema = registry.register(
       description: 'Decimal; may be negative (a reduction in scope/cost).',
       example: '350.00',
     }),
+    amountDeltaExclGst: z.string().nullable().openapi({
+      description: 'M7 (ADR-035 §4) — optional GST breakout; amountDeltaExclGst + gstAmountDelta = amountDelta.',
+      example: '318.18',
+    }),
+    gstAmountDelta: z.string().nullable().openapi({ example: '31.82' }),
     currencyCode: z.string(),
     status: z.enum(['PENDING_APPROVAL', 'APPROVED', 'REJECTED', 'CANCELLED']),
     workflowMode: z
@@ -1518,6 +1550,20 @@ export const commercialSummarySchema = registry.register(
       example: '1600.00',
     }),
     currencyCode: z.string(),
+    originalAmountExclGst: z.string().nullable().optional().openapi({
+      description:
+        'M7 (design §13.3) — the governing quote’s amountExclGst (null when it has no breakout, or ' +
+        'estimatedCost no longer equals the quote amount).',
+    }),
+    approvedVariationsExclGst: z.string().nullable().optional().openapi({
+      description: 'M7 — Σ approved variations’ amountDeltaExclGst; null when any lacks a breakout.',
+    }),
+    pendingVariationsExclGst: z.string().nullable().optional(),
+    authorisedTotalExclGst: z.string().nullable().optional().openapi({
+      description:
+        'M7 — originalAmountExclGst + approvedVariationsExclGst; null when either is null. The amount a ' +
+        'GST_EXCLUSIVE commitment is valued at.',
+    }),
   }),
 );
 
@@ -1578,10 +1624,24 @@ export const issuanceFinancialAllocationSchema = registry.register(
     complete: z.boolean().openapi({ description: 'Nothing missing (always true when not applicable).' }),
     missing: z.array(
       z.object({
-        code: z.enum(['FUND', 'EXPENSE_ACCOUNT', 'BUDGET_LINE', 'CURRENCY', 'ACCOUNTING_PERIOD']),
+        code: z.enum(['FUND', 'EXPENSE_ACCOUNT', 'BUDGET_LINE', 'CURRENCY', 'ACCOUNTING_PERIOD', 'GST_BREAKOUT']),
         message: z.string(),
       }),
     ),
+    gstRegistrationStatus: z.enum(['REGISTERED', 'NOT_REGISTERED', 'NOT_DECLARED']).openapi({
+      description: 'M7 (ADR-035) — the scheme’s GST registration on the issuance date.',
+    }),
+    valuationBasis: z.enum(['GST_INCLUSIVE', 'GST_EXCLUSIVE']).openapi({
+      description: 'M7 (ADR-035 §4) — REGISTERED → GST_EXCLUSIVE; otherwise GST_INCLUSIVE (the M6 behaviour).',
+    }),
+    warnings: z.array(
+      z.object({ code: z.enum(['GST_REGISTRATION_NOT_DECLARED']), message: z.string() }),
+    ).openapi({ description: 'M7 — informational; never blocks issuance.' }),
+    commitmentAmount: z.string().nullable().openapi({
+      description:
+        'M7 — the amount the commitment will be created for, on valuationBasis (null when not applicable ' +
+        'or the GST breakout is missing).',
+    }),
     budgetLineRequired: z.boolean().openapi({
       description:
         'An APPROVED/ACTIVE budget covers the issuance date, so a budget line is mandatory. False = M2’s ' +
@@ -1611,6 +1671,29 @@ export const workOrderIssuancePreviewSchema = registry.register(
           'submits, and issuance requires siteDetailsConfirmed: true.',
       }),
     financialAllocation: issuanceFinancialAllocationSchema,
+  }),
+);
+
+export const gstRegistrationPeriodSchema = registry.register(
+  'GstRegistrationPeriod',
+  z.object({
+    id: z.string(),
+    status: z.enum(['REGISTERED', 'NOT_REGISTERED']),
+    effectiveFrom: z.string().openapi({ example: '2026-07-01' }),
+    effectiveTo: z.string().nullable().openapi({ description: 'Set once, when a later period supersedes this one.' }),
+    reason: z.string().nullable(),
+    recordedByUserId: z.string(),
+    createdAt: z.string().datetime(),
+  }),
+);
+
+export const gstRegistrationSchema = registry.register(
+  'GstRegistration',
+  z.object({
+    currentStatus: z.enum(['REGISTERED', 'NOT_REGISTERED', 'NOT_DECLARED']).openapi({
+      description: 'The status today. NOT_DECLARED = no period covers today (legacy posting for unlinked invoices).',
+    }),
+    periods: z.array(gstRegistrationPeriodSchema),
   }),
 );
 
@@ -2373,7 +2456,7 @@ export const supplierInvoiceSchema = registry.register(
     totalAmount: z.string().openapi({ example: '110.11' }),
     paidAmount: z.string().openapi({ description: 'SUM of APPLIED allocations — derived, never stored.' }),
     outstandingAmount: z.string(),
-    status: z.enum(['DRAFT', 'APPROVED', 'PART_PAID', 'PAID', 'VOID']),
+    status: z.enum(['DRAFT', 'APPROVED', 'PART_PAID', 'PAID', 'VOID', 'REVERSED']),
     source: supplierInvoiceSourceEnumSchema,
     description: z.string().nullable(),
     journalEntryId: z.string().nullable(),
@@ -2382,6 +2465,22 @@ export const supplierInvoiceSchema = registry.register(
     approvedAt: z.string().datetime().nullable(),
     createdAt: z.string().datetime(),
     updatedAt: z.string().datetime(),
+    workOrder: z
+      .object({ id: z.string(), publicReference: z.string() })
+      .nullable()
+      .openapi({ description: 'M7 — the work order this invoice is linked to (approval/reversal are delegated to it).' }),
+    gstTreatment: z
+      .enum(['RECOVERABLE', 'NOT_RECOVERABLE', 'NO_GST'])
+      .nullable()
+      .openapi({ description: 'M7 ADR-035 §3 — set at approval; null before approval and for pre-M7 approvals.' }),
+    recognisedExpenseAmount: z
+      .string()
+      .nullable()
+      .openapi({ description: 'M7 — the amount debited to the expense account at approval (the budget-basis amount).' }),
+    reversalJournalEntryId: z.string().nullable(),
+    reversedAt: z.string().datetime().nullable(),
+    reversedByUserId: z.string().nullable(),
+    reversalReason: z.string().nullable(),
   }),
 );
 

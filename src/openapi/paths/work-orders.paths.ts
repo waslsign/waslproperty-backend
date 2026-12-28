@@ -199,7 +199,11 @@ registry.registerPath({
   operationId: 'updateWorkOrderCost',
   tags: [TAG_WO],
   summary: 'Records estimated and/or actual cost on a work order.',
-  description: 'Requires `work_orders.manage`.',
+  description:
+    'Requires `work_orders.manage`. M7 (design §2.3 D4, §13.4): `estimatedCost` (the authorised original ' +
+    'amount) is frozen from ISSUED onward and on CANCELLED — 409 `AUTHORISED_AMOUNT_FROZEN` (record a ' +
+    'variation instead); `actualCost` is refused once a purchase commitment or a linked supplier invoice ' +
+    'exists — 409 `ACTUAL_COST_DERIVED`; a financially closed work order — 409 `WORK_ORDER_FINANCIALLY_CLOSED`.',
   security: SECURITY_CUSTOMER,
   request: {
     params: workOrderIdParam,
@@ -210,6 +214,7 @@ registry.registerPath({
     401: commonErrors[401],
     403: commonErrors[403],
     404: commonErrors[404],
+    409: commonErrors[409],
     422: commonErrors[422],
   },
 });
@@ -225,7 +230,9 @@ registry.registerPath({
     'commits nothing (no commitment, no document, no status change). M6 final remediation: returns ' +
     '`siteDetails` (suggested site contact/access with a per-field source) and `financialAllocation` ' +
     '(applicability + every missing allocation item, reported here with 200 so the UI can show it as a ' +
-    'checklist; issuance itself refuses an incomplete allocation with 422).',
+    'checklist; issuance itself refuses an incomplete allocation with 422). M7 (ADR-035): ' +
+    '`financialAllocation` adds `gstRegistrationStatus`, `valuationBasis`, `commitmentAmount`, `warnings` ' +
+    '(GST_REGISTRATION_NOT_DECLARED) and the `GST_BREAKOUT` missing item.',
   security: SECURITY_CUSTOMER,
   request: { params: workOrderIdParam },
   responses: {
@@ -254,7 +261,12 @@ registry.registerPath({
     'commitment is always created (origin WORK_ORDER_ISSUANCE) or a legacy manual one reconciled ' +
     '(LEGACY_RECONCILIATION event). Over budget under RESTRICT needs `overrideReason` AND ' +
     '`financials.approve` (403 otherwise, nothing written); a scheme policy requiring committee approval ' +
-    'for over-budget spend without an APPROVED committee request is a 409 regardless of override.',
+    'for over-budget spend without an APPROVED committee request is a 409 regardless of override. ' +
+    'M7: the commitment is valued on the basis the scheme’s GST registration on the issuance date implies ' +
+    '(REGISTERED → GST_EXCLUSIVE at the ex-GST authorised total; missing breakout → 422 item GST_BREAKOUT); ' +
+    'an APPROVED committee request counts for over-budget issuance only if it approved these exact quote ' +
+    'terms on the same budget line and a shortfall at least as large as the current one — otherwise 409 ' +
+    '`OVER_BUDGET_COMMITTEE_APPROVAL_STALE` (details: committeeRequestId, packShortfall, currentShortfall).',
   security: SECURITY_CUSTOMER,
   request: {
     params: workOrderIdParam,
@@ -513,7 +525,8 @@ registry.registerPath({
   tags: [TAG_WO],
   summary: 'Returns the cancellation obligation assessment recorded for a work order, or null.',
   description:
-    'Requires `financials.view` (internal financial figures — never embedded in the work-order payload). ' +
+    'Requires `work_orders.manage` AND `financials.view` (M7 design §18.3 — internal staff only; a lot owner, ' +
+    'committee member or facility manager gets 403). Internal financial figures — never embedded in the work-order payload. ' +
     'Insert-only; null when the work order was cancelled without an outstanding commitment, or is not cancelled.',
   security: SECURITY_CUSTOMER,
   request: { params: workOrderIdParam },
@@ -569,7 +582,11 @@ registry.registerPath({
   summary: 'Records a new variation (scope/cost change) against a work order.',
   description:
     'Requires `work_orders.manage`. The required workflow mode is resolved once, immediately, ' +
-    'from the organisation’s Approval Policy, evaluating the variation amount itself.',
+    'from the organisation’s Approval Policy, evaluating the variation amount itself. M7 (ADR-035 §4): ' +
+    'optional `amountDeltaExclGst` + `gstAmountDelta` (both or neither, summing to `amountDelta`); ' +
+    'required when the work order’s commitment is GST_EXCLUSIVE or the scheme is GST-registered today ' +
+    '(422 `VARIATION_GST_BREAKOUT_REQUIRED`). Refused after financial closeout (409 ' +
+    '`WORK_ORDER_FINANCIALLY_CLOSED`). Authorisation adjusts the commitment by the delta on its own basis.',
   security: SECURITY_CUSTOMER,
   request: {
     params: workOrderIdPathParam,

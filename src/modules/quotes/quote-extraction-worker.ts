@@ -31,7 +31,12 @@ export interface WrittenExtractedField {
  * is the explicit "flag for human review" signal the user's own answer to
  * the ABN/PII question required; this function never picks one for them.
  */
-function extractAbnFields(pages: Array<{ pageNumber: number; text: string; confidence: number; method: 'PDF_TEXT' | 'OCR' }>): WrittenExtractedField[] {
+export function extractAbnFields(
+  pages: Array<{ pageNumber: number; text: string; confidence: number; method: 'PDF_TEXT' | 'OCR' }>,
+  // M7 (design §17.1) — reused by work order invoice extraction, which
+  // stores the same deterministic candidates under `supplierAbn`.
+  fieldPath = 'contractorAbn',
+): WrittenExtractedField[] {
   const seen = new Set<string>();
   const fields: WrittenExtractedField[] = [];
   for (const page of pages) {
@@ -40,7 +45,7 @@ function extractAbnFields(pages: Array<{ pageNumber: number; text: string; confi
       if (seen.has(key)) continue;
       seen.add(key);
       fields.push({
-        fieldPath: 'contractorAbn',
+        fieldPath,
         value: candidate.abn,
         ...deriveConfidence({ present: true, pageConfidence: page.confidence }),
         sourceType: page.method,

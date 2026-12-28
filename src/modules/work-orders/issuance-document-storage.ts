@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { putObjectBytes } from '../../lib/s3.js';
-import { isDevFaultActive } from '../../lib/devFaultInjection.js';
+import { isDevFaultActive } from '../../lib/devSafety.js';
 import {
   generateWorkOrderIssuanceDocument,
   type WorkOrderIssuanceDocumentInput,
@@ -50,8 +50,8 @@ export async function renderAndStoreIssuanceDocument(
   const { bytes } = await generateWorkOrderIssuanceDocument(snapshot);
   const buffer = Buffer.from(bytes);
   const storageKey = issuanceDocumentStorageKey(organisationId, workOrderId, version);
-  // Dev-only, off by default, impossible outside NODE_ENV=development — see
-  // lib/devFaultInjection.ts. Lets the live dev server demonstrate the
+  // Dev-only, off by default, impossible outside NODE_ENV=development and
+  // without DEV_FAULT_INJECTION=true (M7 design §23.1) — see lib/devSafety.ts. Lets the live dev server demonstrate the
   // durable retry → FAILED → retry-generation recovery path.
   if (isDevFaultActive('work-order-document-storage')) {
     throw new Error('Simulated document storage failure (dev fault injection)');

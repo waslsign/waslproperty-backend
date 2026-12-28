@@ -8,6 +8,7 @@ import type { AuthContext } from '../../middlewares/auth.middleware.js';
 import { notifyOrgStaff, notifyUser } from '../notifications/notifications.js';
 import { residentWorkOrderStatusLabel } from '../work-orders/work-orders.service.js';
 import { AuthorizationService } from '../authorization/authorization.service.js';
+import { MaintenanceCompletionFeedbackService } from './completion-feedback.service.js';
 import { BudgetAvailabilityService, type BudgetAvailabilityResult } from '../financials/budget-availability.service.js';
 import type {
   AllocateMaintenanceRequestFinancialsInput,
@@ -121,9 +122,11 @@ function formatStatusLabel(status: string): string {
 
 export class MaintenanceService {
   private readonly authz: AuthorizationService;
+  private readonly completionFeedback: MaintenanceCompletionFeedbackService;
 
   constructor(private readonly prisma: PrismaClient) {
     this.authz = new AuthorizationService(prisma);
+    this.completionFeedback = new MaintenanceCompletionFeedbackService(prisma);
   }
 
   private async assertPropertyInOrg(organisationId: string, propertyId: string) {
@@ -518,6 +521,11 @@ export class MaintenanceService {
       return {
         ...formatEstimatedExpenditure(canViewFinancials ? visible : stripFinancialAllocation(visible)),
         residentWorkOrderStatus: workOrder ? residentWorkOrderStatusLabel[workOrder.status] : null,
+        // M7 (design §18.5) — plain completion facts and the reporter's own
+        // feedback only; never contractor, cost, invoice or evidence data.
+        ...(isOwnReport
+          ? await this.completionFeedback.residentCompletionFields(organisationId, request, auth.userId)
+          : { workOrderCompletedAt: null, completionFeedbackRequested: false, completionFeedback: null }),
       };
     }
 

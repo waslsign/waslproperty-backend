@@ -316,7 +316,69 @@ const envSchema = z.object({
   // Bounded retries on an invalid/unparseable vision response — mirrors
   // interpretStrataPlan()'s own retry bound, never open-ended.
   DOCUMENT_ANALYSIS_VISION_MAX_RETRIES: z.coerce.number().default(1),
+
+  // --- M7 (maintenance-m7-architecture-design.md §23.1) ---
+  // Fail-closed development switches. Each is honoured only with
+  // NODE_ENV=development on a non-hosted deployment (see
+  // isHostedDeployment below); setting one anywhere else refuses to boot.
+  // DEV_EXTERNAL_LINK_CAPTURE: return raw contractor links / OTP codes in
+  // dev responses + logs (M6 document link capture, M7 submission links).
+  DEV_EXTERNAL_LINK_CAPTURE: z
+    .string()
+    .default('false')
+    .transform((v) => v === 'true'),
+  // DEV_FAULT_INJECTION: honour `.dev-faults/<name>` marker files
+  // (src/lib/devSafety.ts).
+  DEV_FAULT_INJECTION: z
+    .string()
+    .default('false')
+    .transform((v) => v === 'true'),
+  // Explicit "this process serves real users" signal — any hosted
+  // deployment should set it even when other signals already say so.
+  DEPLOYMENT_HOSTED: z
+    .string()
+    .default('false')
+    .transform((v) => v === 'true'),
+  // Lifetime of a contractor submission link (design §8.1, §26 item 14).
+  WORK_ORDER_SUBMISSION_LINK_EXPIRY_DAYS: z.coerce.number().int().min(1).max(30).default(14),
+  // AI invoice extraction budget (design §17.1) — AiAuditEvent-counted,
+  // same pattern as QUOTE_EXTRACTION_MAX_AI_CALLS_*.
+  INVOICE_EXTRACTION_MAX_AI_CALLS_PER_DOCUMENT: z.coerce.number().default(2),
+  INVOICE_EXTRACTION_MAX_AI_CALLS_PER_WORK_ORDER: z.coerce.number().default(10),
 });
+
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+function isLoopbackUrl(raw: string): boolean {
+  const value = raw.trim();
+  if (!value) return true;
+  try {
+    const host = new URL(value).hostname.toLowerCase();
+    return LOOPBACK_HOSTNAMES.has(host) || host.endsWith('.localhost');
+  } catch {
+    // Unparseable — cannot prove loopback, so treat as hosted (fail closed).
+    return false;
+  }
+}
+
+/**
+ * M7 (design §23.1) — true when this process looks like it serves real
+ * users: DEPLOYMENT_HOSTED, COOKIE_SECURE, or any FRONTEND_URL origin /
+ * the BACKEND_PUBLIC_URL host that is not loopback.
+ */
+export function isHostedDeployment(data: {
+  DEPLOYMENT_HOSTED: boolean;
+  COOKIE_SECURE: boolean;
+  FRONTEND_URL: string;
+  BACKEND_PUBLIC_URL: string;
+}): boolean {
+  if (data.DEPLOYMENT_HOSTED || data.COOKIE_SECURE) return true;
+  const frontends = data.FRONTEND_URL.split(',').filter((v) => v.trim().length > 0);
+  if (frontends.some((origin) => !isLoopbackUrl(origin))) return true;
+  return !isLoopbackUrl(data.BACKEND_PUBLIC_URL);
+}
+
+const DEV_ONLY_FLAGS = ['DEV_EXTERNAL_LINK_CAPTURE', 'DEV_FAULT_INJECTION'] as const;
 
 // Literal values .env.example ships as placeholders — must never reach any
 // environment that isn't a human's own local checkout. Checked outside
@@ -386,6 +448,27 @@ export const envValidationSchema = envSchema.superRefine((data, ctx) => {
         'COOKIE_SAME_SITE=none requires COOKIE_SECURE=true — browsers reject None without Secure',
     });
   }
+
+  // M7 (design §23.1) — development switches fail closed: refuse to boot
+  // when one is enabled outside NODE_ENV=development or on a hosted
+  // deployment.
+  const hosted = isHostedDeployment(data);
+  for (const flag of DEV_ONLY_FLAGS) {
+    if (data[flag] !== true) continue;
+    if (data.NODE_ENV !== 'development') {
+      ctx.addIssue({
+        code: 'custom',
+        path: [flag],
+        message: `${flag} may only be enabled with NODE_ENV=development`,
+      });
+    } else if (hosted) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [flag],
+        message: `${flag} must never be enabled in a hosted environment`,
+      });
+    }
+  }
 });
 
 const parsed = envValidationSchema.safeParse(process.env);
@@ -397,3 +480,11 @@ if (!parsed.success) {
 
 export const env = parsed.data;
 export type Env = typeof env;
+
+if (env.NODE_ENV === 'development' && isHostedDeployment(env)) {
+  // Not fatal (a hosted dev/staging box is legitimate) — but every dev-only
+  // switch above is refused here, and this makes the reason visible.
+  console.warn(
+    'NODE_ENV=development on a hosted deployment (DEPLOYMENT_HOSTED / COOKIE_SECURE / non-loopback URL) — development switches are disabled',
+  );
+}

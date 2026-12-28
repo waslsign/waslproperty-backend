@@ -5,6 +5,7 @@ import { createClassificationJobHandler } from '../onboarding-document.service.j
 import { createExtractionJobHandler } from '../onboarding-extraction.service.js';
 import { createQuoteExtractionJobHandler } from '../../quotes/quote-extraction.service.js';
 import { createWorkOrderDocumentGenerationJobHandler } from '../../work-orders/work-orders.service.js';
+import { createWorkOrderInvoiceExtractionJobHandler } from '../../work-orders/invoice-extraction.worker.js';
 
 let instance: ProcessingJobRunner | undefined;
 
@@ -47,6 +48,13 @@ export function getOnboardingJobRunner(): ProcessingJobRunner {
       // variation. Render + upload + one email: the runner-wide default
       // timeout/lease are sufficient.
       WORK_ORDER_DOCUMENT_GENERATION: createWorkOrderDocumentGenerationJobHandler(prisma),
+      // M7 (design §17.1) — work order invoice extraction: the same OCR +
+      // AI-call shape as quote extraction, so the same timeout/lease.
+      WORK_ORDER_INVOICE_EXTRACTION: {
+        ...createWorkOrderInvoiceExtractionJobHandler(prisma),
+        timeoutMs: env.QUOTE_EXTRACTION_JOB_TIMEOUT_MS,
+        leaseMs: env.QUOTE_EXTRACTION_JOB_LEASE_MS,
+      },
     });
   }
   return instance;

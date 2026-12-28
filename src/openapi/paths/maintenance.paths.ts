@@ -15,6 +15,7 @@ import {
 import { commonErrors, jsonContent, paginatedSchema } from '../components/common.schemas.js';
 import { budgetAvailabilitySchema, maintenanceRequestSchema } from '../components/entities.schemas.js';
 import { registry, SECURITY_CUSTOMER } from '../registry.js';
+import { completionFeedbackSchema } from '../../modules/maintenance/completion-feedback.controller.js';
 
 const TAG = 'Maintenance';
 
@@ -297,5 +298,30 @@ registry.registerPath({
     200: jsonContent(z.array(attachmentSchema), 'Attachments.'),
     401: commonErrors[401],
     404: commonErrors[404],
+  },
+});
+
+// M7 (maintenance-m7-architecture-design.md §18.5) — reporter feedback.
+registry.registerPath({
+  method: 'post',
+  path: '/maintenance-requests/{id}/completion-feedback',
+  operationId: 'submitMaintenanceCompletionFeedback',
+  tags: [TAG],
+  summary: 'The reporter rates the completed work (1–5, optional comment) — once.',
+  description:
+    'Only the request’s own reporter; anyone else (or another organisation) gets 404. 409 before completion acceptance, when ' +
+    'the applicable completion policy does not request reporter feedback, or when feedback was already given. Activity ' +
+    'MAINTENANCE_COMPLETION_FEEDBACK_RECEIVED (maintenance.manage only); in-app notification to staff.',
+  security: SECURITY_CUSTOMER,
+  request: { params: requestIdParam, body: { content: { 'application/json': { schema: completionFeedbackSchema } } } },
+  responses: {
+    201: jsonContent(
+      z.object({ id: z.string(), rating: z.number().int(), comment: z.string().nullable(), createdAt: z.string().datetime() }),
+      'Feedback recorded.',
+    ),
+    401: commonErrors[401],
+    404: commonErrors[404],
+    409: commonErrors[409],
+    422: commonErrors[422],
   },
 });

@@ -171,3 +171,60 @@ export function createWorkOrderDocumentDownloadRateLimiter() {
     },
   });
 }
+
+/**
+ * M7 (maintenance-m7-architecture-design.md §8.2) — the public contractor
+ * work-order submission link. Same layered shape as the committee and M6
+ * document-link limiters: a per-IP bound on every route (one instance per
+ * route), a token-keyed bound on OTP requests (committee OTP shape), and a
+ * token-keyed bound on upload URLs.
+ */
+export function createWorkOrderSubmissionIpRateLimiter() {
+  return rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: skipInTest,
+    message: {
+      error: {
+        code: 'TOO_MANY_REQUESTS',
+        message: 'Too many attempts from this network. Please wait a few minutes and try again.',
+      },
+    },
+  });
+}
+
+export function createWorkOrderSubmissionOtpRateLimiter() {
+  return rateLimit({
+    windowMs: 60 * 60 * 1000,
+    limit: 5,
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: skipInTest,
+    keyGenerator: (req) => `wo-submission-otp:${req.params.token}`,
+    message: {
+      error: {
+        code: 'TOO_MANY_REQUESTS',
+        message: 'Too many verification code requests for this link. Please wait before trying again.',
+      },
+    },
+  });
+}
+
+export function createWorkOrderSubmissionUploadRateLimiter() {
+  return rateLimit({
+    windowMs: 60 * 60 * 1000,
+    limit: 20,
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: skipInTest,
+    keyGenerator: (req) => `wo-submission-upload:${req.params.token}`,
+    message: {
+      error: {
+        code: 'TOO_MANY_REQUESTS',
+        message: 'Too many uploads for this link. Please wait before trying again.',
+      },
+    },
+  });
+}

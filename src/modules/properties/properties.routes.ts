@@ -50,6 +50,12 @@ import {
   updateAccount,
 } from '../financials/accounts.controller.js';
 import { provisionAccountsFromTemplate } from '../financials/account-templates.controller.js';
+import { declareGstRegistration, getGstRegistration } from '../financials/gst-registration.controller.js';
+import {
+  createContractorSupplierLink,
+  endContractorSupplierLink,
+  listContractorSupplierLinks,
+} from '../financials/contractor-supplier-links.controller.js';
 import {
   closeAccountingPeriod,
   confirmSuggestedAccountingPeriod,
@@ -118,6 +124,7 @@ import {
   createSupplierInvoice,
   getSupplierInvoice,
   listSupplierInvoices,
+  reverseSupplierInvoice,
   voidSupplierInvoice,
 } from '../financials/supplier-invoices.controller.js';
 import {
@@ -619,6 +626,22 @@ propertiesRouter.post(
   asyncHandler(reopenAccountingPeriod),
 );
 
+// M7 (ADR-035, maintenance-m7 design §13.1) — dated scheme GST
+// registration. Read is financials.view; declaring changes how future
+// invoices post, so it needs financials.approve.
+propertiesRouter.get(
+  '/:propertyId/financials/gst-registration',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.view', fromParam('propertyId')),
+  asyncHandler(getGstRegistration),
+);
+propertiesRouter.post(
+  '/:propertyId/financials/gst-registration',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.approve', fromParam('propertyId')),
+  asyncHandler(declareGstRegistration),
+);
+
 // Posting Profile.
 propertiesRouter.get(
   '/:propertyId/financials/posting-profile',
@@ -897,6 +920,26 @@ propertiesRouter.patch(
   requireCapability('financials.manage', fromParam('propertyId')),
   asyncHandler(updateSupplier),
 );
+// M7 (maintenance-m7 design §5) — explicit contractor ↔ supplier payment
+// links; never inferred. Read financials.view, write financials.manage.
+propertiesRouter.get(
+  '/:propertyId/financials/accounts-payable/contractor-supplier-links',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.view', fromParam('propertyId')),
+  asyncHandler(listContractorSupplierLinks),
+);
+propertiesRouter.post(
+  '/:propertyId/financials/accounts-payable/contractor-supplier-links',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.manage', fromParam('propertyId')),
+  asyncHandler(createContractorSupplierLink),
+);
+propertiesRouter.post(
+  '/:propertyId/financials/accounts-payable/contractor-supplier-links/:linkId/end',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.manage', fromParam('propertyId')),
+  asyncHandler(endContractorSupplierLink),
+);
 propertiesRouter.post(
   '/:propertyId/financials/accounts-payable/invoices',
   resolvePropertyReference('propertyId'),
@@ -939,6 +982,14 @@ propertiesRouter.post(
   resolvePropertyReference('propertyId'),
   requireCapability('financials.manage', fromParam('propertyId')),
   asyncHandler(voidSupplierInvoice),
+);
+// M7 (ADR-036 §4, design §14) — AP reversal / full credit. A
+// work-order-linked invoice is delegated to the work order reversal.
+propertiesRouter.post(
+  '/:propertyId/financials/accounts-payable/invoices/:invoiceId/reverse',
+  resolvePropertyReference('propertyId'),
+  requireCapability('financials.approve', fromParam('propertyId')),
+  asyncHandler(reverseSupplierInvoice),
 );
 propertiesRouter.post(
   '/:propertyId/financials/accounts-payable/payments',

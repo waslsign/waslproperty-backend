@@ -1,4 +1,5 @@
-import { Prisma, type PrismaClient } from '@prisma/client';
+import { Prisma, type PrismaClient, type PurchaseCommitmentValuationBasis } from '@prisma/client';
+import { resolveGstStatus, type ResolvedGstStatus } from '../financials/gst-registration.service.js';
 
 /**
  * M6 final remediation (design doc §20.5) — financial allocation
@@ -18,7 +19,21 @@ import { Prisma, type PrismaClient } from '@prisma/client';
  * reported as `applicable: false`.
  */
 
-export type AllocationRequirementCode = 'FUND' | 'EXPENSE_ACCOUNT' | 'BUDGET_LINE' | 'CURRENCY' | 'ACCOUNTING_PERIOD';
+export type AllocationRequirementCode =
+  | 'FUND'
+  | 'EXPENSE_ACCOUNT'
+  | 'BUDGET_LINE'
+  | 'CURRENCY'
+  | 'ACCOUNTING_PERIOD'
+  /** M7 (ADR-035 §4) — GST-registered scheme, but the governing quote or an
+   * approved variation has no GST breakout. */
+  | 'GST_BREAKOUT';
+
+/** M7 (design §13.4) — informational, never blocks issuance. */
+export interface AllocationWarning {
+  code: 'GST_REGISTRATION_NOT_DECLARED';
+  message: string;
+}
 
 export interface AllocationRequirementIssue {
   code: AllocationRequirementCode;
@@ -48,6 +63,12 @@ export interface IssuanceFinancialAllocation {
    * through decideOverBudget's no-approved-budget rule. */
   budgetLineRequired: boolean;
   configurationCurrencyCode: string | null;
+  /** M7 (ADR-035 §4) — the scheme's GST status on the issuance date. */
+  gstRegistrationStatus: ResolvedGstStatus;
+  /** M7 (ADR-035 §4) — REGISTERED → GST_EXCLUSIVE, anything else →
+   * GST_INCLUSIVE (the M6 behaviour). */
+  valuationBasis: PurchaseCommitmentValuationBasis;
+  warnings: AllocationWarning[];
 }
 
 /** Date-only (UTC midnight) — accounting periods and budget years are
@@ -67,6 +88,9 @@ export async function assessIssuanceFinancialAllocation(
     issuanceDate: Date;
     /** Null when the work order has no maintenance request at all. */
     allocation: MaintenanceAllocation | null;
+    /** M7 — the commercial summary's ex-GST authorised total (null when a
+     * component lacks a GST breakout); only consulted for GST_EXCLUSIVE. */
+    authorisedTotalExclGst?: string | null;
   },
 ): Promise<IssuanceFinancialAllocation> {
   const configuration = await client.financialConfiguration.findUnique({
@@ -74,6 +98,9 @@ export async function assessIssuanceFinancialAllocation(
     select: { status: true, currencyCode: true },
   });
   const financiallyManaged = configuration?.status === 'ACTIVE';
+  const gstRegistrationStatus = await resolveGstStatus(client, params.propertyId, params.issuanceDate);
+  const valuationBasis: PurchaseCommitmentValuationBasis =
+    gstRegistrationStatus === 'REGISTERED' ? 'GST_EXCLUSIVE' : 'GST_INCLUSIVE';
   const notApplicable = (reason: string): IssuanceFinancialAllocation => ({
     financiallyManaged,
     applicable: false,
@@ -82,6 +109,9 @@ export async function assessIssuanceFinancialAllocation(
     missing: [],
     budgetLineRequired: false,
     configurationCurrencyCode: configuration?.currencyCode ?? null,
+    gstRegistrationStatus,
+    valuationBasis,
+    warnings: [],
   });
   if (!financiallyManaged) {
     return notApplicable(
@@ -167,6 +197,22 @@ export async function assessIssuanceFinancialAllocation(
     missing.push({ code: 'ACCOUNTING_PERIOD', message: `The accounting period covering ${dayLabel} is closed.` });
   }
 
+  if (valuationBasis === 'GST_EXCLUSIVE' && params.authorisedTotalExclGst == null) {
+    missing.push({
+      code: 'GST_BREAKOUT',
+      message:
+        'This scheme is GST-registered, so the commitment is valued excluding GST — the governing quotation and every approved variation need an ex-GST amount and GST breakout.',
+    });
+  }
+  const warnings: AllocationWarning[] = [];
+  if (gstRegistrationStatus === 'NOT_DECLARED') {
+    warnings.push({
+      code: 'GST_REGISTRATION_NOT_DECLARED',
+      message:
+        'This scheme has not declared its GST registration — the commitment is valued including GST. Declare it in the general ledger settings before invoices with GST are approved against this work order.',
+    });
+  }
+
   return {
     financiallyManaged,
     applicable: true,
@@ -175,5 +221,8 @@ export async function assessIssuanceFinancialAllocation(
     missing,
     budgetLineRequired,
     configurationCurrencyCode: configuration?.currencyCode ?? null,
+    gstRegistrationStatus,
+    valuationBasis,
+    warnings,
   };
 }

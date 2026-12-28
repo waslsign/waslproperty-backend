@@ -153,6 +153,24 @@ model Organisation {
   workOrderCancellationAssessments WorkOrderCancellationAssessment[]
   workOrderDocumentAccessTokens    WorkOrderDocumentAccessToken[]
 
+  /// M7 — maintenance completion, invoice matching and financial closeout.
+  gstRegistrationPeriods            GstRegistrationPeriod[]
+  contractorSupplierLinks           ContractorSupplierLink[]
+  maintenanceCompletionPolicies     MaintenanceCompletionPolicy[]
+  maintenanceCompletionRequirements MaintenanceCompletionRequirement[]
+  workOrderAttachments              WorkOrderAttachment[]
+  workOrderSubmissions              WorkOrderSubmission[]
+  workOrderSubmissionTokens         WorkOrderSubmissionToken[]
+  workOrderCompletionAcceptances    WorkOrderCompletionAcceptance[]
+  workOrderRequirementExceptions    WorkOrderRequirementException[]
+  workOrderInvoiceMatches           WorkOrderInvoiceMatch[]
+  workOrderObligationExceptions     WorkOrderObligationException[]
+  workOrderFinancialCloseouts       WorkOrderFinancialCloseout[]
+  workOrderInvoiceExtractions       WorkOrderInvoiceExtraction[]
+  workOrderInvoiceExtractedFields   WorkOrderInvoiceExtractedField[]
+  workOrderInvoiceFieldCorrections  WorkOrderInvoiceFieldCorrection[]
+  maintenanceCompletionFeedback     MaintenanceCompletionFeedback[]
+
   @@map("organisations")
 }
 
@@ -289,6 +307,30 @@ model User {
   performedWorkOrderIssuanceDeliveryAttempts WorkOrderIssuanceDeliveryAttempt[]
   assessedWorkOrderCancellations             WorkOrderCancellationAssessment[]
   revokedWorkOrderDocumentAccessTokens       WorkOrderDocumentAccessToken[] @relation("WorkOrderDocumentAccessTokenRevokedBy")
+
+  /// M7 — maintenance completion, invoice matching and financial closeout.
+  recordedGstRegistrationPeriods          GstRegistrationPeriod[]           @relation("GstRegistrationPeriodRecordedBy")
+  linkedContractorSuppliers               ContractorSupplierLink[]          @relation("ContractorSupplierLinkLinkedBy")
+  endedContractorSupplierLinks            ContractorSupplierLink[]          @relation("ContractorSupplierLinkEndedBy")
+  updatedMaintenanceCompletionPolicies    MaintenanceCompletionPolicy[]     @relation("MaintenanceCompletionPolicyUpdatedBy")
+  uploadedWorkOrderAttachments            WorkOrderAttachment[]             @relation("WorkOrderAttachmentUploadedBy")
+  rejectedWorkOrderAttachments            WorkOrderAttachment[]             @relation("WorkOrderAttachmentRejectedBy")
+  submittedWorkOrderSubmissions           WorkOrderSubmission[]             @relation("WorkOrderSubmissionSubmittedBy")
+  reviewedWorkOrderSubmissions            WorkOrderSubmission[]             @relation("WorkOrderSubmissionReviewedBy")
+  createdWorkOrderSubmissionTokens        WorkOrderSubmissionToken[]        @relation("WorkOrderSubmissionTokenCreatedBy")
+  revokedWorkOrderSubmissionTokens        WorkOrderSubmissionToken[]        @relation("WorkOrderSubmissionTokenRevokedBy")
+  acceptedWorkOrderCompletions            WorkOrderCompletionAcceptance[]   @relation("WorkOrderCompletionAcceptanceAcceptedBy")
+  grantedWorkOrderRequirementExceptions   WorkOrderRequirementException[]   @relation("WorkOrderRequirementExceptionGrantedBy")
+  linkedWorkOrderInvoiceMatches           WorkOrderInvoiceMatch[]           @relation("WorkOrderInvoiceMatchLinkedBy")
+  unlinkedWorkOrderInvoiceMatches         WorkOrderInvoiceMatch[]           @relation("WorkOrderInvoiceMatchUnlinkedBy")
+  approvedWorkOrderInvoiceMatches         WorkOrderInvoiceMatch[]           @relation("WorkOrderInvoiceMatchApprovedBy")
+  approvedWorkOrderObligationExceptions   WorkOrderObligationException[]    @relation("WorkOrderObligationExceptionApprovedBy")
+  closedWorkOrderFinancialCloseouts       WorkOrderFinancialCloseout[]      @relation("WorkOrderFinancialCloseoutClosedBy")
+  requestedWorkOrderInvoiceExtractions    WorkOrderInvoiceExtraction[]      @relation("WorkOrderInvoiceExtractionRequestedBy")
+  acceptedWorkOrderInvoiceExtractedFields WorkOrderInvoiceExtractedField[]  @relation("WorkOrderInvoiceExtractedFieldAcceptedBy")
+  correctedWorkOrderInvoiceFields         WorkOrderInvoiceFieldCorrection[] @relation("WorkOrderInvoiceFieldCorrectionCorrectedBy")
+  maintenanceCompletionFeedback           MaintenanceCompletionFeedback[]
+  reversedSupplierInvoices                SupplierInvoice[]                 @relation("SupplierInvoiceReversedBy")
 
   @@map("users")
 }
@@ -598,6 +640,17 @@ model Property {
   committeeSubmissionPacks        CommitteeSubmissionPack[]
   committeeApprovalRequests       CommitteeApprovalRequest[]
 
+  /// M7 — maintenance completion, invoice matching and financial closeout.
+  gstRegistrationPeriods         GstRegistrationPeriod[]
+  contractorSupplierLinks        ContractorSupplierLink[]
+  maintenanceCompletionPolicies  MaintenanceCompletionPolicy[]
+  workOrderAttachments           WorkOrderAttachment[]
+  workOrderSubmissions           WorkOrderSubmission[]
+  workOrderCompletionAcceptances WorkOrderCompletionAcceptance[]
+  workOrderInvoiceMatches        WorkOrderInvoiceMatch[]
+  workOrderObligationExceptions  WorkOrderObligationException[]
+  workOrderFinancialCloseouts    WorkOrderFinancialCloseout[]
+
   @@unique([organisationId, code])
   @@index([organisationId])
   @@map("properties")
@@ -883,6 +936,9 @@ model FinancialConfiguration {
   supplierPayments           SupplierPayment[]
   supplierOpeningPositions   SupplierOpeningPosition[]
   migratedPeriodSummaryLines MigratedPeriodSummaryLine[]
+
+  /// M7 (ADR-035) — dated scheme GST registration.
+  gstRegistrationPeriods     GstRegistrationPeriod[]
 
   @@index([organisationId])
   @@map("financial_configurations")
@@ -1687,6 +1743,9 @@ model JournalEntry {
   /// application posting for.
   supplierPaymentAllocations SupplierPaymentAllocation[]
 
+  /// M7 (ADR-036 §4) — the supplier invoice this journal reversed, if any.
+  reversedSupplierInvoice SupplierInvoice? @relation("SupplierInvoiceReversalJournal")
+
   @@unique([propertyId, sourceType, sourceId, sourceEventVersion])
   @@index([organisationId])
   @@index([propertyId])
@@ -2248,6 +2307,9 @@ enum SupplierInvoiceStatus {
   PART_PAID
   PAID
   VOID
+  /// M7 (ADR-036 §4) — an APPROVED invoice reversed in full through
+  /// SupplierInvoiceService.reverse (reversal journal via the ledger service).
+  REVERSED
 }
 
 /// Mirrors ReceiptPaymentMethod exactly — no divergent vocabulary on the
@@ -2302,6 +2364,9 @@ model Supplier {
   payments               SupplierPayment[]
   openingPositions       SupplierOpeningPosition[]
 
+  /// M7 — explicit contractor ↔ supplier payment relationship (§5).
+  contractorLinks        ContractorSupplierLink[]
+
   @@unique([propertyId, name])
   @@index([organisationId])
   @@index([propertyId])
@@ -2346,6 +2411,22 @@ model SupplierInvoice {
   createdByUserId          String?
   approvedByUserId         String?
   approvedAt               DateTime?
+  /// M7 (design §4.2) — invoiceNumber uppercased with non-alphanumerics
+  /// stripped; set on every create, backfilled by the M7 migration. Duplicate
+  /// detection key together with (propertyId, supplierId).
+  invoiceNumberNormalised  String?
+  /// M7 (ADR-035 §3) — set at approval; null for pre-M7 approvals (never
+  /// backfilled).
+  gstTreatment             SupplierInvoiceGstTreatment?
+  /// M7 (ADR-035 §3) — the amount debited to the expense account at
+  /// approval (= budget-basis amount). totalAmount = recognisedExpenseAmount
+  /// + (RECOVERABLE ? gstAmount : 0).
+  recognisedExpenseAmount  Decimal?              @db.Decimal(12, 2)
+  /// M7 (ADR-036 §4) — full reversal of an APPROVED invoice.
+  reversalJournalEntryId   String?               @unique
+  reversedAt               DateTime?
+  reversedByUserId         String?
+  reversalReason           String?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -2360,11 +2441,17 @@ model SupplierInvoice {
   createdByUser          User?                       @relation("SupplierInvoiceCreatedBy", fields: [createdByUserId], references: [id])
   approvedByUser         User?                       @relation("SupplierInvoiceApprovedBy", fields: [approvedByUserId], references: [id])
   allocations            SupplierPaymentAllocation[]
+  reversalJournalEntry   JournalEntry?               @relation("SupplierInvoiceReversalJournal", fields: [reversalJournalEntryId], references: [id])
+  reversedByUser         User?                       @relation("SupplierInvoiceReversedBy", fields: [reversedByUserId], references: [id])
+  workOrderMatch         WorkOrderInvoiceMatch?
+  workOrderObligationException WorkOrderObligationException?
+  convertedFromSubmission WorkOrderSubmission?       @relation("WorkOrderSubmissionConvertedInvoice")
 
   @@index([organisationId])
   @@index([propertyId])
   @@index([supplierId])
   @@index([financialFundId])
+  @@index([propertyId, supplierId, invoiceNumberNormalised])
   @@map("supplier_invoices")
 }
 
@@ -3851,6 +3938,36 @@ enum ActivityEventType {
   WORK_ORDER_DOCUMENT_GENERATION_FAILED
   WORK_ORDER_DOCUMENT_ACCESSED
   WORK_ORDER_DOCUMENT_ACCESS_REVOKED
+  /// M7 — Maintenance completion, invoice matching and financial closeout
+  /// (maintenance-m7-architecture-design.md §4.1).
+  WORK_ORDER_PROGRESS_RECORDED
+  WORK_ORDER_FEEDBACK_REQUESTED
+  WORK_ORDER_SUBMISSION_LINK_REVOKED
+  WORK_ORDER_COMPLETION_SUBMITTED
+  WORK_ORDER_COMPLETION_CHANGES_REQUESTED
+  WORK_ORDER_COMPLETION_ACCEPTED
+  WORK_ORDER_EVIDENCE_ADDED
+  WORK_ORDER_EVIDENCE_REJECTED
+  WORK_ORDER_REQUIREMENT_EXCEPTION_GRANTED
+  WORK_ORDER_INVOICE_RECEIVED
+  WORK_ORDER_INVOICE_LINKED
+  WORK_ORDER_INVOICE_UNLINKED
+  WORK_ORDER_INVOICE_MATCH_EVALUATED
+  WORK_ORDER_INVOICE_APPROVED
+  WORK_ORDER_INVOICE_REJECTED
+  WORK_ORDER_INVOICE_REVERSED
+  WORK_ORDER_OBLIGATION_EXCEPTION_APPROVED
+  PURCHASE_COMMITMENT_VALUATION_CORRECTED
+  PURCHASE_COMMITMENT_REOPENED
+  WORK_ORDER_FINANCIAL_CLOSEOUT
+  SUPPLIER_INVOICE_REVERSED
+  CONTRACTOR_SUPPLIER_LINKED
+  CONTRACTOR_SUPPLIER_UNLINKED
+  GST_REGISTRATION_DECLARED
+  WORK_ORDER_INVOICE_EXTRACTION_STARTED
+  WORK_ORDER_INVOICE_EXTRACTION_COMPLETED
+  WORK_ORDER_INVOICE_EXTRACTION_FAILED
+  MAINTENANCE_COMPLETION_FEEDBACK_RECEIVED
 }
 
 // --- Resident invitations (Slice 2 / M6.5) ---
@@ -3994,6 +4111,9 @@ model MaintenanceRequest {
 
   /// M5 — AI Quotation Intelligence.
   quoteComparisonSummaries QuoteComparisonSummary[]
+
+  /// M7 — optional reporter completion feedback (§18.5).
+  completionFeedback MaintenanceCompletionFeedback[]
 
   @@index([organisationId])
   @@index([propertyId])
@@ -4175,6 +4295,18 @@ model WorkOrder {
   /// order, oldest first by version.
   issuanceDocuments  WorkOrderIssuanceDocument[]
   documentAccessTokens WorkOrderDocumentAccessToken[]
+
+  /// M7 — completion, invoices and financial closeout (design §4.3).
+  attachments            WorkOrderAttachment[]
+  submissions            WorkOrderSubmission[]
+  submissionTokens       WorkOrderSubmissionToken[]
+  completionAcceptance   WorkOrderCompletionAcceptance?
+  requirementExceptions  WorkOrderRequirementException[]
+  invoiceMatches         WorkOrderInvoiceMatch[]
+  obligationExceptions   WorkOrderObligationException[]
+  financialCloseout      WorkOrderFinancialCloseout?
+  invoiceExtractions     WorkOrderInvoiceExtraction[]
+  completionFeedback     MaintenanceCompletionFeedback[]
 
   @@index([organisationId])
   @@index([propertyId])
@@ -4400,6 +4532,11 @@ model Contractor {
   /// addressed to this contractor.
   workOrderIssuanceDeliveryAttempts WorkOrderIssuanceDeliveryAttempt[]
   workOrderDocumentAccessTokens     WorkOrderDocumentAccessToken[]
+
+  /// M7 — contractor ↔ supplier payment relationship and submissions.
+  supplierLinks        ContractorSupplierLink[]
+  workOrderSubmissions WorkOrderSubmission[]
+  submissionTokens     WorkOrderSubmissionToken[]
 
   @@unique([organisationId, email])
   @@index([organisationId])
@@ -5509,6 +5646,12 @@ model WorkOrderVariation {
 
   description  String
   amountDelta  Decimal @db.Decimal(10, 2)
+  /// M7 (ADR-035 §4) — optional GST breakout of amountDelta. When both are
+  /// set, amountDeltaExclGst + gstAmountDelta = amountDelta exactly
+  /// (schema-validated). Required for a GST_EXCLUSIVE commitment / a
+  /// REGISTERED scheme (VARIATION_GST_BREAKOUT_REQUIRED).
+  amountDeltaExclGst Decimal? @db.Decimal(10, 2)
+  gstAmountDelta     Decimal? @db.Decimal(10, 2)
   /// Always the Work Order's own currencyCode at creation — a variation can
   /// never introduce a second currency into one Work Order's commercial
   /// picture.
@@ -5669,6 +5812,11 @@ enum PurchaseCommitmentEventType {
   /// and the amount exceeded available budget but an authorised override
   /// (financials.approve + mandatory reason) let it through anyway.
   OVERRIDE_APPLIED
+  /// M7 (ADR-036 §5) — a work-order invoice reversal before closeout restores
+  /// the consumed amount (sourceType SUPPLIER_INVOICE_REVERSAL).
+  CONSUMPTION_REVERSED
+  /// M7 (ADR-036 §2) — a CLOSED commitment reopened by an obligation exception.
+  REOPENED
 }
 
 /// See this section's doc comment for the three load-bearing decisions
@@ -5715,6 +5863,11 @@ model PurchaseCommitment {
   /// its work order is maintenance-linked — see PurchaseCommitmentService.
   origin                  PurchaseCommitmentOrigin @default(MANUAL)
   currencyCode            String
+  /// M7 (ADR-035 §4) — the budget valuation basis of committedAmount /
+  /// consumedAmount / releasedAmount. Every pre-M7 row was backfilled
+  /// GST_INCLUSIVE (what M6 actually committed: the GST-inclusive quote
+  /// total) — no event written, no amount changed.
+  valuationBasis          PurchaseCommitmentValuationBasis @default(GST_INCLUSIVE)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -5727,6 +5880,7 @@ model PurchaseCommitment {
   workOrder              WorkOrder                 @relation(fields: [workOrderId], references: [id])
   events                 PurchaseCommitmentEvent[]
   cancellationAssessments WorkOrderCancellationAssessment[]
+  financialCloseouts      WorkOrderFinancialCloseout[]
 
   @@index([organisationId])
   @@index([propertyId])
@@ -6767,6 +6921,10 @@ enum ProcessingJobType {
   /// is still the latest version) delivers one PENDING work order issuance
   /// document version from its frozen snapshot.
   WORK_ORDER_DOCUMENT_GENERATION
+  /// M7 (design §17) — AI-assisted extraction of a work order supplier invoice
+  /// document (WorkOrderAttachment kind SUPPLIER_INVOICE). Writes only the
+  /// WorkOrderInvoiceExtraction tables.
+  WORK_ORDER_INVOICE_EXTRACTION
 }
 
 enum ProcessingJobStatus {
@@ -7028,4 +7186,599 @@ model WorkOrderCancellationAssessment {
   @@index([propertyId])
   @@index([purchaseCommitmentId])
   @@map("work_order_cancellation_assessments")
+}
+
+// --- Maintenance M7: completion, invoice matching and financial closeout ---
+// See docs/architecture/maintenance-m7-architecture-design.md (§4) and
+// ADR-035 / ADR-036. Every table here is insert-only or status-flipped with
+// write-once fields; no M7 service deletes a row.
+
+/// ADR-035 §2 — scheme GST registration on a date. No covering period =
+/// NOT_DECLARED (legacy posting for unlinked invoices).
+enum GstRegistrationStatus {
+  REGISTERED
+  NOT_REGISTERED
+}
+
+/// ADR-035 §3 — how an approved supplier invoice's GST was treated.
+enum SupplierInvoiceGstTreatment {
+  RECOVERABLE
+  NOT_RECOVERABLE
+  NO_GST
+}
+
+/// ADR-035 §4 — the budget valuation basis of a purchase commitment.
+enum PurchaseCommitmentValuationBasis {
+  GST_INCLUSIVE
+  GST_EXCLUSIVE
+}
+
+enum WorkOrderInvoiceKind {
+  DEPOSIT
+  PROGRESS
+  FINAL
+  CANCELLATION_CHARGE
+  RETAINED_OBLIGATION
+}
+
+enum WorkOrderInvoiceIntakeChannel {
+  STAFF_ENTRY
+  CONTRACTOR_SUBMISSION
+  LINKED_EXISTING
+}
+
+enum WorkOrderInvoiceMatchStatus {
+  DRAFT
+  APPROVED
+  REJECTED
+  REVERSED
+  UNLINKED
+}
+
+enum WorkOrderAttachmentKind {
+  PROGRESS_PHOTO
+  COMPLETION_PHOTO
+  COMPLIANCE_CERTIFICATE
+  WARRANTY
+  INSPECTION_REPORT
+  COMPLETION_REPORT
+  OTHER_SUPPORTING
+  SUPPLIER_INVOICE
+}
+
+enum WorkOrderAttachmentStatus {
+  ACTIVE
+  REJECTED
+}
+
+enum WorkOrderSubmissionKind {
+  PROGRESS_UPDATE
+  COMPLETION_REPORT
+  INVOICE
+}
+
+enum WorkOrderSubmissionChannel {
+  CONTRACTOR_LINK
+  STAFF_RECORDED
+}
+
+enum WorkOrderSubmissionStatus {
+  RECEIVED
+  CHANGES_REQUESTED
+  ACCEPTED
+  SUPERSEDED
+  CONVERTED
+  REJECTED
+}
+
+enum WorkOrderSubmissionPurpose {
+  COMPLETION_FEEDBACK
+  INVOICE
+}
+
+enum CompletionRequirementExceptionPolicy {
+  NOT_ALLOWED
+  ALLOWED_WITH_AUTHORITY
+}
+
+/// ADR-035 — dated scheme GST registration. Insert-only except effectiveTo
+/// (set once when a later period supersedes it). Non-overlap enforced under
+/// the financial_configurations row lock (GstRegistrationService.declare).
+model GstRegistrationPeriod {
+  id                       String                @id @default(cuid())
+  organisationId           String
+  propertyId               String
+  financialConfigurationId String
+  status                   GstRegistrationStatus
+  effectiveFrom            DateTime              @db.Date
+  effectiveTo              DateTime?             @db.Date
+  reason                   String?
+  recordedByUserId         String
+  createdAt                DateTime              @default(now())
+
+  organisation           Organisation           @relation(fields: [organisationId], references: [id])
+  property               Property               @relation(fields: [propertyId], references: [id])
+  financialConfiguration FinancialConfiguration @relation(fields: [financialConfigurationId], references: [id])
+  recordedBy             User                   @relation("GstRegistrationPeriodRecordedBy", fields: [recordedByUserId], references: [id])
+
+  @@index([organisationId])
+  @@index([propertyId, effectiveFrom])
+  @@map("gst_registration_periods")
+}
+
+/// Design §5 — the reusable contractor (org-scoped) ↔ supplier
+/// (property-scoped) payment relationship. Created only by staff with
+/// financials.manage; never inferred. At most one ACTIVE link per
+/// (contractorId, propertyId): partial unique index WHERE "endedAt" IS NULL
+/// (raw SQL in the migration).
+model ContractorSupplierLink {
+  id             String    @id @default(cuid())
+  organisationId String
+  propertyId     String
+  contractorId   String
+  supplierId     String
+  linkedByUserId String
+  linkedAt       DateTime  @default(now())
+  endedAt        DateTime?
+  endedByUserId  String?
+  endReason      String?
+
+  organisation Organisation @relation(fields: [organisationId], references: [id])
+  property     Property     @relation(fields: [propertyId], references: [id])
+  contractor   Contractor   @relation(fields: [contractorId], references: [id])
+  supplier     Supplier     @relation(fields: [supplierId], references: [id])
+  linkedBy     User         @relation("ContractorSupplierLinkLinkedBy", fields: [linkedByUserId], references: [id])
+  endedBy      User?        @relation("ContractorSupplierLinkEndedBy", fields: [endedByUserId], references: [id])
+
+  @@index([organisationId])
+  @@index([contractorId])
+  @@index([supplierId])
+  @@index([propertyId])
+  @@map("contractor_supplier_links")
+}
+
+/// Design §6 — completion policy. One organisation-level row (propertyId
+/// null; partial unique index, raw SQL) and at most one per property. A
+/// property row REPLACES the organisation row entirely.
+model MaintenanceCompletionPolicy {
+  id                         String   @id @default(cuid())
+  organisationId             String
+  propertyId                 String?
+  notifyReporterOnAcceptance Boolean  @default(true)
+  requestReporterFeedback    Boolean  @default(false)
+  depositInvoicesPermitted   Boolean  @default(false)
+  updatedByUserId            String
+  createdAt                  DateTime @default(now())
+  updatedAt                  DateTime @updatedAt
+
+  organisation Organisation                       @relation(fields: [organisationId], references: [id])
+  property     Property?                          @relation(fields: [propertyId], references: [id])
+  updatedBy    User                               @relation("MaintenanceCompletionPolicyUpdatedBy", fields: [updatedByUserId], references: [id])
+  requirements MaintenanceCompletionRequirement[]
+
+  @@unique([organisationId, propertyId])
+  @@index([organisationId])
+  @@map("maintenance_completion_policies")
+}
+
+model MaintenanceCompletionRequirement {
+  id              String                               @id @default(cuid())
+  organisationId  String
+  policyId        String
+  /// null = every category. A category-specific row wins over a null row
+  /// for the same kind.
+  category        MaintenanceCategory?
+  /// SUPPLIER_INVOICE and PROGRESS_PHOTO are refused by the service (422).
+  kind            WorkOrderAttachmentKind
+  minimumCount    Int                                  @default(1)
+  mandatory       Boolean                              @default(true)
+  exceptionPolicy CompletionRequirementExceptionPolicy @default(NOT_ALLOWED)
+  description     String?
+
+  organisation Organisation                  @relation(fields: [organisationId], references: [id])
+  policy       MaintenanceCompletionPolicy   @relation(fields: [policyId], references: [id])
+  exceptions   WorkOrderRequirementException[]
+
+  @@unique([policyId, category, kind])
+  @@index([organisationId])
+  @@map("maintenance_completion_requirements")
+}
+
+/// Evidence and invoice documents for a work order. Storage reuses lib/s3;
+/// the server reads the object back at registration to verify size/magic
+/// bytes and compute sha256. Exactly one of uploadedByUserId /
+/// uploadedViaTokenId is set. rejected* fields are write-once.
+model WorkOrderAttachment {
+  id                 String                    @id @default(cuid())
+  organisationId     String
+  propertyId         String
+  workOrderId        String
+  kind               WorkOrderAttachmentKind
+  status             WorkOrderAttachmentStatus @default(ACTIVE)
+  storageKey         String                    @unique
+  fileName           String
+  contentType        String
+  fileSize           Int
+  sha256             String
+  description        String?
+  submissionId       String?
+  uploadedByUserId   String?
+  uploadedViaTokenId String?
+  rejectedAt         DateTime?
+  rejectedByUserId   String?
+  rejectionReason    String?
+  createdAt          DateTime                  @default(now())
+
+  organisation     Organisation              @relation(fields: [organisationId], references: [id])
+  property         Property                  @relation(fields: [propertyId], references: [id])
+  workOrder        WorkOrder                 @relation(fields: [workOrderId], references: [id])
+  submission       WorkOrderSubmission?      @relation(fields: [submissionId], references: [id])
+  uploadedBy       User?                     @relation("WorkOrderAttachmentUploadedBy", fields: [uploadedByUserId], references: [id])
+  uploadedViaToken WorkOrderSubmissionToken? @relation(fields: [uploadedViaTokenId], references: [id])
+  rejectedBy       User?                     @relation("WorkOrderAttachmentRejectedBy", fields: [rejectedByUserId], references: [id])
+  invoiceMatches   WorkOrderInvoiceMatch[]
+  invoiceExtraction WorkOrderInvoiceExtraction?
+
+  @@index([workOrderId])
+  @@index([organisationId, sha256])
+  @@index([submissionId])
+  @@map("work_order_attachments")
+}
+
+/// Contractor (link) or staff-recorded progress / completion / invoice
+/// submissions. INVOICE kind declared* values are contractor-declared and
+/// UNVERIFIED — a submission never creates a SupplierInvoice or journal;
+/// staff convert it (convertedSupplierInvoiceId).
+model WorkOrderSubmission {
+  id                         String                     @id @default(cuid())
+  organisationId             String
+  propertyId                 String
+  workOrderId                String
+  contractorId               String?
+  kind                       WorkOrderSubmissionKind
+  channel                    WorkOrderSubmissionChannel
+  status                     WorkOrderSubmissionStatus  @default(RECEIVED)
+  notes                      String?
+  reportedCompletedOn        DateTime?                  @db.Date
+  declaredInvoiceNumber      String?
+  declaredInvoiceDate        DateTime?                  @db.Date
+  declaredTotalAmount        Decimal?                   @db.Decimal(12, 2)
+  declaredGstAmount          Decimal?                   @db.Decimal(12, 2)
+  declaredCurrencyCode       String?
+  declaredInvoiceKind        WorkOrderInvoiceKind?
+  submittedViaTokenId        String?
+  submittedByUserId          String?
+  idempotencyKey             String?
+  /// sha256 of the canonical JSON body — replay check (same key + different
+  /// body → IDEMPOTENCY_KEY_REUSED).
+  requestFingerprint         String?
+  reviewedByUserId           String?
+  reviewedAt                 DateTime?
+  reviewNotes                String?
+  convertedSupplierInvoiceId String?                    @unique
+  createdAt                  DateTime                   @default(now())
+
+  organisation              Organisation              @relation(fields: [organisationId], references: [id])
+  property                  Property                  @relation(fields: [propertyId], references: [id])
+  workOrder                 WorkOrder                 @relation(fields: [workOrderId], references: [id])
+  contractor                Contractor?               @relation(fields: [contractorId], references: [id])
+  submittedViaToken         WorkOrderSubmissionToken? @relation(fields: [submittedViaTokenId], references: [id])
+  submittedBy               User?                     @relation("WorkOrderSubmissionSubmittedBy", fields: [submittedByUserId], references: [id])
+  reviewedBy                User?                     @relation("WorkOrderSubmissionReviewedBy", fields: [reviewedByUserId], references: [id])
+  convertedSupplierInvoice  SupplierInvoice?          @relation("WorkOrderSubmissionConvertedInvoice", fields: [convertedSupplierInvoiceId], references: [id])
+  attachments               WorkOrderAttachment[]
+  completionAcceptances     WorkOrderCompletionAcceptance[]
+  invoiceMatch              WorkOrderInvoiceMatch?
+
+  @@unique([submittedViaTokenId, idempotencyKey])
+  @@index([organisationId])
+  @@index([workOrderId, kind, createdAt])
+  @@map("work_order_submissions")
+}
+
+/// Design §8 — purpose-scoped, expiring, revocable external submission
+/// authority. Separate from (and never implied by) the M6 read-only
+/// WorkOrderDocumentAccessToken. Only the sha256 hash of the raw token is
+/// stored.
+model WorkOrderSubmissionToken {
+  id                       String                       @id @default(cuid())
+  organisationId           String
+  workOrderId              String
+  contractorId             String
+  tokenHash                String                       @unique
+  purposes                 WorkOrderSubmissionPurpose[]
+  message                  String?
+  expiresAt                DateTime
+  revokedAt                DateTime?
+  revokedReason            String?
+  revokedByUserId          String?
+  otpCodeHash              String?
+  otpExpiresAt             DateTime?
+  otpAttempts              Int                          @default(0)
+  otpRequestedAt           DateTime?
+  otpVerifiedAt            DateTime?
+  verifiedSessionHash      String?
+  verifiedSessionExpiresAt DateTime?
+  submissionCount          Int                          @default(0)
+  uploadCount              Int                          @default(0)
+  lastUsedAt               DateTime?
+  /// SENT | FAILED | SUPPRESSED — truthful; null = not attempted yet.
+  emailStatus              DeliveryAttemptStatus?
+  emailAttemptedAt         DateTime?
+  emailError               String?
+  createdByUserId          String
+  createdAt                DateTime                     @default(now())
+
+  organisation Organisation          @relation(fields: [organisationId], references: [id])
+  workOrder    WorkOrder             @relation(fields: [workOrderId], references: [id])
+  contractor   Contractor            @relation(fields: [contractorId], references: [id])
+  createdBy    User                  @relation("WorkOrderSubmissionTokenCreatedBy", fields: [createdByUserId], references: [id])
+  revokedBy    User?                 @relation("WorkOrderSubmissionTokenRevokedBy", fields: [revokedByUserId], references: [id])
+  submissions  WorkOrderSubmission[]
+  attachments  WorkOrderAttachment[]
+
+  @@index([workOrderId])
+  @@index([organisationId])
+  @@map("work_order_submission_tokens")
+}
+
+/// Design §3.1 — manager verification and acceptance; the only way a work
+/// order reaches COMPLETED from M7. Insert-only, one per work order.
+model WorkOrderCompletionAcceptance {
+  id                            String   @id @default(cuid())
+  organisationId                String
+  propertyId                    String
+  workOrderId                   String   @unique
+  submissionId                  String?
+  acceptedByUserId              String
+  acceptedAt                    DateTime @default(now())
+  notes                         String?
+  /// [{requirementId, kind, category, minimumCount, mandatory,
+  ///   satisfiedAttachmentIds[], exceptionId|null}]
+  requirementsSnapshot          Json
+  /// 'PROPERTY' | 'ORGANISATION' | 'NONE'
+  policySource                  String
+  contractorEligibilitySnapshot Json?
+
+  organisation Organisation         @relation(fields: [organisationId], references: [id])
+  property     Property             @relation(fields: [propertyId], references: [id])
+  workOrder    WorkOrder            @relation(fields: [workOrderId], references: [id])
+  submission   WorkOrderSubmission? @relation(fields: [submissionId], references: [id])
+  acceptedBy   User                 @relation("WorkOrderCompletionAcceptanceAcceptedBy", fields: [acceptedByUserId], references: [id])
+
+  @@index([organisationId])
+  @@map("work_order_completion_acceptances")
+}
+
+model WorkOrderRequirementException {
+  id              String                  @id @default(cuid())
+  organisationId  String
+  workOrderId     String
+  requirementId   String
+  kind            WorkOrderAttachmentKind
+  reason          String
+  grantedByUserId String
+  grantedAt       DateTime                @default(now())
+
+  organisation Organisation                     @relation(fields: [organisationId], references: [id])
+  workOrder    WorkOrder                        @relation(fields: [workOrderId], references: [id])
+  requirement  MaintenanceCompletionRequirement @relation(fields: [requirementId], references: [id])
+  grantedBy    User                             @relation("WorkOrderRequirementExceptionGrantedBy", fields: [grantedByUserId], references: [id])
+
+  @@unique([workOrderId, requirementId])
+  @@index([organisationId])
+  @@map("work_order_requirement_exceptions")
+}
+
+/// Design §9–§11 — the invoice ↔ work order financial relationship. One row
+/// per linked invoice. Approval/reversal fields are write-once.
+model WorkOrderInvoiceMatch {
+  id                           String                            @id @default(cuid())
+  organisationId               String
+  propertyId                   String
+  workOrderId                  String
+  supplierInvoiceId            String                            @unique
+  invoiceKind                  WorkOrderInvoiceKind
+  intakeChannel                WorkOrderInvoiceIntakeChannel
+  submissionId                 String?                           @unique
+  invoiceDocumentId            String?
+  declaredCurrencyCode         String
+  status                       WorkOrderInvoiceMatchStatus       @default(DRAFT)
+  lastEvaluatedAt              DateTime?
+  /// {status, findings[], summary} — informational cache; re-run on approve.
+  lastEvaluation               Json?
+  linkedByUserId               String
+  linkedAt                     DateTime                          @default(now())
+  unlinkedAt                   DateTime?
+  unlinkedByUserId             String?
+  unlinkReason                 String?
+  approvalIdempotencyKey       String?                           @unique
+  approvedAt                   DateTime?
+  approvedByUserId             String?
+  approvedBasisAmount          Decimal?                          @db.Decimal(14, 2)
+  approvedValuationBasis       PurchaseCommitmentValuationBasis?
+  commitmentConsumptionEventId String?                           @unique
+  acknowledgedWarnings         Json?
+  acknowledgementNote          String?
+  approvalSnapshot             Json?
+  reversedAt                   DateTime?
+  consumptionRestored          Boolean?
+  consumptionReversalEventId   String?                           @unique
+  createdAt                    DateTime                          @default(now())
+
+  organisation      Organisation         @relation(fields: [organisationId], references: [id])
+  property          Property             @relation(fields: [propertyId], references: [id])
+  workOrder         WorkOrder            @relation(fields: [workOrderId], references: [id])
+  supplierInvoice   SupplierInvoice      @relation(fields: [supplierInvoiceId], references: [id])
+  submission        WorkOrderSubmission? @relation(fields: [submissionId], references: [id])
+  invoiceDocument   WorkOrderAttachment? @relation(fields: [invoiceDocumentId], references: [id])
+  linkedBy          User                 @relation("WorkOrderInvoiceMatchLinkedBy", fields: [linkedByUserId], references: [id])
+  unlinkedBy        User?                @relation("WorkOrderInvoiceMatchUnlinkedBy", fields: [unlinkedByUserId], references: [id])
+  approvedBy        User?                @relation("WorkOrderInvoiceMatchApprovedBy", fields: [approvedByUserId], references: [id])
+
+  @@index([organisationId])
+  @@index([workOrderId, status])
+  @@map("work_order_invoice_matches")
+}
+
+/// ADR-036 §2 — cancelled work order: authorised additional obligation for
+/// one invoice. Insert-only.
+model WorkOrderObligationException {
+  id                String   @id @default(cuid())
+  organisationId    String
+  propertyId        String
+  workOrderId       String
+  supplierInvoiceId String   @unique
+  /// Server-computed shortfall (basis amount − outstanding).
+  amount            Decimal  @db.Decimal(14, 2)
+  reason            String
+  overrideReason    String?
+  approvedByUserId  String
+  approvedAt        DateTime @default(now())
+  commitmentEventId String   @unique
+
+  organisation    Organisation    @relation(fields: [organisationId], references: [id])
+  property        Property        @relation(fields: [propertyId], references: [id])
+  workOrder       WorkOrder       @relation(fields: [workOrderId], references: [id])
+  supplierInvoice SupplierInvoice @relation(fields: [supplierInvoiceId], references: [id])
+  approvedBy      User            @relation("WorkOrderObligationExceptionApprovedBy", fields: [approvedByUserId], references: [id])
+
+  @@index([organisationId])
+  @@index([workOrderId])
+  @@map("work_order_obligation_exceptions")
+}
+
+/// ADR-036 §6 — explicit, insert-only financial closeout. One per work order.
+model WorkOrderFinancialCloseout {
+  id                            String   @id @default(cuid())
+  organisationId                String
+  propertyId                    String
+  workOrderId                   String   @unique
+  purchaseCommitmentId          String?
+  releasedAmount                Decimal  @db.Decimal(14, 2)
+  releaseEventId                String?  @unique
+  noFurtherObligationsConfirmed Boolean
+  noFurtherInvoicesExpected     Boolean
+  checklistSnapshot             Json
+  notes                         String?
+  closedByUserId                String
+  closedAt                      DateTime @default(now())
+
+  organisation       Organisation        @relation(fields: [organisationId], references: [id])
+  property           Property            @relation(fields: [propertyId], references: [id])
+  workOrder          WorkOrder           @relation(fields: [workOrderId], references: [id])
+  purchaseCommitment PurchaseCommitment? @relation(fields: [purchaseCommitmentId], references: [id])
+  closedBy           User                @relation("WorkOrderFinancialCloseoutClosedBy", fields: [closedByUserId], references: [id])
+
+  @@index([organisationId])
+  @@index([propertyId])
+  @@map("work_order_financial_closeouts")
+}
+
+/// Design §17 — mirrors ContractorQuoteExtraction exactly, scoped to one
+/// work order supplier-invoice document (WorkOrderAttachment kind
+/// SUPPLIER_INVOICE). AI writes only these three tables.
+model WorkOrderInvoiceExtraction {
+  id                String                          @id @default(cuid())
+  organisationId    String
+  workOrderId       String
+  attachmentId      String                          @unique
+  status            ContractorQuoteExtractionStatus @default(PENDING)
+  requestedByUserId String
+  requestedAt       DateTime                        @default(now())
+  completedAt       DateTime?
+  failureReason     String?
+  /// Diagnostic only, by id — never a relation (same as the quote table).
+  processingJobId   String?
+  createdAt         DateTime                        @default(now())
+  updatedAt         DateTime                        @updatedAt
+
+  organisation Organisation                     @relation(fields: [organisationId], references: [id])
+  workOrder    WorkOrder                        @relation(fields: [workOrderId], references: [id])
+  attachment   WorkOrderAttachment              @relation(fields: [attachmentId], references: [id])
+  requestedBy  User                             @relation("WorkOrderInvoiceExtractionRequestedBy", fields: [requestedByUserId], references: [id])
+  fields       WorkOrderInvoiceExtractedField[]
+
+  @@index([organisationId])
+  @@index([workOrderId])
+  @@map("work_order_invoice_extractions")
+}
+
+/// Mirrors ContractorQuoteExtractedField exactly.
+model WorkOrderInvoiceExtractedField {
+  id                           String @id @default(cuid())
+  organisationId               String
+  workOrderInvoiceExtractionId String
+
+  fieldPath String
+  value     Json
+
+  confidenceScore Decimal                   @db.Decimal(3, 2)
+  confidence      ExtractionConfidenceLevel
+
+  sourceType ExtractionSourceType
+  sourcePage Int?
+  evidence   String?
+
+  extractionMethod String
+
+  currentValue Json
+
+  acceptedAt       DateTime?
+  acceptedByUserId String?
+
+  createdAt DateTime @default(now())
+
+  organisation Organisation                      @relation(fields: [organisationId], references: [id])
+  extraction   WorkOrderInvoiceExtraction        @relation(fields: [workOrderInvoiceExtractionId], references: [id])
+  acceptedBy   User?                             @relation("WorkOrderInvoiceExtractedFieldAcceptedBy", fields: [acceptedByUserId], references: [id])
+  corrections  WorkOrderInvoiceFieldCorrection[]
+
+  @@index([organisationId])
+  @@index([workOrderInvoiceExtractionId, fieldPath])
+  @@map("work_order_invoice_extracted_fields")
+}
+
+/// Append-only — mirrors ContractorQuoteFieldCorrection exactly.
+model WorkOrderInvoiceFieldCorrection {
+  id             String @id @default(cuid())
+  fieldId        String
+  organisationId String
+
+  previousValue Json
+  newValue      Json
+
+  correctedByUserId String
+  correctedAt       DateTime @default(now())
+  reason            String?
+
+  field        WorkOrderInvoiceExtractedField @relation(fields: [fieldId], references: [id])
+  organisation Organisation                   @relation(fields: [organisationId], references: [id])
+  correctedBy  User                           @relation("WorkOrderInvoiceFieldCorrectionCorrectedBy", fields: [correctedByUserId], references: [id])
+
+  @@index([fieldId])
+  @@map("work_order_invoice_field_corrections")
+}
+
+/// Design §18.5 — optional reporter feedback after completion acceptance.
+model MaintenanceCompletionFeedback {
+  id                   String   @id @default(cuid())
+  organisationId       String
+  maintenanceRequestId String
+  workOrderId          String
+  userId               String
+  /// 1–5 (validated by the schema layer).
+  rating               Int
+  comment              String?
+  createdAt            DateTime @default(now())
+
+  organisation       Organisation       @relation(fields: [organisationId], references: [id])
+  maintenanceRequest MaintenanceRequest @relation(fields: [maintenanceRequestId], references: [id])
+  workOrder          WorkOrder          @relation(fields: [workOrderId], references: [id])
+  user               User               @relation(fields: [userId], references: [id])
+
+  @@unique([maintenanceRequestId, userId])
+  @@index([organisationId])
+  @@index([workOrderId])
+  @@map("maintenance_completion_feedback")
 }

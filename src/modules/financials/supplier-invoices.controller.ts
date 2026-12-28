@@ -2,10 +2,12 @@ import type { Request, Response } from 'express';
 import { UnauthorizedError } from '../../errors/AppError.js';
 import { getPrismaClient } from '../../lib/prisma.js';
 import {
+  approveSupplierInvoiceSchema,
   bulkRecordMigratedSupplierInvoicesSchema,
   createMigratedSupplierInvoiceSchema,
   createSupplierInvoiceSchema,
   listSupplierInvoicesQuerySchema,
+  reverseSupplierInvoiceSchema,
 } from './supplier-invoices.schemas.js';
 import { SupplierInvoiceService } from './supplier-invoices.service.js';
 
@@ -49,13 +51,32 @@ export async function bulkRecordMigratedSupplierInvoices(req: Request, res: Resp
 
 export async function approveSupplierInvoice(req: Request, res: Response) {
   const auth = requireAuth(req);
+  // M7 — optional body; a work-order-linked invoice is delegated to the
+  // work order approval (same warning acknowledgement + Idempotency-Key).
+  const input = approveSupplierInvoiceSchema.parse(req.body ?? {});
+  const idempotencyKey = req.get('idempotency-key')?.trim() || undefined;
   const invoice = await supplierInvoiceService.approve(
     auth.organisationId,
     auth.userId,
     req.params.propertyId as string,
     req.params.invoiceId as string,
+    { ...input, idempotencyKey, auth },
   );
   res.status(201).json(invoice);
+}
+
+export async function reverseSupplierInvoice(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const input = reverseSupplierInvoiceSchema.parse(req.body);
+  const invoice = await supplierInvoiceService.reverse(
+    auth.organisationId,
+    auth.userId,
+    req.params.propertyId as string,
+    req.params.invoiceId as string,
+    input,
+    auth,
+  );
+  res.json(invoice);
 }
 
 export async function voidSupplierInvoice(req: Request, res: Response) {

@@ -66,6 +66,29 @@ export async function resetDb() {
     testPrisma.aiConversation.deleteMany(),
     testPrisma.activityEvent.deleteMany(),
     testPrisma.waslSignWebhookEvent.deleteMany(),
+    // M7 — every completion/invoice-matching/closeout table references
+    // work_orders (and some supplier_invoices, purchase_commitments,
+    // contractors, suppliers, maintenance_requests, properties), so all go
+    // before those below. Children first: corrections → fields →
+    // extractions → (matches, which reference attachments/submissions) →
+    // attachments → submissions → tokens; requirement exceptions →
+    // requirements → policies.
+    testPrisma.workOrderInvoiceFieldCorrection.deleteMany(),
+    testPrisma.workOrderInvoiceExtractedField.deleteMany(),
+    testPrisma.workOrderInvoiceExtraction.deleteMany(),
+    testPrisma.workOrderInvoiceMatch.deleteMany(),
+    testPrisma.workOrderObligationException.deleteMany(),
+    testPrisma.workOrderFinancialCloseout.deleteMany(),
+    testPrisma.workOrderCompletionAcceptance.deleteMany(),
+    testPrisma.workOrderRequirementException.deleteMany(),
+    testPrisma.maintenanceCompletionFeedback.deleteMany(),
+    testPrisma.workOrderAttachment.deleteMany(),
+    testPrisma.workOrderSubmission.deleteMany(),
+    testPrisma.workOrderSubmissionToken.deleteMany(),
+    testPrisma.maintenanceCompletionRequirement.deleteMany(),
+    testPrisma.maintenanceCompletionPolicy.deleteMany(),
+    testPrisma.contractorSupplierLink.deleteMany(),
+    testPrisma.gstRegistrationPeriod.deleteMany(),
     // M2 — purchase_commitment_events references purchase_commitments;
     // purchase_commitments references work_orders/financial_funds/
     // financial_budget_lines/financial_configurations — both must go

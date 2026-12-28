@@ -1,10 +1,12 @@
 import { z } from 'zod';
 import { createSupplierSchema, listSuppliersQuerySchema, updateSupplierSchema } from '../../modules/financials/suppliers.schemas.js';
 import {
+  approveSupplierInvoiceSchema,
   bulkRecordMigratedSupplierInvoicesSchema,
   createMigratedSupplierInvoiceSchema,
   createSupplierInvoiceSchema,
   listSupplierInvoicesQuerySchema,
+  reverseSupplierInvoiceSchema,
 } from '../../modules/financials/supplier-invoices.schemas.js';
 import {
   bulkSetMigratedPeriodSummaryLinesSchema,
@@ -229,17 +231,54 @@ registry.registerPath({
   tags: [TAG],
   summary: 'Approves a DRAFT invoice — the first real producer of PostingRole.ACCOUNTS_PAYABLE.',
   description:
-    'Requires `financials.approve`. Posts Dr expenseAccount (ex-GST) [+ Dr GST_RECEIVABLE if gstAmount > 0] / ' +
-    'Cr ACCOUNTS_PAYABLE (total). Fails closed (409) if either role has no posting-profile account configured. ' +
-    'Rejected (409) if not DRAFT.',
+    'Requires `financials.approve`. Locks the invoice row. Posting follows the scheme GST registration on the invoice ' +
+    'date (M7 ADR-035 §3): REGISTERED or NOT_DECLARED (every pre-M7 property — unchanged) → Dr expenseAccount (ex-GST) ' +
+    '[+ Dr GST_RECEIVABLE if gstAmount > 0] / Cr ACCOUNTS_PAYABLE (total); NOT_REGISTERED or GST 0 → Dr expenseAccount ' +
+    '(total) / Cr ACCOUNTS_PAYABLE (total). Stores gstTreatment and recognisedExpenseAmount. Fails closed (409) if a ' +
+    'needed role has no posting-profile account. Rejected (409) if not DRAFT. **Work-order-linked invoices are delegated** ' +
+    'to POST /work-orders/{id}/invoices/{invoiceId}/approve (matching revalidated under the work order lock, commitment ' +
+    'consumed atomically): the optional body carries `acknowledgedWarningCodes`, and an `Idempotency-Key` header is ' +
+    'honoured; 409 INVOICE_MATCH_BLOCKED / MATCH_WARNINGS_NOT_ACKNOWLEDGED as on that route. 409 INVOICE_LINK_CHANGED ' +
+    'if the invoice was linked while being approved (retry).',
   security: SECURITY_CUSTOMER,
-  request: { params: invoiceIdPathParam },
+  request: {
+    params: invoiceIdPathParam,
+    headers: z.object({ 'Idempotency-Key': z.string().optional() }),
+    body: { required: false, content: { 'application/json': { schema: approveSupplierInvoiceSchema } } },
+  },
   responses: {
     201: jsonContent(supplierInvoiceSchema, 'Approved and posted.'),
     401: commonErrors[401],
     403: commonErrors[403],
     404: commonErrors[404],
     409: commonErrors[409],
+    422: commonErrors[422],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/properties/{propertyId}/financials/accounts-payable/invoices/{invoiceId}/reverse',
+  operationId: 'reverseSupplierInvoice',
+  tags: [TAG],
+  summary: 'Reverses (credits in full) an APPROVED, unpaid invoice — M7 ADR-036 §4.',
+  description:
+    'Requires `financials.approve`. Reverses the approval journal through the ledger subledger path (effectiveDate ' +
+    'defaults to today and must fall in an OPEN period; the original period is never reopened) and sets status ' +
+    'REVERSED with reversalJournalEntryId/reversedAt/reversedByUserId/reversalReason. 409 INVOICE_NOT_REVERSIBLE for ' +
+    'DRAFT/VOID/REVERSED/migrated invoices; 409 INVOICE_HAS_PAYMENTS when any payment allocation is APPLIED (reverse the ' +
+    'allocations first). A partial credit note is a reversal plus a replacement invoice. Work-order-linked invoices are ' +
+    'delegated to POST /work-orders/{id}/invoices/{invoiceId}/reverse (restores the commitment consumption before ' +
+    'financial closeout only).',
+  security: SECURITY_CUSTOMER,
+  request: { params: invoiceIdPathParam, body: { content: { 'application/json': { schema: reverseSupplierInvoiceSchema } } } },
+  responses: {
+    200: jsonContent(supplierInvoiceSchema, 'Reversed.'),
+    401: commonErrors[401],
+    403: commonErrors[403],
+    404: commonErrors[404],
+    409: commonErrors[409],
+    422: commonErrors[422],
   },
 });
 

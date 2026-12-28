@@ -4,6 +4,7 @@ import {
   type PrismaClient,
   type PurchaseCommitmentOrigin,
   type PurchaseCommitmentStatus,
+  type PurchaseCommitmentValuationBasis,
 } from '@prisma/client';
 import { ConflictError, ForbiddenError, GovernanceErrorCode, NotFoundError, ValidationError } from '../../errors/AppError.js';
 import { withPublicReference } from '../../lib/public-reference.js';
@@ -47,6 +48,21 @@ import { BudgetAvailabilityService } from './budget-availability.service.js';
  * legitimate path; the *WithinTransaction siblings used by issuance,
  * variation authorisation and the cancellation obligation assessment are
  * the only writers for them.
+ *
+ * M7 (maintenance-m7-architecture-design.md §2.3 D1, §7; ADR-035; ADR-036):
+ *  - every *WithinTransaction method is lock-then-read: `SELECT … FOR
+ *    UPDATE` on the commitment row first, then a fresh read — a decision is
+ *    never taken on a value read before the lock;
+ *  - lifecycle-managed commitments are NOT closed by consumption or an
+ *    adjustment reaching zero outstanding (financial closeout is the one
+ *    event that closes them — ADR-036 §3); manual commitments keep the
+ *    existing auto-close;
+ *  - the invoice-driven methods (consumeForInvoice / reverseInvoiceConsumption
+ *    / closeLifecycleCommitment / applyObligationException /
+ *    correctValuationBasis) are tx-composable only — no public route calls
+ *    them directly; the work order invoice/closeout services do, under the
+ *    canonical lock order (work_orders → … → purchase_commitments →
+ *    financial_configurations).
  */
 
 export interface PurchaseCommitmentEventView {
@@ -76,6 +92,8 @@ export interface PurchaseCommitmentView {
   outstandingAmount: string;
   status: PurchaseCommitmentStatus;
   origin: PurchaseCommitmentOrigin;
+  /** M7 (ADR-035 §4) — the budget valuation basis of every amount above. */
+  valuationBasis: PurchaseCommitmentValuationBasis;
   /** True when manual adjust/consume/release/cancel is refused — see this
    * module's doc comment. */
   lifecycleManaged: boolean;
@@ -95,6 +113,9 @@ export interface CreatePurchaseCommitmentInput {
   financialFundId?: string;
   amount: string;
   overrideReason?: string;
+  /** M7 (ADR-035 §4) — defaults to GST_INCLUSIVE (the M6 behaviour). Set by
+   * issuance from the scheme's GST registration on the issuance date. */
+  valuationBasis?: PurchaseCommitmentValuationBasis;
 }
 
 /** Where a commitment event came from — recorded on PurchaseCommitmentEvent
@@ -183,6 +204,28 @@ const COMMITMENT_INCLUDE = {
 
 type CommitmentWithEvents = Prisma.PurchaseCommitmentGetPayload<{ include: typeof COMMITMENT_INCLUDE }>;
 
+const LOCKED_COMMITMENT_INCLUDE = {
+  workOrder: { select: { maintenanceRequestId: true } },
+} satisfies Prisma.PurchaseCommitmentInclude;
+
+type LockedCommitment = Prisma.PurchaseCommitmentGetPayload<{ include: typeof LOCKED_COMMITMENT_INCLUDE }>;
+
+/** M7 — the event source keys of the invoice-driven methods (ADR-036). */
+export const COMMITMENT_SOURCE = {
+  SUPPLIER_INVOICE: 'SUPPLIER_INVOICE',
+  SUPPLIER_INVOICE_REVERSAL: 'SUPPLIER_INVOICE_REVERSAL',
+  WORK_ORDER_FINANCIAL_CLOSEOUT: 'WORK_ORDER_FINANCIAL_CLOSEOUT',
+  OBLIGATION_EXCEPTION: 'OBLIGATION_EXCEPTION',
+  VALUATION_BASIS_CORRECTION: 'VALUATION_BASIS_CORRECTION',
+} as const;
+
+/** ADR-036 §3 — a lifecycle-managed commitment stays OPEN at zero
+ * outstanding until financial closeout; a manual one auto-closes. */
+function statusAfterReduction(commitment: LockedCommitment, newOutstanding: Prisma.Decimal): PurchaseCommitmentStatus {
+  if (isLifecycleManaged(commitment)) return 'OPEN';
+  return newOutstanding.lessThanOrEqualTo(0) ? 'CLOSED' : 'OPEN';
+}
+
 function outstandingOf(commitment: {
   committedAmount: Prisma.Decimal;
   consumedAmount: Prisma.Decimal;
@@ -206,6 +249,7 @@ function toView(commitment: CommitmentWithEvents, overBudgetWarning = false): Pu
     outstandingAmount: outstandingOf(commitment).toFixed(2),
     status: commitment.status,
     origin: commitment.origin,
+    valuationBasis: commitment.valuationBasis,
     lifecycleManaged: isLifecycleManaged(commitment),
     currencyCode: commitment.currencyCode,
     overBudgetWarning,
@@ -230,6 +274,50 @@ export class PurchaseCommitmentService {
   constructor(private readonly prisma: PrismaClient) {
     this.authz = new AuthorizationService(prisma);
     this.availability = new BudgetAvailabilityService(prisma);
+  }
+
+  /**
+   * M7 D1 — lock-then-read. Takes the commitment row lock FIRST, then reads
+   * the row fresh (READ COMMITTED: the read sees every write committed
+   * before the lock was granted). Callers must never decide on a value read
+   * before this call.
+   */
+  private async lockCommitment(
+    tx: Prisma.TransactionClient,
+    organisationId: string,
+    id: string,
+  ): Promise<LockedCommitment> {
+    const locked = await tx.$queryRaw<{ id: string }[]>`
+      SELECT id FROM "purchase_commitments" WHERE id = ${id} AND "organisationId" = ${organisationId} FOR UPDATE`;
+    if (locked.length === 0) throw new NotFoundError('Purchase commitment not found');
+    return tx.purchaseCommitment.findUniqueOrThrow({ where: { id }, include: LOCKED_COMMITMENT_INCLUDE });
+  }
+
+  /** Canonical order: purchase_commitments → financial_configurations. */
+  private async lockConfiguration(tx: Prisma.TransactionClient, propertyId: string): Promise<void> {
+    const configuration = await tx.financialConfiguration.findUnique({ where: { propertyId }, select: { id: true } });
+    if (configuration) {
+      await tx.$queryRaw`SELECT id FROM "financial_configurations" WHERE id = ${configuration.id} FOR UPDATE`;
+    }
+  }
+
+  private async findSourceEvent(
+    tx: Prisma.TransactionClient,
+    purchaseCommitmentId: string,
+    sourceType: string,
+    sourceId: string,
+    sourceEventVersion = 1,
+  ) {
+    return tx.purchaseCommitmentEvent.findUnique({
+      where: {
+        purchaseCommitmentId_sourceType_sourceId_sourceEventVersion: {
+          purchaseCommitmentId,
+          sourceType,
+          sourceId,
+          sourceEventVersion,
+        },
+      },
+    });
   }
 
   async get(organisationId: string, id: string): Promise<PurchaseCommitmentView> {
@@ -529,6 +617,7 @@ export class PurchaseCommitmentService {
           committedAmount: amount,
           currencyCode: workOrder.currencyCode,
           origin,
+          valuationBasis: input.valuationBasis ?? 'GST_INCLUSIVE',
         },
       }),
     );
@@ -621,17 +710,12 @@ export class PurchaseCommitmentService {
     }
     const source = options.source ?? { sourceType: 'MANUAL', sourceId: randomUUID() };
 
-    const commitment = await tx.purchaseCommitment.findFirst({ where: { id, organisationId } });
-    if (!commitment) throw new NotFoundError('Purchase commitment not found');
+    // M7 D1 — lock first, then read; then the configuration lock (canonical order).
+    const commitment = await this.lockCommitment(tx, organisationId, id);
     if (commitment.status !== 'OPEN') {
       throw new ConflictError(`This commitment is ${commitment.status} and can no longer be adjusted.`);
     }
-    await tx.$queryRaw`SELECT id FROM "purchase_commitments" WHERE id = ${commitment.id} FOR UPDATE`;
-
-    const configuration = await tx.financialConfiguration.findUnique({ where: { propertyId: commitment.propertyId } });
-    if (configuration) {
-      await tx.$queryRaw`SELECT id FROM "financial_configurations" WHERE id = ${configuration.id} FOR UPDATE`;
-    }
+    await this.lockConfiguration(tx, commitment.propertyId);
 
     const newOutstanding = outstandingOf(commitment).plus(deltaAmount);
     if (newOutstanding.lessThan(0)) {
@@ -662,7 +746,7 @@ export class PurchaseCommitmentService {
       where: { id: commitment.id },
       data: {
         committedAmount: commitment.committedAmount.plus(deltaAmount),
-        status: newOutstanding.lessThanOrEqualTo(0) ? 'CLOSED' : 'OPEN',
+        status: statusAfterReduction(commitment, newOutstanding),
       },
     });
 
@@ -724,20 +808,10 @@ export class PurchaseCommitmentService {
 
     await this.prisma.$transaction(async (tx) => {
       await this.assertManualMutationAllowed(tx, organisationId, id, 'consume');
-      const commitment = await tx.purchaseCommitment.findFirst({ where: { id, organisationId } });
-      if (!commitment) throw new NotFoundError('Purchase commitment not found');
-      await tx.$queryRaw`SELECT id FROM "purchase_commitments" WHERE id = ${commitment.id} FOR UPDATE`;
+      // M7 D1 — lock first, then read.
+      const commitment = await this.lockCommitment(tx, organisationId, id);
 
-      const existingEvent = await tx.purchaseCommitmentEvent.findUnique({
-        where: {
-          purchaseCommitmentId_sourceType_sourceId_sourceEventVersion: {
-            purchaseCommitmentId: commitment.id,
-            sourceType,
-            sourceId,
-            sourceEventVersion,
-          },
-        },
-      });
+      const existingEvent = await this.findSourceEvent(tx, commitment.id, sourceType, sourceId, sourceEventVersion);
       if (existingEvent) return; // already applied — idempotent no-op
 
       if (commitment.status !== 'OPEN') {
@@ -753,7 +827,7 @@ export class PurchaseCommitmentService {
 
       await tx.purchaseCommitment.update({
         where: { id: commitment.id },
-        data: { consumedAmount: newConsumed, status: newOutstanding.lessThanOrEqualTo(0) ? 'CLOSED' : 'OPEN' },
+        data: { consumedAmount: newConsumed, status: statusAfterReduction(commitment, newOutstanding) },
       });
 
       await tx.purchaseCommitmentEvent.create({
@@ -827,22 +901,12 @@ export class PurchaseCommitmentService {
      */
     sourceId: string,
   ): Promise<void> {
-    const commitment = await tx.purchaseCommitment.findFirst({ where: { id: commitmentId, organisationId } });
-    if (!commitment) throw new NotFoundError('Purchase commitment not found');
-    await tx.$queryRaw`SELECT id FROM "purchase_commitments" WHERE id = ${commitment.id} FOR UPDATE`;
+    // M7 D1 — lock first, then read.
+    const commitment = await this.lockCommitment(tx, organisationId, commitmentId);
 
     const sourceType = 'WORK_ORDER_VARIATION';
     const sourceEventVersion = 1;
-    const existingEvent = await tx.purchaseCommitmentEvent.findUnique({
-      where: {
-        purchaseCommitmentId_sourceType_sourceId_sourceEventVersion: {
-          purchaseCommitmentId: commitment.id,
-          sourceType,
-          sourceId,
-          sourceEventVersion,
-        },
-      },
-    });
+    const existingEvent = await this.findSourceEvent(tx, commitment.id, sourceType, sourceId, sourceEventVersion);
     if (existingEvent) return; // already applied — idempotent no-op
 
     if (commitment.status !== 'OPEN') {
@@ -858,7 +922,7 @@ export class PurchaseCommitmentService {
       where: { id: commitment.id },
       data: {
         committedAmount: commitment.committedAmount.plus(deltaAmount),
-        status: newOutstanding.lessThanOrEqualTo(0) ? 'CLOSED' : 'OPEN',
+        status: statusAfterReduction(commitment, newOutstanding),
       },
     });
 
@@ -911,17 +975,28 @@ export class PurchaseCommitmentService {
     input: ReleaseOrCancelPurchaseCommitmentInput,
     options: Pick<CommitmentWriteOptions, 'source'> = {},
   ): Promise<void> {
+    await this.releaseLockedWithinTransaction(tx, organisationId, auth, id, input, options);
+  }
+
+  /** releaseCommitmentWithinTransaction's body; returns the RELEASED event id. */
+  private async releaseLockedWithinTransaction(
+    tx: Prisma.TransactionClient,
+    organisationId: string,
+    auth: AuthContext,
+    id: string,
+    input: ReleaseOrCancelPurchaseCommitmentInput,
+    options: Pick<CommitmentWriteOptions, 'source'> = {},
+  ): Promise<{ eventId: string; amount: Prisma.Decimal }> {
     if (!input.reason.trim()) {
       throw new ValidationError('A release requires a reason.');
     }
     const source = options.source ?? { sourceType: 'MANUAL', sourceId: randomUUID() };
 
-    const commitment = await tx.purchaseCommitment.findFirst({ where: { id, organisationId } });
-    if (!commitment) throw new NotFoundError('Purchase commitment not found');
+    // M7 D1 — lock first, then read.
+    const commitment = await this.lockCommitment(tx, organisationId, id);
     if (commitment.status !== 'OPEN') {
       throw new ConflictError(`This commitment is ${commitment.status} and can no longer be released.`);
     }
-    await tx.$queryRaw`SELECT id FROM "purchase_commitments" WHERE id = ${commitment.id} FOR UPDATE`;
 
     const outstanding = outstandingOf(commitment);
     const amount = input.amount ? new Prisma.Decimal(input.amount) : outstanding;
@@ -940,7 +1015,7 @@ export class PurchaseCommitmentService {
       data: { releasedAmount: newReleased, status: newOutstanding.lessThanOrEqualTo(0) ? 'CLOSED' : 'OPEN' },
     });
 
-    await tx.purchaseCommitmentEvent.create({
+    const event = await tx.purchaseCommitmentEvent.create({
       data: {
         purchaseCommitmentId: commitment.id,
         organisationId,
@@ -963,6 +1038,7 @@ export class PurchaseCommitmentService {
       entityId: commitment.id,
       title: `Purchase commitment released: ${commitment.publicReference} (${amount.toFixed(2)})`,
     });
+    return { eventId: event.id, amount };
   }
 
   async cancelCommitment(
@@ -990,12 +1066,11 @@ export class PurchaseCommitmentService {
       throw new ValidationError('A cancellation requires a reason.');
     }
 
-    const commitment = await tx.purchaseCommitment.findFirst({ where: { id, organisationId } });
-    if (!commitment) throw new NotFoundError('Purchase commitment not found');
+    // M7 D1 — lock first, then read.
+    const commitment = await this.lockCommitment(tx, organisationId, id);
     if (commitment.status !== 'OPEN') {
       throw new ConflictError(`This commitment is already ${commitment.status}.`);
     }
-    await tx.$queryRaw`SELECT id FROM "purchase_commitments" WHERE id = ${commitment.id} FOR UPDATE`;
 
     const outstanding = outstandingOf(commitment);
 
@@ -1027,5 +1102,394 @@ export class PurchaseCommitmentService {
       entityId: commitment.id,
       title: `Purchase commitment cancelled: ${commitment.publicReference}`,
     });
+  }
+
+  // ---------------------------------------------------------------------
+  // M7 — invoice-driven, tx-composable methods (ADR-035, ADR-036). Callers
+  // hold the work order row lock (and the invoice lock where relevant)
+  // already; these take purchase_commitments → financial_configurations.
+  // ---------------------------------------------------------------------
+
+  /**
+   * ADR-036 §1 — consumes `amount` (the invoice's budget-basis amount, i.e.
+   * exactly what its approval debited to the expense account) in the SAME
+   * transaction as the invoice journal. Idempotent on (commitmentId,
+   * 'SUPPLIER_INVOICE', invoiceId, 1): a repeat returns the existing event.
+   * Requires OPEN and amount ≤ outstanding. A lifecycle-managed commitment
+   * stays OPEN at zero outstanding (closed only by financial closeout).
+   */
+  async consumeForInvoiceWithinTransaction(
+    tx: Prisma.TransactionClient,
+    organisationId: string,
+    commitmentId: string,
+    amount: Prisma.Decimal,
+    invoiceId: string,
+    actorUserId: string | null,
+  ): Promise<{ eventId: string }> {
+    if (amount.lessThanOrEqualTo(0)) {
+      throw new ValidationError('A consumption amount must be positive.');
+    }
+    const commitment = await this.lockCommitment(tx, organisationId, commitmentId);
+    const existing = await this.findSourceEvent(tx, commitment.id, COMMITMENT_SOURCE.SUPPLIER_INVOICE, invoiceId);
+    if (existing) return { eventId: existing.id };
+
+    if (commitment.status !== 'OPEN') {
+      throw new ConflictError(`This commitment is ${commitment.status} and can no longer be consumed.`);
+    }
+    const outstanding = outstandingOf(commitment);
+    if (amount.greaterThan(outstanding)) {
+      throw new ConflictError(
+        `This would consume more than the outstanding commitment (${outstanding.toFixed(2)}).`,
+      );
+    }
+    const newOutstanding = outstanding.minus(amount);
+    await tx.purchaseCommitment.update({
+      where: { id: commitment.id },
+      data: {
+        consumedAmount: commitment.consumedAmount.plus(amount),
+        status: statusAfterReduction(commitment, newOutstanding),
+      },
+    });
+    const event = await tx.purchaseCommitmentEvent.create({
+      data: {
+        purchaseCommitmentId: commitment.id,
+        organisationId,
+        propertyId: commitment.propertyId,
+        eventType: 'CONSUMED',
+        amount: amount.negated(),
+        performedByUserId: actorUserId,
+        sourceType: COMMITMENT_SOURCE.SUPPLIER_INVOICE,
+        sourceId: invoiceId,
+        sourceEventVersion: 1,
+      },
+    });
+    await recordActivity(tx, {
+      organisationId,
+      propertyId: commitment.propertyId,
+      actorUserId,
+      eventType: 'PURCHASE_COMMITMENT_CONSUMED',
+      entityType: 'PurchaseCommitment',
+      entityId: commitment.id,
+      title: `Purchase commitment consumed: ${commitment.publicReference} (${amount.toFixed(2)})`,
+    });
+    return { eventId: event.id };
+  }
+
+  /**
+   * ADR-036 §5 — a work-order invoice reversed BEFORE financial closeout:
+   * writes CONSUMPTION_REVERSED (+amount; source 'SUPPLIER_INVOICE_REVERSAL',
+   * invoiceId, 1) and decrements consumedAmount, so outstanding rises by
+   * exactly what actual falls by. Idempotent. Requires OPEN and amount ≤
+   * consumed. Never called after closeout (no silent restore).
+   */
+  async reverseInvoiceConsumptionWithinTransaction(
+    tx: Prisma.TransactionClient,
+    organisationId: string,
+    commitmentId: string,
+    amount: Prisma.Decimal,
+    invoiceId: string,
+    actorUserId: string | null,
+  ): Promise<{ eventId: string }> {
+    if (amount.lessThanOrEqualTo(0)) {
+      throw new ValidationError('A consumption reversal amount must be positive.');
+    }
+    const commitment = await this.lockCommitment(tx, organisationId, commitmentId);
+    const existing = await this.findSourceEvent(
+      tx,
+      commitment.id,
+      COMMITMENT_SOURCE.SUPPLIER_INVOICE_REVERSAL,
+      invoiceId,
+    );
+    if (existing) return { eventId: existing.id };
+
+    if (commitment.status !== 'OPEN') {
+      throw new ConflictError(
+        `This commitment is ${commitment.status}; a consumption cannot be restored to it.`,
+      );
+    }
+    if (amount.greaterThan(commitment.consumedAmount)) {
+      throw new ConflictError(
+        `Cannot restore more than the consumed amount (${commitment.consumedAmount.toFixed(2)}).`,
+      );
+    }
+    await tx.purchaseCommitment.update({
+      where: { id: commitment.id },
+      data: { consumedAmount: commitment.consumedAmount.minus(amount) },
+    });
+    const event = await tx.purchaseCommitmentEvent.create({
+      data: {
+        purchaseCommitmentId: commitment.id,
+        organisationId,
+        propertyId: commitment.propertyId,
+        eventType: 'CONSUMPTION_REVERSED',
+        amount,
+        reason: 'Supplier invoice reversed before financial closeout',
+        performedByUserId: actorUserId,
+        sourceType: COMMITMENT_SOURCE.SUPPLIER_INVOICE_REVERSAL,
+        sourceId: invoiceId,
+        sourceEventVersion: 1,
+      },
+    });
+    return { eventId: event.id };
+  }
+
+  /**
+   * ADR-036 §6 — financial closeout: releases the remaining outstanding
+   * (RELEASED, source 'WORK_ORDER_FINANCIAL_CLOSEOUT', closeoutId) and sets
+   * the commitment CLOSED. A commitment already CLOSED with nothing
+   * outstanding (e.g. an M6 cancellation that retained nothing) is a no-op
+   * release. CANCELLED is refused.
+   */
+  async closeLifecycleCommitmentWithinTransaction(
+    tx: Prisma.TransactionClient,
+    organisationId: string,
+    auth: AuthContext,
+    commitmentId: string,
+    closeoutId: string,
+    reason: string,
+  ): Promise<{ releasedAmount: Prisma.Decimal; releaseEventId: string | null }> {
+    const commitment = await this.lockCommitment(tx, organisationId, commitmentId);
+    if (commitment.status === 'CANCELLED') {
+      throw new ConflictError('This commitment was cancelled and cannot be closed out.');
+    }
+    const existing = await this.findSourceEvent(
+      tx,
+      commitment.id,
+      COMMITMENT_SOURCE.WORK_ORDER_FINANCIAL_CLOSEOUT,
+      closeoutId,
+    );
+    if (existing) {
+      return { releasedAmount: existing.amount.negated(), releaseEventId: existing.id };
+    }
+    const outstanding = outstandingOf(commitment);
+    let releasedAmount = new Prisma.Decimal(0);
+    let releaseEventId: string | null = null;
+    if (outstanding.greaterThan(0)) {
+      if (commitment.status !== 'OPEN') {
+        throw new ConflictError(`This commitment is ${commitment.status} and can no longer be released.`);
+      }
+      const released = await this.releaseLockedWithinTransaction(
+        tx,
+        organisationId,
+        auth,
+        commitment.id,
+        { amount: outstanding.toFixed(2), reason },
+        { source: { sourceType: COMMITMENT_SOURCE.WORK_ORDER_FINANCIAL_CLOSEOUT, sourceId: closeoutId } },
+      );
+      releasedAmount = released.amount;
+      releaseEventId = released.eventId;
+    }
+    await tx.purchaseCommitment.update({ where: { id: commitment.id }, data: { status: 'CLOSED' } });
+    return { releasedAmount, releaseEventId };
+  }
+
+  /**
+   * ADR-036 §2 — obligation exception on a cancelled work order: raises the
+   * committed amount by `amount` (the server-computed shortfall) so the one
+   * invoice it is tied to can be approved. Reopens a CLOSED commitment
+   * (REOPENED event) first; refuses CANCELLED. Runs the M2 over-budget gate
+   * (authorizeAgainstBudget → decideOverBudget; RESTRICT requires
+   * overrideReason + financials.approve). Idempotent on (commitmentId,
+   * 'OBLIGATION_EXCEPTION', exceptionId).
+   */
+  async applyObligationExceptionWithinTransaction(
+    tx: Prisma.TransactionClient,
+    organisationId: string,
+    auth: AuthContext,
+    commitmentId: string,
+    amount: Prisma.Decimal,
+    exceptionId: string,
+    reason: string,
+    overrideReason?: string,
+  ): Promise<{ eventId: string; overBudgetWarning: boolean; reopened: boolean }> {
+    if (!reason.trim()) {
+      throw new ValidationError('An obligation exception requires a reason.');
+    }
+    if (amount.lessThanOrEqualTo(0)) {
+      throw new ValidationError('An obligation exception amount must be positive.');
+    }
+    const commitment = await this.lockCommitment(tx, organisationId, commitmentId);
+    const existing = await this.findSourceEvent(tx, commitment.id, COMMITMENT_SOURCE.OBLIGATION_EXCEPTION, exceptionId);
+    if (existing) return { eventId: existing.id, overBudgetWarning: false, reopened: false };
+    if (commitment.status === 'CANCELLED') {
+      throw new ConflictError(
+        'This commitment was cancelled; an obligation exception cannot apply to it.',
+        undefined,
+        GovernanceErrorCode.OBLIGATION_EXCEPTION_NOT_APPLICABLE,
+      );
+    }
+    await this.lockConfiguration(tx, commitment.propertyId);
+
+    const newOutstanding = outstandingOf(commitment).plus(amount);
+    const { overBudgetWarning } = await this.authorizeAgainstBudget(
+      tx,
+      auth,
+      organisationId,
+      commitment.propertyId,
+      commitment.financialBudgetLineId,
+      newOutstanding,
+      overrideReason,
+      commitment.id,
+    );
+
+    const reopened = commitment.status === 'CLOSED';
+    if (reopened) {
+      await tx.purchaseCommitmentEvent.create({
+        data: {
+          purchaseCommitmentId: commitment.id,
+          organisationId,
+          propertyId: commitment.propertyId,
+          eventType: 'REOPENED',
+          amount: new Prisma.Decimal(0),
+          reason,
+          performedByUserId: auth.userId,
+          sourceType: COMMITMENT_SOURCE.OBLIGATION_EXCEPTION,
+          sourceId: `${exceptionId}:reopen`,
+        },
+      });
+      await recordActivity(tx, {
+        organisationId,
+        propertyId: commitment.propertyId,
+        actorUserId: auth.userId,
+        eventType: 'PURCHASE_COMMITMENT_REOPENED',
+        entityType: 'PurchaseCommitment',
+        entityId: commitment.id,
+        title: `Purchase commitment reopened: ${commitment.publicReference}`,
+        description: reason,
+      });
+    }
+
+    await tx.purchaseCommitment.update({
+      where: { id: commitment.id },
+      data: { committedAmount: commitment.committedAmount.plus(amount), status: 'OPEN' },
+    });
+    const event = await tx.purchaseCommitmentEvent.create({
+      data: {
+        purchaseCommitmentId: commitment.id,
+        organisationId,
+        propertyId: commitment.propertyId,
+        eventType: 'ADJUSTED',
+        amount,
+        reason,
+        performedByUserId: auth.userId,
+        sourceType: COMMITMENT_SOURCE.OBLIGATION_EXCEPTION,
+        sourceId: exceptionId,
+      },
+    });
+    if (overBudgetWarning && overrideReason) {
+      await tx.purchaseCommitmentEvent.create({
+        data: {
+          purchaseCommitmentId: commitment.id,
+          organisationId,
+          propertyId: commitment.propertyId,
+          eventType: 'OVERRIDE_APPLIED',
+          amount,
+          reason: overrideReason,
+          performedByUserId: auth.userId,
+          sourceType: COMMITMENT_SOURCE.OBLIGATION_EXCEPTION,
+          sourceId: `${exceptionId}:override`,
+        },
+      });
+    }
+    await recordActivity(tx, {
+      organisationId,
+      propertyId: commitment.propertyId,
+      actorUserId: auth.userId,
+      eventType: 'PURCHASE_COMMITMENT_ADJUSTED',
+      entityType: 'PurchaseCommitment',
+      entityId: commitment.id,
+      title: `Purchase commitment adjusted: ${commitment.publicReference} (${amount.toFixed(2)})`,
+      description: reason,
+    });
+    return { eventId: event.id, overBudgetWarning, reopened };
+  }
+
+  /**
+   * ADR-035 §5 — explicit, audited correction of a GST_INCLUSIVE commitment
+   * to GST_EXCLUSIVE: one ADJUSTED event (source 'VALUATION_BASIS_CORRECTION',
+   * commitmentId) of authorisedTotalExclGst − committedAmount, and the basis
+   * flips. Only while nothing is consumed; the value must lie in
+   * [floor(committed / 1.1, cent), committed] (GST content ≤ 1/11).
+   */
+  async correctValuationBasisWithinTransaction(
+    tx: Prisma.TransactionClient,
+    organisationId: string,
+    auth: AuthContext,
+    commitmentId: string,
+    authorisedTotalExclGst: Prisma.Decimal,
+    reason: string,
+  ): Promise<{ eventId: string; deltaAmount: Prisma.Decimal }> {
+    if (!reason.trim()) {
+      throw new ValidationError('A valuation basis correction requires a reason.');
+    }
+    const commitment = await this.lockCommitment(tx, organisationId, commitmentId);
+    if (commitment.valuationBasis === 'GST_EXCLUSIVE') {
+      throw new ConflictError(
+        'This commitment is already valued GST-exclusive.',
+        undefined,
+        GovernanceErrorCode.VALUATION_BASIS_CORRECTION_NOT_POSSIBLE,
+      );
+    }
+    if (commitment.consumedAmount.greaterThan(0)) {
+      throw new ConflictError(
+        'Invoices have already consumed this commitment on its GST-inclusive basis — refer the correction to the accountant.',
+        undefined,
+        GovernanceErrorCode.VALUATION_BASIS_CORRECTION_NOT_POSSIBLE,
+      );
+    }
+    if (commitment.status !== 'OPEN') {
+      throw new ConflictError(
+        `This commitment is ${commitment.status} and can no longer be corrected.`,
+        undefined,
+        GovernanceErrorCode.VALUATION_BASIS_CORRECTION_NOT_POSSIBLE,
+      );
+    }
+    await this.lockConfiguration(tx, commitment.propertyId);
+
+    const gross = commitment.committedAmount;
+    const floor = gross.dividedBy(new Prisma.Decimal('1.1')).toDecimalPlaces(2, Prisma.Decimal.ROUND_DOWN);
+    if (authorisedTotalExclGst.lessThan(floor) || authorisedTotalExclGst.greaterThan(gross)) {
+      throw new ValidationError(
+        `The GST-exclusive authorised total must lie between ${floor.toFixed(2)} and ${gross.toFixed(2)}.`,
+        { minimum: floor.toFixed(2), maximum: gross.toFixed(2) },
+        GovernanceErrorCode.VALUATION_BASIS_CORRECTION_OUT_OF_RANGE,
+      );
+    }
+    const deltaAmount = authorisedTotalExclGst.minus(gross);
+    if (outstandingOf(commitment).plus(deltaAmount).lessThan(0)) {
+      throw new ConflictError(
+        'This correction would make the outstanding commitment negative.',
+        undefined,
+        GovernanceErrorCode.VALUATION_BASIS_CORRECTION_NOT_POSSIBLE,
+      );
+    }
+    await tx.purchaseCommitment.update({
+      where: { id: commitment.id },
+      data: { committedAmount: gross.plus(deltaAmount), valuationBasis: 'GST_EXCLUSIVE' },
+    });
+    const event = await tx.purchaseCommitmentEvent.create({
+      data: {
+        purchaseCommitmentId: commitment.id,
+        organisationId,
+        propertyId: commitment.propertyId,
+        eventType: 'ADJUSTED',
+        amount: deltaAmount,
+        reason,
+        performedByUserId: auth.userId,
+        sourceType: COMMITMENT_SOURCE.VALUATION_BASIS_CORRECTION,
+        sourceId: commitment.id,
+      },
+    });
+    await recordActivity(tx, {
+      organisationId,
+      propertyId: commitment.propertyId,
+      actorUserId: auth.userId,
+      eventType: 'PURCHASE_COMMITMENT_VALUATION_CORRECTED',
+      entityType: 'PurchaseCommitment',
+      entityId: commitment.id,
+      title: `Purchase commitment valuation corrected to GST-exclusive: ${commitment.publicReference} (${deltaAmount.toFixed(2)})`,
+      description: reason,
+    });
+    return { eventId: event.id, deltaAmount };
   }
 }
