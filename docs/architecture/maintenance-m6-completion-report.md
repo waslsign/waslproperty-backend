@@ -415,7 +415,7 @@ Other limitations:
 The baseline was backend `8ee27f2` and frontend `9852af6`. The M6 commits are local only (not
 pushed):
 
-- Backend: COMMIT_BACKEND
+- Backend: `6000d42` (on top of `8ee27f2`), plus the follow-up commit that records this hash
 - Frontend: `c3137f2` (on top of `9852af6`)
 
 `docs/marketing/waslprop-capabilities-brochure/` (untracked, unrelated) is deliberately not
