@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { env } from '../../../../config/env.js';
 import { extractJsonFromModelResponse } from '../../../ai/providers/extract-json.js';
 import { getAiProvider } from '../../../ai/providers/provider-factory.js';
+import { ORGANISATION_AI_DISABLED_MESSAGE, isAiEnabledForOrganisation } from '../../../ai/organisation-ai.js';
 import { AiAuditService } from '../../../ai/audit/ai-audit.service.js';
 import type { ExtractedPage } from '../../../property-documents/extraction-provider.interface.js';
 import { assertWithinExtractionBudget } from './budget.js';
@@ -73,6 +74,10 @@ export async function interpretDocument(
   const provider = getAiProvider('ANALYSIS');
   if (!provider) {
     throw new InterpretationUnavailableError('AI provider is not configured/available');
+  }
+  // Re-checked when the job runs, not only when it was queued.
+  if (!(await isAiEnabledForOrganisation(prisma, input.organisationId))) {
+    throw new InterpretationUnavailableError(ORGANISATION_AI_DISABLED_MESSAGE);
   }
 
   const auditService = new AiAuditService(prisma);

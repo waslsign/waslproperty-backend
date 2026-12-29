@@ -52,12 +52,14 @@ import { authHeader, registerTestUser } from '../helpers/auth.js';
 
 const app = createApp();
 
-async function registerAuOrg(overrides: Parameters<typeof registerTestUser>[1] = {}) {
+async function registerAuOrg(overrides: Parameters<typeof registerTestUser>[1] = {}, { aiEnabled = true } = {}) {
   const session = await registerTestUser(app, overrides);
+  // Strata-plan analysis honours the organisation's AI setting, which
+  // defaults to off, so these tests turn it on unless a test says otherwise.
   const patchRes = await request(app)
     .patch('/api/v1/organisations/me')
     .set(authHeader(session.accessToken))
-    .send({ countryCode: 'AU' });
+    .send({ countryCode: 'AU', aiEnabled });
   expect(patchRes.status).toBe(200);
   return session;
 }
@@ -383,6 +385,15 @@ describe('Property Document Intelligence — analysis, review and confirmation',
     expect(settled.body.document.status).toBe('FAILED');
     expect(settled.body.classification.documentType).toBeNull();
     expect(interpretMock).not.toHaveBeenCalled();
+  });
+
+  it("never sends the document to AI when the organisation has AI turned off, and says why", async () => {
+    const owner = await registerAuOrg({}, { aiEnabled: false });
+    const documentId = await uploadDocument(owner.accessToken);
+    const settled = await waitForStatus(owner.accessToken, documentId, ['UPLOADED', 'ANALYSING']);
+    expect(settled.body.document.status).toBe('FAILED');
+    expect(interpretMock).not.toHaveBeenCalled();
+    expect(JSON.stringify(settled.body)).toContain('Wasl AI is turned off for this organisation');
   });
 
   it('marks analysis FAILED when AI interpretation never returns valid structured output', async () => {

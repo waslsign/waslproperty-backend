@@ -1,3 +1,4 @@
+import { ORGANISATION_AI_DISABLED_MESSAGE, isAiEnabledForOrganisation } from '../ai/organisation-ai.js';
 import type { PrismaClient } from '@prisma/client';
 import { env } from '../../config/env.js';
 import { getObjectBytes } from '../../lib/s3.js';
@@ -133,6 +134,13 @@ async function runPipeline(
 
   let rawInterpretation;
   try {
+    // The organisation's own AI setting gates the text interpretation and,
+    // because it runs only after it, the vision fallback too. Checked when
+    // the analysis runs, so a document queued before AI was turned off is
+    // never sent.
+    if (!(await isAiEnabledForOrganisation(prisma, organisationId))) {
+      throw new InterpretationUnavailableError(ORGANISATION_AI_DISABLED_MESSAGE);
+    }
     rawInterpretation = await interpretStrataPlan(extraction.pages);
   } catch (err) {
     if (err instanceof InterpretationUnavailableError || err instanceof InterpretationFailedError) {

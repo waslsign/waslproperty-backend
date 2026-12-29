@@ -11,7 +11,8 @@ import { deterministicConfidence, deriveConfidence } from './confidence.js';
 import { flattenRawInterpretation, pageConfidence, type FlatExtractedValue } from './extraction.types.js';
 import { parseCsvAsRecords } from './csv-parser.js';
 import { readXlsxAsRecords } from './xlsx-reader.js';
-import { interpretDocument } from './ai-interpreter.js';
+import { InterpretationUnavailableError, interpretDocument } from './ai-interpreter.js';
+import { ORGANISATION_AI_DISABLED_MESSAGE, isAiEnabledForOrganisation } from '../../../ai/organisation-ai.js';
 import { assertWithinExtractionBudget } from './budget.js';
 import { validateExtractedFields } from './validate.js';
 import { detectDocumentSimilarities } from './duplicate-detection.js';
@@ -120,8 +121,16 @@ function deterministicFieldsToWritten(
 }
 
 async function extractRegisteredStrataPlan(
+  prisma: PrismaClient,
+  document: OnboardingDocument,
   fileBytes: Buffer,
 ): Promise<{ fields: WrittenField[]; issues: Array<{ code: string; severity: string; message: string; field?: string }> }> {
+  // The organisation's own AI setting gates the interpretation and the
+  // vision fallback that follows it (interpretDocument checks the same for
+  // every other category).
+  if (!(await isAiEnabledForOrganisation(prisma, document.organisationId))) {
+    throw new InterpretationUnavailableError(ORGANISATION_AI_DISABLED_MESSAGE);
+  }
   const extraction = await extractionProvider.extract(fileBytes, env.DOCUMENT_ANALYSIS_MAX_PAGES);
   // Redacted copy for the AI call only — nsw-strata-plan/interpreter.ts
   // isn't modified (reused as-is, see this module's own top-of-file
@@ -226,7 +235,7 @@ export async function runExtraction(
   let extraIssues: Array<{ code: string; severity: 'INFO' | 'REVIEW' | 'BLOCKING'; message: string; field?: string }> =
     [];
   if (document.category === 'REGISTERED_STRATA_PLAN') {
-    const result = await extractRegisteredStrataPlan(fileBytes);
+    const result = await extractRegisteredStrataPlan(prisma, document, fileBytes);
     fields = result.fields;
     extraIssues = result.issues as typeof extraIssues;
   } else {
