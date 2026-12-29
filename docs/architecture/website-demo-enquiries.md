@@ -1,6 +1,6 @@
 # Public website demo enquiries
 
-Status: implemented on `feature/website-enquiry`. Notification delivery is **off** until the client confirms the destination mailbox (see Open decisions).
+Status: implemented and merged into main. The destination mailbox is `info@waslsign.com`, confirmed by the client on 2026-12-29 as an interim address. Real delivery still requires `EMAIL_SEND_DISABLED` to be off in the deployed environment.
 
 ## Purpose
 
@@ -51,7 +51,7 @@ References look like `ENQ-K7M4Q2`. They use the platform's public-reference alph
 
 - The internal notification is sent only when `DEMO_ENQUIRY_NOTIFY_TO` is set (one email address, validated in `src/config/env.ts`). It goes through `emailService`.
 - Outcomes are recorded on the row:
-  - `NOT_CONFIGURED`: no mailbox is set. This is the default today.
+  - `NOT_CONFIGURED`: no mailbox is set.
   - `SUPPRESSED`: `EMAIL_SEND_DISABLED=true` or `NODE_ENV=test`. Nothing is handed to the transport.
   - `SENT`
   - `FAILED`, with a truncated `notificationError`.
@@ -82,6 +82,6 @@ There is no automatic deletion today. The client must decide how long enquiries 
 
 ## Open decisions
 
-1. **Destination mailbox (blocking delivery):** which sales or support mailbox receives notifications. No such mailbox is configured today. Leave `DEMO_ENQUIRY_NOTIFY_TO` unset until the client confirms the address. Until then every enquiry is stored with `NOT_CONFIGURED`.
+1. **Destination mailbox:** decided on 2026-12-29: `info@waslsign.com` (interim, until a WaslProperty sales mailbox exists). It is set in `.env.example`. Set it in each deployed environment. Local development keeps `EMAIL_SEND_DISABLED=true`, so enquiries record `SUPPRESSED`.
 2. **Retention period** for enquiries, and whether a purge job is needed.
 3. Whether staff need an in-app view of enquiries. None exists, by design: no new CRM.
