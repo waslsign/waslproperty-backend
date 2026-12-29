@@ -84,13 +84,17 @@ registry.registerPath({
   operationId: 'createQuote',
   tags: [TAG],
   summary: 'Records a quote directly against a Work Order (the pre-M11 "Direct Work" path).',
-  description: 'Requires `quotes.manage` on the work order’s property.',
+  description:
+    'Requires `quotes.manage` on the work order’s property.' +
+    ' The quote becomes the work order’s governing quote and its amount the authorised original (`estimatedCost`). ' +
+    '409 `AUTHORISED_AMOUNT_FROZEN` once the work order is issued or cancelled — use a variation instead.',
   security: SECURITY_CUSTOMER,
   request: { body: { content: { 'application/json': { schema: createQuoteSchema } } } },
   responses: {
     201: jsonContent(contractorQuoteSchema, 'Created.'),
     401: commonErrors[401],
     403: commonErrors[403],
+    409: commonErrors[409],
     422: commonErrors[422],
   },
 });
@@ -240,7 +244,8 @@ registry.registerPath({
     'Requires `quotes.manage`. Allowed only once the quote has real commercial content ' +
     '(SUBMITTED/UNDER_REVIEW/APPROVED/REJECTED). Marks the prior quote SUPERSEDED (never mutated), ' +
     'repoints the Work Order’s selectedQuoteId if it pointed at the prior quote, and automatically ' +
-    're-raises any currently-PENDING committee approval request for the same job.',
+    're-raises any currently-PENDING committee approval request for the same job.' +
+    ' Revising a work order’s governing quote before issuance also sets the work order’s authorised original (`estimatedCost`) to the revised amount.',
   security: SECURITY_CUSTOMER,
   request: {
     params: quoteIdParam,
@@ -265,13 +270,16 @@ registry.registerPath({
   tags: [TAG],
   summary:
     'Opens a new Request for Quote (RFQ) round for a maintenance request, inviting contractors immediately.',
-  description: 'Requires `quotes.manage` on the maintenance request’s property.',
+  description:
+    'Requires `quotes.manage` on the maintenance request’s property.' +
+    ' 409 `MAINTENANCE_REQUEST_CLOSED_FOR_WORK` when the request is REJECTED, CANCELLED or CLOSED.',
   security: SECURITY_CUSTOMER,
   request: { body: { content: { 'application/json': { schema: createQuoteRoundSchema } } } },
   responses: {
     201: jsonContent(quoteRoundSchema, 'Opened and invitations sent.'),
     401: commonErrors[401],
     403: commonErrors[403],
+    409: commonErrors[409],
     422: commonErrors[422],
   },
 });
@@ -357,7 +365,8 @@ registry.registerPath({
   summary:
     'Awards the round to one contractor’s quote, re-checking eligibility and creating the Work Order.',
   description:
-    'Requires `quotes.approve`. Fails with 409 if the chosen contractor no longer passes eligibility.',
+    'Requires `quotes.approve`. Fails with 409 if the chosen contractor no longer passes eligibility.' +
+    ' 409 `MAINTENANCE_REQUEST_CLOSED_FOR_WORK` when the request is REJECTED, CANCELLED or CLOSED.',
   security: SECURITY_CUSTOMER,
   request: {
     params: quoteRoundIdParam,
@@ -401,7 +410,8 @@ registry.registerPath({
   summary: 'Opens a new RFQ round after a prior round’s rejection, re-running eligibility fresh.',
   description:
     'Requires `quotes.manage`. Only valid once the prior round is CANCELLED. Copies scope/title/' +
-    'category/priority from the prior round; carries no approval or compliance state forward.',
+    'category/priority from the prior round; carries no approval or compliance state forward.' +
+    ' 409 `MAINTENANCE_REQUEST_CLOSED_FOR_WORK` when the request is REJECTED, CANCELLED or CLOSED.',
   security: SECURITY_CUSTOMER,
   request: {
     params: quoteRoundIdParam,
@@ -469,7 +479,7 @@ registry.registerPath({
   security: SECURITY_CUSTOMER,
   request: { params: quoteRoundInvitationIdParam },
   responses: {
-    200: jsonContent(z.array(quoteClarificationMessageSchema), 'The thread.'),
+    200: jsonContent(z.object({ items: z.array(quoteClarificationMessageSchema) }), 'The thread, oldest first.'),
     401: commonErrors[401],
     403: commonErrors[403],
     404: commonErrors[404],
@@ -986,7 +996,7 @@ registry.registerPath({
   security: SECURITY_PUBLIC,
   request: { params: rfqTokenParam },
   responses: {
-    200: jsonContent(z.array(quoteClarificationMessageSchema), 'The thread.'),
+    200: jsonContent(z.object({ items: z.array(quoteClarificationMessageSchema) }), 'The thread, oldest first.'),
     404: commonErrors[404],
   },
 });

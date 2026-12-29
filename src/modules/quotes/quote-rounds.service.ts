@@ -16,6 +16,7 @@ import { invalidatePendingApprovalIfGoverning } from './quote-approval-invalidat
 import { supersedeExtractionIfExists } from './quote-extraction-lifecycle.js';
 import { markComparisonsStaleForMaintenanceRequest } from './quote-comparison-staleness.js';
 import { renderRfqAwardedEmail, renderRfqInvitationEmail } from './quote-rounds.email.js';
+import { assertRequestOpenForWork } from '../maintenance/request-workability.js';
 import type {
   CreateQuoteRoundInput,
   PresignQuoteAttachmentInput,
@@ -158,6 +159,10 @@ export class QuoteRoundsService {
       // both pass a pre-transaction existence check against not-yet-
       // committed state and both succeed.
       await tx.$queryRaw`SELECT id FROM maintenance_requests WHERE id = ${request.id} FOR UPDATE`;
+      // M8 rehearsal fix D-06 — no quotes on a rejected/cancelled/closed job.
+      assertRequestOpenForWork(
+        await tx.maintenanceRequest.findUniqueOrThrow({ where: { id: request.id }, select: { status: true } }),
+      );
 
       const existingRound = await tx.quoteRound.findFirst({
         where: { maintenanceRequestId: request.id, status: { in: ['DRAFT', 'OPEN'] } },
@@ -545,6 +550,13 @@ export class QuoteRoundsService {
     const currencyCode = previousRound.currencyCode;
     const round = await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM maintenance_requests WHERE id = ${previousRound.maintenanceRequestId} FOR UPDATE`;
+      // M8 rehearsal fix D-06 — no new round on a rejected/cancelled/closed job.
+      assertRequestOpenForWork(
+        await tx.maintenanceRequest.findUniqueOrThrow({
+          where: { id: previousRound.maintenanceRequestId },
+          select: { status: true },
+        }),
+      );
 
       const existingRound = await tx.quoteRound.findFirst({
         where: { maintenanceRequestId: previousRound.maintenanceRequestId, status: { in: ['DRAFT', 'OPEN'] } },
@@ -724,6 +736,14 @@ export class QuoteRoundsService {
     if (quote.amount == null) {
       throw new ConflictError('This quote has no amount');
     }
+    // M8 rehearsal fix D-06 — rejecting a job leaves an open round in
+    // place; awarding it must not create a work order on that job.
+    assertRequestOpenForWork(
+      await this.prisma.maintenanceRequest.findUniqueOrThrow({
+        where: { id: round.maintenanceRequestId },
+        select: { status: true },
+      }),
+    );
 
     const eligibility = await this.eligibility.evaluate(
       organisationId,

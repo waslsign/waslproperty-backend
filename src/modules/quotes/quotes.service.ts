@@ -1,6 +1,6 @@
 import { Prisma, type PrismaClient } from '@prisma/client';
 import { recordActivity } from '../activity/activity.js';
-import { ConflictError, NotFoundError } from '../../errors/AppError.js';
+import { ConflictError, GovernanceErrorCode, NotFoundError } from '../../errors/AppError.js';
 import { logger } from '../../lib/logger.js';
 import { generateQuoteAcceptanceDocument } from '../../lib/quoteAcceptanceDocument.js';
 import { waslSignService, WaslSignServiceError } from '../../lib/waslSign.js';
@@ -340,25 +340,76 @@ export class QuotesService {
       currencyCode,
     );
 
-    return this.prisma.contractorQuote.create({
-      data: {
-        organisationId,
-        workOrderId: input.workOrderId,
-        contractorId: input.contractorId,
-        amount: input.amount,
-        currencyCode,
-        description: input.description,
-        status: 'REQUESTED',
-        // A pre-selected suggestion only — nothing starts until a manager
-        // confirms via setWorkflowMode, exactly as before. Null (no
-        // policy/currency mismatch) means no suggestion at all; the
-        // manager must choose explicitly, never silently NONE.
-        workflowMode: resolution.workflowMode ?? undefined,
-        requiredWorkflowMode: resolution.workflowMode,
-        approvalPolicySnapshot: resolution as unknown as Prisma.InputJsonValue,
-      },
-      include: quoteInclude,
+    return this.prisma.$transaction(async (tx) => {
+      // M8 rehearsal fix D-02 — the quote recorded here becomes the work
+      // order's governing quote, so it takes the same work-order row lock
+      // as issuance and a governing-quote revision, and refuses an issued
+      // or cancelled work order exactly as PATCH /cost does for
+      // estimatedCost (design §2.3 D4): from issuance on, a new amount goes
+      // through a variation, never a new governing quote.
+      await tx.$queryRaw`SELECT id FROM "work_orders" WHERE id = ${workOrder.id} FOR UPDATE`;
+      const locked = await tx.workOrder.findUniqueOrThrow({ where: { id: workOrder.id }, select: { status: true } });
+      if (ISSUED_WORK_ORDER_STATUSES.includes(locked.status) || locked.status === 'CANCELLED') {
+        throw new ConflictError(
+          'The authorised amount is fixed once the work order is issued — record a variation to change it.',
+          undefined,
+          GovernanceErrorCode.AUTHORISED_AMOUNT_FROZEN,
+        );
+      }
+
+      const created = await tx.contractorQuote.create({
+        data: {
+          organisationId,
+          workOrderId: input.workOrderId,
+          contractorId: input.contractorId,
+          amount: input.amount,
+          currencyCode,
+          description: input.description,
+          status: 'REQUESTED',
+          // A pre-selected suggestion only — nothing starts until a manager
+          // confirms via setWorkflowMode, exactly as before. Null (no
+          // policy/currency mismatch) means no suggestion at all; the
+          // manager must choose explicitly, never silently NONE.
+          workflowMode: resolution.workflowMode ?? undefined,
+          requiredWorkflowMode: resolution.workflowMode,
+          approvalPolicySnapshot: resolution as unknown as Prisma.InputJsonValue,
+        },
+        include: quoteInclude,
+      });
+
+      await this.syncAuthorisedOriginalToGoverningQuote(tx, workOrder.id, created);
+      return created;
     });
+  }
+
+  /**
+   * M8 rehearsal fix D-02 (design §2.3 D4, §13.3) — WorkOrder.estimatedCost
+   * is the authorised original amount that the commercial summary, the
+   * issuance preview and the purchase commitment all read. The RFQ award
+   * sets it from the awarded quote; a quote recorded or revised directly
+   * against the work order (Direct Work, or a revision of any governing
+   * quote) must keep it equal to that governing quote's amount, or an
+   * approved quote issues with an authorised total of 0 and no commitment.
+   * Pre-issuance only (D4): never on an issued or cancelled work order —
+   * create() refuses those, reviseQuote()'s lock refuses issued ones. A
+   * quote in a different currency from the work order is left alone (the
+   * figure would mix currencies; the policy resolution already flags the
+   * mismatch). Called inside the caller's transaction, under the
+   * work-order row lock, so a committee pack or issuance that follows
+   * reads the new figure.
+   */
+  private async syncAuthorisedOriginalToGoverningQuote(
+    tx: Prisma.TransactionClient,
+    workOrderId: string,
+    quote: { amount: Prisma.Decimal | null; currencyCode: string },
+  ) {
+    const workOrder = await tx.workOrder.findUniqueOrThrow({
+      where: { id: workOrderId },
+      select: { status: true, currencyCode: true },
+    });
+    if (ISSUED_WORK_ORDER_STATUSES.includes(workOrder.status) || workOrder.status === 'CANCELLED') return;
+    if (quote.amount == null || quote.currencyCode !== workOrder.currencyCode) return;
+    await tx.workOrder.update({ where: { id: workOrderId }, data: { estimatedCost: quote.amount } });
   }
 
   async getById(organisationId: string, quoteId: string) {
@@ -1117,6 +1168,11 @@ export class QuotesService {
             data: { selectedQuoteId: created.id },
           });
         }
+        // M8 rehearsal fix D-02 — the revision is now the governing quote;
+        // its amount is the authorised original (pre-issuance only). Done
+        // before the committee resubmission below, so the new pack and any
+        // later issuance read the revised figure.
+        await this.syncAuthorisedOriginalToGoverningQuote(tx, quote.workOrderId, created);
       }
 
       await recordActivity(tx, {

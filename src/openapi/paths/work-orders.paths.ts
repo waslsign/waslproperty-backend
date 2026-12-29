@@ -84,13 +84,16 @@ registry.registerPath({
   operationId: 'createWorkOrder',
   tags: [TAG_WO],
   summary: 'Creates a work order directly against a maintenance request (Direct Work path).',
-  description: 'Requires `work_orders.manage` on the maintenance request’s property.',
+  description:
+    'Requires `work_orders.manage` on the maintenance request’s property.' +
+    ' 409 `MAINTENANCE_REQUEST_CLOSED_FOR_WORK` when the request is REJECTED, CANCELLED or CLOSED.',
   security: SECURITY_CUSTOMER,
   request: { body: { content: { 'application/json': { schema: createWorkOrderSchema } } } },
   responses: {
     201: jsonContent(workOrderSchema, 'Created.'),
     401: commonErrors[401],
     403: commonErrors[403],
+    409: commonErrors[409],
     422: commonErrors[422],
   },
 });

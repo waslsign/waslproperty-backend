@@ -331,13 +331,13 @@ describe('M4: quotation and communication enhancements', () => {
         .get(`/api/v1/quote-rounds/invitations/${invitationA.id}/clarifications`)
         .set(authHeader(owner.accessToken));
       expect(staffList.status).toBe(200);
-      expect(staffList.body).toHaveLength(1);
+      expect(staffList.body.items).toHaveLength(1);
 
       const staffListB = await request(app)
         .get(`/api/v1/quote-rounds/invitations/${invitationB.id}/clarifications`)
         .set(authHeader(owner.accessToken));
       expect(staffListB.status).toBe(200);
-      expect(staffListB.body).toHaveLength(0);
+      expect(staffListB.body.items).toHaveLength(0);
 
       // The public/token side has no id-based lookup — only the raw RFQ
       // token obtained via the invitation's own hash is never exposed by
@@ -353,12 +353,16 @@ describe('M4: quotation and communication enhancements', () => {
 
       const publicList = await request(app).get(`/api/v1/rfq/${rawToken}/clarifications`);
       expect(publicList.status).toBe(200);
-      expect(publicList.body).toHaveLength(2);
+      expect(publicList.body.items).toHaveLength(2);
+      // M8 rehearsal fix D-03 — both sides get the { items } envelope the
+      // screens read (a bare array used to render every thread empty).
+      expect(publicList.body.items.map((m: { senderType: string }) => m.senderType)).toEqual(['MANAGER', 'CONTRACTOR']);
 
       const staffListAfterReply = await request(app)
         .get(`/api/v1/quote-rounds/invitations/${invitationA.id}/clarifications`)
         .set(authHeader(owner.accessToken));
-      expect(staffListAfterReply.body).toHaveLength(2);
+      expect(staffListAfterReply.body.items).toHaveLength(2);
+      expect(staffListAfterReply.body.items[1].body).toBe('Yes, scaffolding is included in our quote.');
     });
   });
 

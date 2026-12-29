@@ -177,6 +177,9 @@ export const GovernanceErrorCode = {
   // Committee relevance (design §23.2)
   /** 409 — the committee's over-budget approval does not cover the current shortfall. */
   OVER_BUDGET_COMMITTEE_APPROVAL_STALE: 'OVER_BUDGET_COMMITTEE_APPROVAL_STALE',
+  // Maintenance request lifecycle (M8 rehearsal fix D-06)
+  /** 409 — work arranged (work order / quote round / award) on a rejected, cancelled or closed request. */
+  MAINTENANCE_REQUEST_CLOSED_FOR_WORK: 'MAINTENANCE_REQUEST_CLOSED_FOR_WORK',
   // AI
   /** 503 — AI extraction requested while AI is unavailable / disabled. */
   AI_UNAVAILABLE: 'AI_UNAVAILABLE',

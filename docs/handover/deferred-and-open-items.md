@@ -15,31 +15,31 @@ the milestone reports.
 
 | Group | Items |
 |---|---:|
-| 0. Defects found in the M8 rehearsal | 9 |
+| 0. Defects found in the M8 rehearsal | 0 open, plus 9 fixed after the rehearsal |
 | 1. Needs a client decision | 30 |
 | 2. Needs accountant confirmation | 11 |
 | 3. Product improvements | 32 |
 | 4. Design (Stitch) refinements | 32 |
 | 5. Engineering | 25 open, plus 2 resolved in M8 |
-| **Total open** | **139** |
+| **Total open** | **130** |
 
 ---
 
 ## 0. Defects found in the M8 rehearsal
 
-These defects were found by rehearsing the client walkthroughs live (`client-acceptance-walkthroughs.md`, "Known issues" box). None has been fixed yet: each one changes an approved milestone, so it needs the client's go-ahead. The evidence screenshots are kept with the M8 working notes.
+These defects were found by rehearsing the client walkthroughs live (`client-acceptance-walkthroughs.md`). All nine were fixed after the rehearsal, with the client's go-ahead, and each has a regression test (see the "Post-rehearsal fixes" section of `../architecture/maintenance-m8-completion-report.md`). The evidence screenshots are kept with the M8 working notes. The affected walkthrough steps should be re-run once on fresh data.
 
-| Id | Source | Description | Owner | Severity |
-|---|---|---|---|---|
-| D-01 | M8 W7/W15/W19 | Property and facility managers given access to a scheme through People (a resident-type login with a property role) are sent back to the Dashboard whenever they open a work order. The work-order page only lets staff accounts in. Organisation-level staff are not affected | dev | **High** |
-| D-02 | M8 W18 | Direct work: recording a quote on the work order does not set the work order's authorised cost. Even after committee approval of an 8,800 quote, the issue preview shows "Total authorised 0" and "no purchase commitment is required", so the job could be issued without reserving budget. M7 acceptance set the cost through the API, which is why it was not caught. The Request quotes path is not affected | dev | **High** |
-| D-03 | M8 W4 | Quote clarification threads always appear empty for both the contractor and the manager. The messages are saved, but the screen reads a list in a different shape from the one the server sends | dev | Medium |
-| D-04 | M8 W6 | A lot owner's My Requests and Recent requests list other lots' requests and common-property jobs (privacy) | dev | Medium |
-| D-05 | M8 W13 | After completion is accepted, the reporting lot owner still sees "Status: New" and gets no Work completed card or feedback option. Likely the same root cause as D-04 | dev | Medium |
-| D-06 | M8 W6 | A rejected job still offers Arrange work and Assign, and the server accepts a work order for it. The resident then gets a "Work has started" notification | dev | Medium |
-| D-07 | M8 W4 | Compare Quotes does not refresh after Save quote or after saving comparison notes. Reloading the page shows the data | dev | Medium |
-| D-08 | M8 W8 | After the deciding committee vote by email link, the page says "This link is invalid or has expired." instead of confirming. The vote is recorded | dev | Low |
-| D-09 | M8 W5 | With AI off, "Analyse with AI" stays clickable and shows a raw ORGANISATION_DISABLED message. No AI call is made | dev | Low |
+| Id | Source | Description | Owner | Severity | Status |
+|---|---|---|---|---|---|
+| D-01 | M8 W7/W15/W19 | Property and facility managers given access to a scheme through People (a resident-type login with a property role) are sent back to the Dashboard whenever they open a work order. The work-order page only lets staff accounts in. Organisation-level staff are not affected | dev | **High** | **Fixed.** The work-order page now admits operational logins (staff, or any `*.manage` capability, the same rule as the Dashboard and staff menu). Lot owners, tenants, committee members and agents are still kept out; notification links follow the same rule |
+| D-02 | M8 W18 | Direct work: recording a quote on the work order does not set the work order's authorised cost. Even after committee approval of an 8,800 quote, the issue preview shows "Total authorised 0" and "no purchase commitment is required", so the job could be issued without reserving budget. M7 acceptance set the cost through the API, which is why it was not caught. The Request quotes path is not affected | dev | **High** | **Fixed.** Recording a quote on a work order (or revising its governing quote) sets the authorised original to that quote's amount, before issuance only. After issuance, recording a new quote is refused with `AUTHORISED_AMOUNT_FROZEN`. A revision still needs its own approval. Work orders created before the fix keep a zero original until the quote is revised |
+| D-03 | M8 W4 | Quote clarification threads always appear empty for both the contractor and the manager. The messages are saved, but the screen reads a list in a different shape from the one the server sends | dev | Medium | **Fixed.** Both clarification endpoints return the standard `{ items }` list. The server, OpenAPI and screens now agree |
+| D-04 | M8 W6 | A lot owner's My Requests and Recent requests list other lots' requests and common-property jobs (privacy) | dev | Medium | **Fixed.** My Requests and Recent requests ask only for the requests the person reported (`mine=true`). The resident request page shows someone else's request as not found. A lot owner's read-only Operations → Requests list is unchanged (M1 owner oversight) |
+| D-05 | M8 W13 | After completion is accepted, the reporting lot owner still sees "Status: New" and gets no Work completed card or feedback option. Likely the same root cause as D-04 | dev | Medium | **Fixed.** A reporter whose role has view-only access (lot owner, committee member, agent) now gets the reporter view: progress, the Work completed card and feedback. While the request is still open, the headline follows the work progress |
+| D-06 | M8 W6 | A rejected job still offers Arrange work and Assign, and the server accepts a work order for it. The resident then gets a "Work has started" notification | dev | Medium | **Fixed.** The server refuses a work order, quote round, follow-up round, award or assignment on a rejected, cancelled or closed request (409 `MAINTENANCE_REQUEST_CLOSED_FOR_WORK`). The screen no longer offers Arrange work or Assign |
+| D-07 | M8 W4 | Compare Quotes does not refresh after Save quote or after saving comparison notes. Reloading the page shows the data | dev | Medium | **Fixed.** Save quote and comparison notes now refresh Compare Quotes; the manual quote form closes on save |
+| D-08 | M8 W8 | After the deciding committee vote by email link, the page says "This link is invalid or has expired." instead of confirming. The vote is recorded | dev | Low | **Fixed.** The deciding vote shows "Your decision has been recorded." and the outcome. The link still can't be used again |
+| D-09 | M8 W5 | With AI off, "Analyse with AI" stays clickable and shows a raw ORGANISATION_DISABLED message. No AI call is made | dev | Low | **Fixed.** With AI off, "Analyse with AI" is disabled with "AI analysis is currently unavailable. You can keep recording this quote manually." |
 
 The rehearsal also confirmed PI-29 (two "Routine" options) and PI-30 ("Above AUD -0.01"), and found minor cosmetic items: the priority wording in Activity, the resident name on reload, the time zone of the RFQ due date, and dialogs that stay open. These are covered under §4 and in the M8 report.
 

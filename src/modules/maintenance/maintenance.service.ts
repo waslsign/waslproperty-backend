@@ -9,6 +9,7 @@ import { notifyOrgStaff, notifyUser } from '../notifications/notifications.js';
 import { residentWorkOrderStatusLabel } from '../work-orders/work-orders.service.js';
 import { AuthorizationService } from '../authorization/authorization.service.js';
 import { MaintenanceCompletionFeedbackService } from './completion-feedback.service.js';
+import { assertRequestOpenForWork } from './request-workability.js';
 import { BudgetAvailabilityService, type BudgetAvailabilityResult } from '../financials/budget-availability.service.js';
 import type {
   AllocateMaintenanceRequestFinancialsInput,
@@ -355,6 +356,9 @@ export class MaintenanceService {
       throw new NotFoundError('Maintenance request not found');
     }
     this.assertNotClosed(request);
+    // M8 rehearsal fix D-06 — a rejected job is as finished as a closed or
+    // cancelled one; nobody should be assigned to work on it.
+    assertRequestOpenForWork(request);
 
     if (input.assignedToUserId) {
       await this.assertAssigneeEligible(organisationId, input.assignedToUserId, request.propertyId);
@@ -437,6 +441,13 @@ export class MaintenanceService {
       if (query.propertyId) where.propertyId = query.propertyId;
     }
 
+    // M8 rehearsal fix D-04 — the resident My Requests / Recent requests
+    // view: a narrowing on top of the tier ceiling above, never a widening.
+    // A lot owner holds maintenance.view (property oversight, M1 scope item
+    // 9 — kept for the Operations request list), which used to put every
+    // request on the scheme into their personal My Requests list.
+    if (query.mine) where.reportedByUserId = auth.userId;
+
     if (query.spaceId) where.spaceId = query.spaceId;
     if (query.status) where.status = { in: query.status };
     if (query.priority) where.priority = { in: query.priority };
@@ -474,7 +485,30 @@ export class MaintenanceService {
       );
     });
 
-    return { items: visibleItems, page: query.page, pageSize: query.pageSize, total };
+    if (!query.mine || visibleItems.length === 0) {
+      return { items: visibleItems, page: query.page, pageSize: query.pageSize, total };
+    }
+
+    // M8 rehearsal fix D-05 — the reporter's own list shows the same
+    // plain-language progress label as their request page (never the
+    // work order itself), so a completed job doesn't read as just "New".
+    const workOrders = await this.prisma.workOrder.findMany({
+      where: {
+        organisationId,
+        maintenanceRequestId: { in: visibleItems.map((item) => item.id) },
+        status: { not: 'CANCELLED' },
+      },
+      select: { maintenanceRequestId: true, status: true },
+    });
+    const progressByRequest = new Map(
+      workOrders.map((workOrder) => [workOrder.maintenanceRequestId, residentWorkOrderStatusLabel[workOrder.status]]),
+    );
+    return {
+      items: visibleItems.map((item) => ({ ...item, residentWorkOrderStatus: progressByRequest.get(item.id) ?? null })),
+      page: query.page,
+      pageSize: query.pageSize,
+      total,
+    };
   }
 
   async getById(organisationId: string, auth: AuthContext, requestId: string) {
@@ -513,7 +547,19 @@ export class MaintenanceService {
     // gets only a plain-language progress label — never the WorkOrder
     // object itself (no cost, contractor, or workflow fields). Org staff
     // and property-scoped operational users both get the full record.
-    if (!isOrgStaff && !hasOperationalAccess) {
+    //
+    // M8 rehearsal fix D-05 — a reporter whose role holds only view
+    // oversight on the property (a lot owner, committee member or agent:
+    // maintenance.view without maintenance.manage) is still the reporter of
+    // their own request, not its manager. They get the same reporter view
+    // as a tenant (progress label, Work completed card, feedback), instead
+    // of the bare operational record with none of those fields. The base
+    // record is identical in both branches — this only adds fields.
+    const isReporterView =
+      !isOrgStaff &&
+      (!hasOperationalAccess ||
+        (isOwnReport && !(await this.authz.can(auth, 'maintenance.manage', request.propertyId))));
+    if (isReporterView) {
       const workOrder = await this.prisma.workOrder.findFirst({
         where: { organisationId, maintenanceRequestId: request.id, status: { not: 'CANCELLED' } },
         select: { status: true },

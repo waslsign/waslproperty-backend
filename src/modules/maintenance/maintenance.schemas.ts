@@ -76,6 +76,13 @@ export const rejectMaintenanceRequestSchema = z.object({
 });
 export type RejectMaintenanceRequestInput = z.infer<typeof rejectMaintenanceRequestSchema>;
 
+// z.coerce.boolean() would read "false" as true — parse the string itself
+// (same helper shape as notifications.schemas.ts's booleanQueryParam).
+const booleanQueryParam = z
+  .enum(['true', 'false'])
+  .optional()
+  .transform((value) => value === 'true');
+
 export const maintenanceRequestQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(20),
@@ -85,5 +92,9 @@ export const maintenanceRequestQuerySchema = z.object({
   status: csvEnum(MaintenanceRequestStatus).optional(),
   priority: csvEnum(MaintenancePriority).optional(),
   category: z.nativeEnum(MaintenanceCategory).optional(),
+  /** M8 rehearsal fix D-04 — the resident "My Requests" view: only requests
+   * the caller personally reported, whatever else their role lets them see
+   * (a lot owner's maintenance.view oversight never widens it). */
+  mine: booleanQueryParam,
 });
 export type MaintenanceRequestQuery = z.infer<typeof maintenanceRequestQuerySchema>;

@@ -480,7 +480,16 @@ describe('contractor quotes + workflow modes', () => {
         .patch(`/api/v1/work-orders/${workOrderId}/status`)
         .set(authHeader(accessToken))
         .send({ status: 'READY' });
-      expect(ready.status).toBe(200); // rejected quote is excluded from governance — nothing left to block on
+      // M8 rehearsal fix D-02 — recording the quote made its 7,500 the work
+      // order's authorised original, so with that quote rejected the work
+      // order is "priced with no governing quote" and the existing M3 gate
+      // (assertApprovalAndAcceptanceComplete: "every quote this work order
+      // ever had has since been REJECTED/EXPIRED") refuses release. Before
+      // the fix this returned 200 only because POST /quotes never set the
+      // cost, so the work order would have been released (and issued) at 0.
+      expect(ready.status).toBe(409);
+      expect(ready.body.error.message).toMatch(/a cost has been entered/);
+      expect((await testPrisma.workOrder.findUniqueOrThrow({ where: { id: workOrderId } })).status).toBe('DRAFT');
     });
 
     it('cannot approve twice', async () => {

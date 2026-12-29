@@ -19,9 +19,9 @@ M1–M6 are client-approved. M7 is committed locally and awaiting approval.
 **Status.**
 - M8 is complete and stops at the M8 approval gate.
 - Nothing is pushed, merged or deployed.
-- M8 changed no product behaviour. The changes are test infrastructure and documentation only.
-- The rehearsal found 9 product defects (§4). They are logged for a client decision and not fixed,
-  because each one changes an approved milestone.
+- The M8 work itself changed no product behaviour: test infrastructure and documentation only.
+- The rehearsal found 9 product defects (§4). The client approved fixing them, and all 9 are now
+  fixed with regression tests (§4a, a separate post-rehearsal commit in each repo).
 
 ## 1. Full regression
 
@@ -162,7 +162,7 @@ live.
 The walkthrough document received 27 corrections: missing set-up sub-steps, step order, exact button
 and screen texts, and a "Known issues" box with workarounds.
 
-### Defects found (logged, not fixed)
+### Defects found (all fixed after the rehearsal — see §4a)
 
 | Id | Severity | Defect |
 |---|---|---|
@@ -180,8 +180,8 @@ and screen texts, and a "Known issues" box with workarounds.
 is `WorkOrder.estimatedCost`. The Request quotes award path and `PATCH /cost` set it. Recording a quote
 directly on a direct-work order does not.
 
-**Recommendation.** Fix D-01 and D-02 before production use. Both are small and contained, but they
-change approved M1/M6/M7 behaviour, so they wait for the client's go-ahead.
+**Outcome.** The client approved fixing all nine; §4a lists the root causes, fixes and regression
+tests.
 
 ### Rehearsal hygiene
 
@@ -192,9 +192,55 @@ change approved M1/M6/M7 behaviour, so they wait for the client's go-ahead.
 | AI | Organisation AI off throughout; 0 model calls |
 | Data | Synthetic orgs left in place; protected orgs untouched |
 
+## 4a. Post-rehearsal fixes
+
+The client approved fixing all nine rehearsal defects. Each fix keeps the server-side capability
+checks as the real authorisation: no backend permission was loosened. No migration was needed.
+Each defect has a regression test.
+
+| Id | Root cause | Fix | Regression test |
+|---|---|---|---|
+| D-01 | The `/operations/work-orders/:workOrderId` route was wrapped in `StaffOnlyRoute` (`accountType === 'staff'`). Its sibling routes use `RequireCapability` only. Scheme-level managers sign in as resident-type accounts | New `OperationalRoute` (staff, or any `*.manage` capability, the rule `RootRoute` and `useIsOperational` already use) replaces it on that route. Committee members, agents, lot owners and tenants are still redirected. Notification links use the same rule, so a manager's "assigned to you" and work-order notifications open the manager pages | `work-order-detail-route-guard.test.tsx` (PM/FM admitted; owner, tenant and committee member redirected; notification links) |
+| D-02 | `WorkOrder.estimatedCost` is the authorised original for the commercial summary, issuance preview and commitment. Only the RFQ award and `PATCH /cost` set it. `QuotesService.create` and `reviseQuote` did not | Recording a quote on a work order, or revising its governing quote, sets `estimatedCost` to the quote's amount, under the work-order row lock and before issuance only (design §2.3 D4). After issuance (or on a cancelled work order), recording a quote is refused with 409 `AUTHORISED_AMOUNT_FROZEN`. A quote in another currency is left alone. Approval behaviour is unchanged: a revision starts its own workflow, and a pending committee request is resubmitted by the existing M4 mechanism, which now reads the revised figure | `m8-rehearsal-fixes.test.ts` (8,800 recorded → original 8,800; approved, then revised to 9,900 → original 9,900 and issuance refused until the revision is approved; preview and commitment 9,900; a later quote refused; non-financial W17 summary 250) |
+| D-03 | The clarification list endpoints returned a bare array; the screens read `items` | Both endpoints return `{ items }`, the prevailing list convention. OpenAPI updated | `quote-m4-enhancements.test.ts` (envelope and order); `quote-clarifications-api.test.ts` |
+| D-04 | A lot owner holds `maintenance.view` (M1 owner oversight). The list therefore put them in the "property-scoped" tier, and the resident pages used that same list | New `mine=true` list filter (the caller's own reports only, a narrowing of every tier). My Requests and Recent requests use it. The resident request page shows a request reported by someone else as not found. The Operations → Requests oversight list is unchanged | `m8-rehearsal-fixes.test.ts`; `my-requests.test.tsx`; `resident-request-detail.test.tsx` |
+| D-05 | `getById` gave the reporter view (progress label, completion fields) only to callers with no `maintenance.view`. A lot-owner reporter therefore got the bare operational record. The request status itself stays New until the team moves it | The reporter view also applies to a reporter without `maintenance.manage` on the property. `mine=true` list rows carry the progress label. While the request is open, the resident page headline follows the work progress ("Work completed" / "In Progress") | `m8-rehearsal-fixes.test.ts`; `resident-request-detail.test.tsx` |
+| D-06 | Neither work-order creation nor quote-round creation checked the request status | New 409 `MAINTENANCE_REQUEST_CLOSED_FOR_WORK` on a rejected, cancelled or closed request, re-checked under the request row lock. It applies to direct work, quote rounds, follow-up rounds and awards. Assignment of a rejected request is refused too (closed and cancelled already were). The request page hides Arrange work and Assign | `m8-rehearsal-fixes.test.ts` (no work order, round or notification); `manager-request-detail.test.tsx` |
+| D-07 | Compare Quotes caches its round under the id in the URL (the `RFQ-…` reference). Save quote and Save notes invalidated `['quote-rounds', <internal id>]`, which never matched | Those mutations, and Remind, invalidate the `quote-rounds` prefix. The manual quote form closes on success | `quote-comparison.test.tsx` (two new tests using an `RFQ-…` URL) |
+| D-08 | The deciding vote revokes every link for the request. The page then refetched its preview with the revoked token and showed the invalid-link state | On a resolving decision the hook updates the cached preview instead of refetching. The page confirms from the decision result ("Your decision has been recorded." plus the outcome). The token stays unusable | `committee-external-approval.test.tsx` |
+| D-09 | The per-document Analyse button ignored the AI-availability status | `QuoteAttachments` uses `useAiStatus`. With AI off the button is disabled with friendly copy, and the analysis dialog hides Analyse and Retry | `quote-attachments-ai.test.tsx` |
+
+**Existing tests changed.**
+- `quote-m4-enhancements.test.ts`: the four clarification-list assertions now read `.body.items`.
+  The contract changed (D-03); the assertions are not weakened, and two new ones were added.
+- `quotes.test.ts` ("rejection blocks the quote and the work order can never be released against
+  it"): the test expected READY (200) after the only quote was rejected. That passed only because
+  `POST /quotes` never set the cost. Now the rejected quote's 7,500 remains the recorded original,
+  and the existing M3 gate refuses release of a priced work order with no governing quote. The gate
+  names this case ("every quote this work order ever had has since been REJECTED/EXPIRED"). The test
+  now expects 409 and a DRAFT work order, matching its own title.
+- `work-order-detail-route-guard.test.tsx`: it mirrors the route's guard composition, so it now
+  composes `OperationalRoute`. The committee-member, missing-capability and unauthenticated cases are
+  unchanged.
+
+**Not changed, deliberately.**
+- A lot owner's read-only Operations → Requests list still shows the whole scheme (M1 scope item 9).
+  Removing OWNER's default `maintenance.view` would be a client decision.
+- The maintenance request's own status still moves only when the team changes it. Only the
+  reporter's display follows the work progress.
+- Work orders created before the fix with a direct quote keep `estimatedCost` empty. In the
+  rehearsal org these are WO-DLDFU6 (Ready, not issued) and WO-SYNDV2 (completed). Revising the
+  quote before issuance sets the original. No data was changed.
+- The mine=true list rows keep the request-status badge. The progress label appears beside it.
+
+**Validation (29 Dec 2026).** Backend: `tsc --noEmit` clean, `eslint . --quiet` clean, full vitest
+122 files passed, 1 skipped (123); 1,552 tests passed, 1 skipped. Frontend: `tsc -b` clean,
+`eslint . --quiet` clean, vitest 80 files and 546 tests passed, `pnpm build` succeeded (only the
+existing chunk-size warning). No migration was added.
+
 ## 5. Decisions and items for the client
 
-- **The 9 rehearsal defects (§4):** approve fixing them, at minimum D-01 and D-02.
+- **The 9 rehearsal defects (§4):** approved and fixed (§4a). Re-run the affected walkthrough steps once on fresh data.
 - **Register groups 1 and 2:** 30 client decisions and 11 accountant confirmations, in
   `deferred-and-open-items.md`.
 - **Traceability sign-off:** sign `traceability-sign-off.md` after running the walkthroughs.

@@ -133,7 +133,9 @@ export async function listQuoteClarifications(req: Request, res: Response) {
     auth.organisationId,
     req.params.id as string,
   );
-  res.json(messages);
+  // M8 rehearsal fix D-03 — the codebase's { items } list envelope (the
+  // screens read `items`; a bare array rendered every thread empty).
+  res.json({ items: messages });
 }
 
 export async function askQuoteClarification(req: Request, res: Response) {

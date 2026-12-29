@@ -30,6 +30,7 @@ import { PurchaseCommitmentService, type OverBudgetHook } from '../financials/pu
 import { basisAuthorisedTotal, WorkOrderVariationsService } from './work-order-variations.service.js';
 import { assessIssuanceFinancialAllocation, type IssuanceFinancialAllocation } from './issuance-financial-allocation.js';
 import { revokeWorkOrderSubmissionTokens } from './work-order-submission-links.service.js';
+import { assertRequestOpenForWork } from '../maintenance/request-workability.js';
 import type {
   AcknowledgeWorkOrderInput,
   AssignContractorInput,
@@ -606,6 +607,11 @@ export class WorkOrdersService {
       // transaction commits or rolls back, so the loser's re-check below
       // always sees the winner's already-committed row.
       await tx.$queryRaw`SELECT id FROM maintenance_requests WHERE id = ${input.maintenanceRequestId} FOR UPDATE`;
+      // M8 rehearsal fix D-06 — re-read under the lock so a concurrent
+      // rejection/cancellation can't slip a work order in behind it.
+      assertRequestOpenForWork(
+        await tx.maintenanceRequest.findUniqueOrThrow({ where: { id: request.id }, select: { status: true } }),
+      );
 
       const existing = await tx.workOrder.findFirst({
         where: { maintenanceRequestId: input.maintenanceRequestId, status: { not: 'CANCELLED' } },

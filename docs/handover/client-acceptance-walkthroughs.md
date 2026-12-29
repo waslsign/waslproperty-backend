@@ -22,23 +22,12 @@ written for one role, uses the labels you will see on screen, and ends with a pa
   in Notes, even if you still pass the step.
 - The money walkthroughs (W9–W14) follow one job from start to finish. Do them in order.
 
-**Known issues found in the M8 rehearsal (29 Dec 2026)**
+**Defects found in the M8 rehearsal (29 Dec 2026)**
 
-These are open defects, not test failures caused by your data. Note them, then work around them as
-described.
-
-- A property manager or facility manager added to a scheme through **People** cannot open work
-  order pages yet. Opening any work order returns them to the Dashboard. Until this is fixed, do
-  the work-order steps marked *Manager* (W7–W17) as **Finance**, signed in as the Organisation
-  Owner or Admin.
-- **Clarifications** threads (W4) always show "No messages yet", although the messages are saved.
-- After the deciding committee vote through an email link (W8, W10), the page shows "This link is
-  invalid or has expired." instead of "Your decision has been recorded." The vote is recorded.
-- A work order created with **Direct work** shows an authorised total of 0 after its quote is
-  approved (W17, W18). On a financially managed scheme it would be issued with no commitment, so
-  use **Request quotes** for financial jobs.
-- On Scheme A the lot owner's **My Requests** lists other lots' requests, and the **Work completed**
-  card does not appear for them (W6, W13).
+The nine defects found when these scripts were rehearsed (D-01 to D-09) have been fixed; see
+[deferred-and-open-items.md](deferred-and-open-items.md) §0. Property and facility managers now do
+their own *Manager* steps, including on work orders. If anything listed there still happens, fail
+the step and note it.
 
 Screenshots from the rehearsal are in [walkthrough-screenshots/](walkthrough-screenshots/).
 
@@ -178,8 +167,10 @@ Screenshots from the rehearsal are in [walkthrough-screenshots/](walkthrough-scr
 - A notification is raised when a contractor posts in **Clarifications** (in the rehearsal it
   went to the Organisation Owner, not to the manager who sent the request). The contractor is
   emailed the manager's reply.
-- If the quote card does not update after **Save quote** or after saving comparison notes, reload
-  the page. The data is saved (known issue).
+- After **Save quote**, and after saving comparison notes, the page updates straight away and
+  the manual quote form closes.
+- Both the contractor and the manager see the whole **Clarifications** thread: the question and
+  the reply.
 - Each quote card shows the amount, Excl. GST and GST where recorded, compliance (**Eligible**),
   and "Submitted by contractor" or "Recorded manually".
 
@@ -205,8 +196,8 @@ Screenshots from the rehearsal are in [walkthrough-screenshots/](walkthrough-scr
   never ranks contractors or picks a winner.
 - Promoting AI fields creates a new revision of the quote. The original is kept.
 - With AI switched off, the page still works fully. **Generate comparison** is unavailable, with
-  "AI analysis is currently unavailable." The **Analyse with AI** icon on a document can still be
-  opened, but it only returns "Wasl AI is not available (ORGANISATION_DISABLED)" (known issue).
+  "AI analysis is currently unavailable." The **Analyse with AI** icon on a document is greyed
+  out, with "AI analysis is currently unavailable. You can keep recording this quote manually."
 
 ☐ Pass ☐ Fail  Notes: ______________________________________________
 
@@ -223,10 +214,13 @@ Screenshots from the rehearsal are in [walkthrough-screenshots/](walkthrough-scr
 **What you should see**
 - The rejected round shows its reason, and a new round opens.
 - The rejected job shows status Rejected, the reason, and an Activity entry. **Reject job** and
-  **Update status** are no longer offered. (Known issue: **Arrange work** and **Assign** are still
-  offered on a rejected job. Do not use them.)
+  **Update status** are no longer offered, and neither are **Arrange work** and **Assign**: the
+  card reads "No work was arranged. This request is rejected, so work can no longer be arranged
+  on it."
 - The resident sees "This request was rejected by the property team" and receives a notification
-  that includes the reason.
+  that includes the reason. No "Work has started" notification follows.
+- A lot owner's **My Requests** and **Recent requests** list only the requests they reported
+  themselves, not other lots' or common-property jobs.
 
 ☐ Pass ☐ Fail  Notes: ______________________________________________
 
@@ -281,8 +275,8 @@ Screenshots from the rehearsal are in [walkthrough-screenshots/](walkthrough-scr
 - Before the code is verified, the email link shows only "Verify it's you to view the full
   request", with no quote amounts or documents.
 - After step 5 the work order shows "Approval — Approved", **Approval & Acceptance** Completed,
-  and status Ready. (Known issue: the member's page then shows "This link is invalid or has
-  expired." rather than a confirmation. The vote is recorded.)
+  and status Ready. The deciding member's page shows "Your decision has been recorded." and
+  "Your vote decided this request — Quote approved. This link can no longer be used."
 - Opening the same email link again shows "This link is invalid or has expired."
 - Still no commitment: Available budget **25,000**.
 - Optional check: if the quote is revised before the committee finishes, the pending request is
@@ -434,9 +428,8 @@ managers and finance have it by default).
   **Completion accepted**. No budget figure changes.
 - After step 3: **Actual 24,000**, **commitments 11,000**, **Available 15,000**. Commitment:
   Consumed 9,000, Outstanding 1,000.
-- The resident sees a **Work completed** card and can rate the work and choose **Send feedback**.
-  (Known issue: in the rehearsal a lot owner still saw "Status: New" and no card, although they
-  received the "completed" notification.)
+- The resident (a tenant or a lot owner) sees "Status: Work completed", a **Work completed** card,
+  and can rate the work and choose **Send feedback**.
 
 ☐ Pass ☐ Fail  Notes: ______________________________________________
 
@@ -530,7 +523,8 @@ managers and finance have it by default).
   steps.
 - The issue preview shows Financial allocation "Not required", and no commitment is created.
 - After acceptance the header reads Completed and Financial **Not applicable**.
-- (Known issue: the **Commercial Summary** shows Authorised total AUD 0.00 for a direct-work quote.)
+- The **Commercial Summary** shows the recorded quote as the original amount and the authorised
+  total.
 
 ☐ Pass ☐ Fail  Notes: ______________________________________________
 
@@ -540,8 +534,8 @@ managers and finance have it by default).
 **Start:** Scheme C (Registered for GST), with the same budget starting position as Scheme A.
 
 1. Get the 8,800 quote through **Request quotes** (W4–W8), recording it with its GST breakdown.
-   Do not use **Direct work**: its quick quote form has no GST breakdown, and the work order is
-   previewed with an authorised total of 0 (known issue). Run W9 with a quote of 8,800 (8,000 +
+   Do not use **Direct work** here: its quick quote form has no GST breakdown, which a registered
+   scheme needs to value the commitment excluding GST. Run W9 with a quote of 8,800 (8,000 +
    800 GST). Run W10 with a variation of 2,200
    (2,000 + 200 GST); try it once without the GST breakout first.
 2. Run W12 and W13 with invoices of 4,400 (4,000 + 400) and 5,500 (5,000 + 500).
@@ -572,8 +566,8 @@ managers and finance have it by default).
 | 9 | Anyone | Open a revoked or expired contractor link | "This submission link cannot be opened." |
 | 10 | Staff from another organisation | Open any Scheme A work order by its address | "Work order not found." |
 
-Rows 6–8 cannot be checked until the work-order redirect for property and facility managers is fixed
-(see Known issues). Today they are sent back to the Dashboard on any work order page.
+For rows 6–8 the property or facility manager opens the work order from Operations → **Work
+Orders**: the page opens for them (it no longer sends them back to the Dashboard).
 
 ☐ Pass ☐ Fail  Notes: ______________________________________________
 

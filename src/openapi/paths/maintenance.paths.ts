@@ -56,7 +56,9 @@ registry.registerPath({
   description:
     'Three visibility tiers, resolved server-side: org staff see every request; a property-scoped ' +
     'manager with `maintenance.view` sees requests on their assigned properties; everyone else ' +
-    '(a resident/tenant, or a role stripped of `maintenance.view`) sees only requests they personally reported.',
+    '(a resident/tenant, or a role stripped of `maintenance.view`) sees only requests they personally reported. ' +
+    '`mine=true` (the resident My Requests view) narrows any tier to the requests the caller personally reported, ' +
+    'and adds the reporter-safe `residentWorkOrderStatus` progress label to each.',
   security: SECURITY_CUSTOMER,
   request: { query: maintenanceRequestQuerySchema },
   responses: {
@@ -135,7 +137,8 @@ registry.registerPath({
   description:
     'Requires `maintenance.manage` on this request’s property. The assignee (if not null) must ' +
     'belong to this organisation and already hold at least `maintenance.view` on this property. ' +
-    'Rejected once the request is CLOSED or CANCELLED (REQ-11-04).',
+    'Rejected once the request is CLOSED or CANCELLED (REQ-11-04), and when REJECTED ' +
+    '(409 `MAINTENANCE_REQUEST_CLOSED_FOR_WORK`).',
   security: SECURITY_CUSTOMER,
   request: {
     params: requestIdParam,

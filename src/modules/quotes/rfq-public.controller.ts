@@ -45,7 +45,9 @@ export async function registerRfqAttachment(req: Request, res: Response) {
 
 export async function listRfqClarifications(req: Request, res: Response) {
   const messages = await quoteClarificationService.listPublic(req.params.token as string);
-  res.json(messages);
+  // M8 rehearsal fix D-03 — the codebase's { items } list envelope (the
+  // screens read `items`; a bare array rendered every thread empty).
+  res.json({ items: messages });
 }
 
 export async function replyToRfqClarification(req: Request, res: Response) {
