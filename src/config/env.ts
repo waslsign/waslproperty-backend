@@ -101,6 +101,17 @@ const envSchema = z.object({
   SMTP_PASS: z.string().optional(),
   SMTP_FROM: z.string().default('Wasl Property <no-reply@waslproperty.dev>'),
 
+  // --- Public website demo enquiries (docs/architecture/website-demo-enquiries.md) ---
+  // The internal mailbox notified of each new "Book a demo" enquiry. Unset
+  // (or blank) means no notification is attempted and each enquiry records
+  // notificationStatus NOT_CONFIGURED — the enquiry itself is still stored.
+  // The client must confirm the destination mailbox before this is set.
+  // Never the enquirer: no email is ever sent to the person who submitted.
+  DEMO_ENQUIRY_NOTIFY_TO: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : typeof v === 'string' ? v.trim() : v),
+    z.string().email('DEMO_ENQUIRY_NOTIFY_TO must be a single valid email address').max(254).optional(),
+  ),
+
   // --- Communications delivery (M9) ---
   // A communication stuck in SENDING past this long (process crashed or
   // restarted mid-delivery, between claiming it and reaching the final

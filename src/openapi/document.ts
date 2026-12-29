@@ -48,6 +48,7 @@ import './paths/ai.paths.js';
 import './paths/property-documents.paths.js';
 import './paths/integrations.paths.js';
 import './paths/platform.paths.js';
+import './paths/website-enquiries.paths.js';
 
 let cachedDocument: ReturnType<OpenApiGeneratorV31['generateDocument']> | undefined;
 
@@ -112,6 +113,7 @@ export function getOpenApiDocument() {
         { name: 'Wasl AI' },
         { name: 'Property Documents' },
         { name: 'Integrations' },
+        { name: 'Public website', description: 'Unauthenticated marketing-website endpoints (demo enquiries).' },
         {
           name: 'Platform',
           description: 'Internal WaslProperty Backoffice tooling — never customer-callable.',

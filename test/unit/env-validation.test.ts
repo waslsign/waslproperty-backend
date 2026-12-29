@@ -193,4 +193,38 @@ describe('env validation', () => {
       expect(isHostedDeployment({ ...base, FRONTEND_URL: 'not a url' })).toBe(true);
     });
   });
+
+  describe('DEMO_ENQUIRY_NOTIFY_TO (public website demo enquiry notification mailbox)', () => {
+    const parse = (value?: string) =>
+      envValidationSchema.safeParse({ ...validBase, NODE_ENV: 'test', DEMO_ENQUIRY_NOTIFY_TO: value });
+
+    it('is optional — unset parses as undefined (enquiries record NOT_CONFIGURED)', () => {
+      const result = parse(undefined);
+      expect(result.success).toBe(true);
+      expect(result.success && result.data.DEMO_ENQUIRY_NOTIFY_TO).toBeUndefined();
+    });
+
+    it('treats a blank value (as pinned in .env.test) as unset', () => {
+      for (const blank of ['', '   ']) {
+        const result = parse(blank);
+        expect(result.success).toBe(true);
+        expect(result.success && result.data.DEMO_ENQUIRY_NOTIFY_TO).toBeUndefined();
+      }
+    });
+
+    it('accepts a single valid email address, trimmed', () => {
+      const result = parse('  sales@example.test ');
+      expect(result.success).toBe(true);
+      expect(result.success && result.data.DEMO_ENQUIRY_NOTIFY_TO).toBe('sales@example.test');
+    });
+
+    it('rejects a value that is not a single valid email address', () => {
+      for (const invalid of ['sales', 'sales@example.test,support@example.test', 'Sales <sales@example.test>']) {
+        const result = parse(invalid);
+        expect(result.success).toBe(false);
+        const paths = result.success ? [] : result.error.issues.map((i) => i.path.join('.'));
+        expect(paths).toContain('DEMO_ENQUIRY_NOTIFY_TO');
+      }
+    });
+  });
 });
