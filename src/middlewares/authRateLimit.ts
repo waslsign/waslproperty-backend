@@ -228,3 +228,47 @@ export function createWorkOrderSubmissionUploadRateLimiter() {
     },
   });
 }
+
+/**
+ * Public website demo enquiries (docs/architecture/website-demo-enquiries.md)
+ * — unauthenticated and reachable by anyone, so bounded per client IP at two
+ * horizons: a short burst window (5 / 15 min) and a daily cap (20 / day).
+ * Keyed by client IP (the default, IPv6-safe keyGenerator; each instance
+ * has its own store). Same shape and test skip as every limiter above; `enforceInTest` and the
+ * limit overrides exist only so the integration test can exercise the real
+ * factory's 429 behaviour with a tiny budget.
+ */
+interface DemoEnquiryLimiterOptions {
+  enforceInTest?: boolean;
+  shortLimit?: number;
+  dailyLimit?: number;
+}
+
+const DEMO_ENQUIRY_RATE_LIMITED = {
+  error: {
+    code: 'RATE_LIMITED',
+    message: 'Too many enquiries from this network. Please wait a while and try again.',
+  },
+};
+
+export function createDemoEnquiryRateLimiters(options: DemoEnquiryLimiterOptions = {}) {
+  const skip = options.enforceInTest ? () => false : skipInTest;
+  return [
+    rateLimit({
+      windowMs: 15 * 60 * 1000,
+      limit: options.shortLimit ?? 5,
+      standardHeaders: true,
+      legacyHeaders: false,
+      skip,
+      message: DEMO_ENQUIRY_RATE_LIMITED,
+    }),
+    rateLimit({
+      windowMs: 24 * 60 * 60 * 1000,
+      limit: options.dailyLimit ?? 20,
+      standardHeaders: true,
+      legacyHeaders: false,
+      skip,
+      message: DEMO_ENQUIRY_RATE_LIMITED,
+    }),
+  ];
+}

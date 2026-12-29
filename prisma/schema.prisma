@@ -7782,3 +7782,68 @@ model MaintenanceCompletionFeedback {
   @@index([workOrderId])
   @@map("maintenance_completion_feedback")
 }
+
+// --- Public website: demo enquiries (docs/architecture/website-demo-enquiries.md) ---
+
+/// The marketing website's "Book a demo" form portfolio-size bands.
+enum DemoEnquiryPortfolioSize {
+  PORTFOLIO_1_10
+  PORTFOLIO_11_50
+  PORTFOLIO_51_200
+  PORTFOLIO_201_1000
+  PORTFOLIO_1000_PLUS
+}
+
+/// Truthful outcome of the internal sales notification for one enquiry.
+/// PENDING only exists between the row being stored and the notification
+/// attempt finishing (a crash in that window leaves it visible as PENDING).
+enum DemoEnquiryNotificationStatus {
+  PENDING
+  SENT
+  SUPPRESSED
+  NOT_CONFIGURED
+  FAILED
+}
+
+/// A public, unauthenticated demo enquiry from the marketing website
+/// (POST /api/v1/public/demo-enquiries). Deliberately standalone: no
+/// organisation, user or CRM relation. The raw client IP is never stored —
+/// only a keyed hash (sourceIpHash) for abuse correlation.
+model DemoEnquiry {
+  id        String @id @default(cuid())
+  /// Customer-facing reference, e.g. ENQ-K7M4Q2.
+  reference String @unique
+
+  fullName              String
+  /// Lower-cased server-side.
+  workEmail             String
+  companyName           String
+  /// ISO 3166-1 alpha-2.
+  country               String
+  portfolioSize         DemoEnquiryPortfolioSize
+  requirements          String?
+  /// When the enquirer ticked the privacy acknowledgement (always true to be stored).
+  privacyAcknowledgedAt DateTime
+
+  /// Client-generated UUID per form session (Idempotency-Key header).
+  idempotencyKey String @unique
+  /// sha256 of the canonical, normalised request body — same key + different hash is a 409.
+  requestHash    String
+  /// sha256 of normalised email + company + portfolioSize — the 24 h duplicate window key.
+  dedupeKey      String
+
+  notificationStatus DemoEnquiryNotificationStatus @default(PENDING)
+  notificationError  String?
+  notifiedAt         DateTime?
+
+  /// HMAC-SHA256 of the client IP (never the raw address).
+  sourceIpHash String?
+  /// Truncated to 256 characters.
+  userAgent    String?
+
+  createdAt DateTime @default(now())
+
+  @@index([dedupeKey, createdAt])
+  @@index([createdAt])
+  @@map("demo_enquiries")
+}

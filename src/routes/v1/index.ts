@@ -27,6 +27,7 @@ import { workOrdersRouter } from '../../modules/work-orders/work-orders.routes.j
 import { workOrderDocumentAccessRouter } from '../../modules/work-orders/work-order-document-access.routes.js';
 import { workOrderSubmissionAccessRouter } from '../../modules/work-orders/work-order-submission-access.routes.js';
 import { completionPoliciesRouter } from '../../modules/completion-policies/completion-policies.routes.js';
+import { publicWebsiteRouter } from '../../modules/website-enquiries/website-enquiries.routes.js';
 
 export const apiV1Router = Router();
 
@@ -66,3 +67,6 @@ apiV1Router.use('/work-order-documents', workOrderDocumentAccessRouter);
 apiV1Router.use('/work-order-submissions', workOrderSubmissionAccessRouter);
 // M7 (design §6) — completion requirements configuration (OWNER/ADMIN).
 apiV1Router.use('/completion-policies', completionPoliciesRouter);
+// Public marketing website (docs/architecture/website-demo-enquiries.md) —
+// unauthenticated demo enquiries, rate-limited per IP.
+apiV1Router.use('/public', publicWebsiteRouter);

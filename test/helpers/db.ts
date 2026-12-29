@@ -272,5 +272,7 @@ export async function resetDb() {
     testPrisma.organisationMembership.deleteMany(),
     testPrisma.user.deleteMany(),
     testPrisma.organisation.deleteMany(),
+    // Public website demo enquiries — standalone, no FKs.
+    testPrisma.demoEnquiry.deleteMany(),
   ]);
 }
