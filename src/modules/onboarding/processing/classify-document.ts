@@ -1,6 +1,7 @@
 import * as mupdf from 'mupdf';
 import type { OnboardingDocumentCategory } from '@prisma/client';
 import { PdfOcrExtractionProvider } from '../../property-documents/providers/pdf-ocr-extraction.provider.js';
+import { findHeaderRowIndex, parseCsv } from './extraction/csv-parser.js';
 import { readXlsxAsRecords } from './extraction/xlsx-reader.js';
 
 /**
@@ -170,7 +171,10 @@ const STRATA_ROLL_COLUMN_MARKER = /owner\s*name|owner\s*email|occupancy\s*type|t
  * classify it by structure instead: a CSV whose header row contains both
  * an identifier-ish column (lot/unit) and an entitlement-ish column. */
 function classifyCsv(fileName: string, csvText: string): ClassificationResult {
-  const header = (csvText.split(/\r?\n/)[0] ?? '').toLowerCase();
+  // The header row, not simply the first line: an export may start with a
+  // title line above the headings (see findHeaderRowIndex).
+  const rows = parseCsv(csvText);
+  const header = (rows[findHeaderRowIndex(rows)] ?? []).join(',').toLowerCase();
   const hasLotOrUnit = /\b(lot|unit)\b/.test(header);
   const hasEntitlement = /entitlement/.test(header);
   if (hasLotOrUnit && hasEntitlement) {

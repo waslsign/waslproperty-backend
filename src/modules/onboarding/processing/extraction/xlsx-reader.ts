@@ -1,3 +1,4 @@
+import { findHeaderRowIndex } from './csv-parser.js';
 import * as XLSX from 'xlsx';
 import { env } from '../../../../config/env.js';
 
@@ -76,8 +77,11 @@ export async function readXlsxAsRecords(
       return `${year}-${month}-${day}`;
     };
 
-    const header = (matrix[0] ?? []).map((h) => cellToString(h).trim().toLowerCase());
-    const rows = matrix.slice(1).map((row) => {
+    // A title or metadata line above the headings is skipped (see
+    // findHeaderRowIndex), the same way the CSV reader does.
+    const headerIndex = findHeaderRowIndex(matrix.map((row) => row.map((cell) => cellToString(cell))));
+    const header = (matrix[headerIndex] ?? []).map((h) => cellToString(h).trim().toLowerCase());
+    const rows = matrix.slice(headerIndex + 1).map((row) => {
       const record: Record<string, string> = {};
       header.forEach((key, index) => {
         record[key] = cellToString(row[index]).trim();
