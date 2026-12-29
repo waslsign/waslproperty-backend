@@ -25,11 +25,15 @@ describe('notifications', () => {
     const { accessToken, organisationId, userId } = await registerTestUser(app);
     const other = await registerTestUser(app, { organisationName: 'Other Org' });
 
+    // Explicit, distinct createdAt values: two back-to-back inserts can land in
+    // the same millisecond under full-suite load, and then "by recency" has no
+    // defined order for the assertion below to check (R-33).
+    const firstAt = new Date(Date.now() - 60_000);
     await testPrisma.notification.create({
-      data: { organisationId, userId, title: 'First' },
+      data: { organisationId, userId, title: 'First', createdAt: firstAt },
     });
     await testPrisma.notification.create({
-      data: { organisationId, userId, title: 'Second' },
+      data: { organisationId, userId, title: 'Second', createdAt: new Date(firstAt.getTime() + 1_000) },
     });
     await testPrisma.notification.create({
       data: { organisationId: other.organisationId, userId: other.userId, title: 'Not mine' },

@@ -288,6 +288,14 @@ describe('M6 final remediation — nine-persona work order permission matrix (§
     const wo = ctx.workOrderId;
     const line = await testPrisma.financialBudgetLine.findUniqueOrThrow({ where: { id: ctx.lineId } });
     const forbidden = ['50000', '42000', ctx.lineId, line.financialFundId];
+    // A forbidden value counts as leaked wherever it appears as its own token
+    // (a JSON value, "50000.00", "AUD 50000", a path segment, ...), but not
+    // as a coincidental run of characters inside some other identifier: cuids
+    // and Date.now()-based codes are random alphanumerics that occasionally
+    // contain "50000" or "42000" (e.g. organisationId "cmy7t2ph50000upd5…"),
+    // which made a plain substring check fail at random (R-33).
+    const leaks = (text: string, value: string) =>
+      new RegExp(`(?<![A-Za-z0-9])${value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9])`).test(text);
     for (const persona of ['committee', 'fm'] as const) {
       const detail = await request(app).get(`/api/v1/work-orders/${wo}`).set(authHeader(tokens[persona]));
       expect(detail.status).toBe(200);
@@ -297,7 +305,7 @@ describe('M6 final remediation — nine-persona work order permission matrix (§
       const documentsList = await request(app).get(`/api/v1/work-orders/${wo}/issuance/documents`).set(authHeader(tokens[persona]));
       for (const body of [detail.body, list.body, documentsList.body]) {
         const json = JSON.stringify(body);
-        for (const value of forbidden) expect(json, `${persona} leaks ${value}`).not.toContain(value);
+        for (const value of forbidden) expect(leaks(json, value), `${persona} leaks ${value}: ${json}`).toBe(false);
         expect(json).not.toMatch(/plannedAmount|availableAmount|"available"/);
       }
       expect((await request(app).get(`/api/v1/purchase-commitments/by-work-order/${wo}`).set(authHeader(tokens[persona]))).status).toBe(403);
@@ -316,7 +324,7 @@ describe('M6 final remediation — nine-persona work order permission matrix (§
       const pdfText = extractPdfText(storage.objects.get(doc.storageKey!)!);
       expect(createHash('sha256').update(storage.objects.get(doc.storageKey!)!).digest('hex')).toBe(doc.pdfSha256);
       for (const text of [snapshotText, pdfText]) {
-        for (const value of forbidden) expect(text).not.toContain(value);
+        for (const value of forbidden) expect(leaks(text, value), `snapshot/PDF leaks ${value}: ${text}`).toBe(false);
         expect(text).not.toMatch(/budget|committee|available/i);
       }
     }

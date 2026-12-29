@@ -1,5 +1,11 @@
 import { config } from 'dotenv';
 import { afterAll, vi } from 'vitest';
+// R-33: every request(app) must bind 127.0.0.1 itself, or a long run's
+// throwaway servers can collide with another local process's loopback
+// listener and get its responses. See the helper for the full analysis.
+// Safe as a hoisted static import: it loads only node builtins and supertest,
+// never src/ or @prisma/client (see the DATABASE_URL note further down).
+import './helpers/supertest-loopback.js';
 
 process.env.NODE_ENV = 'test';
 config({ path: '.env.test' });

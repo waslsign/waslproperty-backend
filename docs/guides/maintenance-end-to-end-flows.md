@@ -1,5 +1,7 @@
 # WaslProp Maintenance: End-to-End Flows
 
+See also: [docs/handover/README.md](../handover/README.md)
+
 A short guide to how a maintenance job moves from a reported issue to its final payment in
 WaslProp. Each flow lists the steps, who does them and what you end up with. The Help Centre
 (`/help/maintenance-from-request-to-closeout`) has a page for each stage with screen-by-screen
